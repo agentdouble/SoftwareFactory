@@ -1,0 +1,73 @@
+# SoftwareFactory
+
+SoftwareFactory est un framework Python et une CLI pour confier une demande à une équipe d’agents de développement. Un coordinateur Codex inspecte le dépôt, pose une question si nécessaire et produit un plan. Le contrôleur valide le plan, lance les agents, assemble leurs commits et fait vérifier le résultat. La sortie est un commit identifié, ses preuves et, sur demande, une branche locale ou une PR GitHub.
+
+## Essayer le pilote
+
+Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le pilote utilise les modèles du compte Codex connecté.
+
+```sh
+uv tool install --editable .
+demo=$(mktemp -d)
+job=$(python3 examples/pilot.py "$demo/density" --project "density-$(basename "$demo")")
+sfactory run "$job"
+```
+
+Le pilote initialise un petit dépôt Git, constate que son test échoue et soumet deux corrections indépendantes. Une fois la demande `verified`, le champ `candidate` contient le SHA testé. Le plan, les événements horodatés et le chemin des preuves sont disponibles avec `sfactory status "$job"`.
+
+## Brancher un projet
+
+```sh
+sfactory init boutique --repo /chemin/vers/boutique --branch main \
+  --check 'python3 -B tests/acceptance.py' --protect tests/acceptance.py \
+  --parallel 2 --max-tasks 6 --attempts 2 --timeout 900
+sfactory submit boutique "Conserver le filtre choisi après rechargement" --source support:184 --run
+```
+
+Adapter la commande de vérification au projet. Chaque `--check` est exécuté par arguments, dans un checkout propre du candidat, avec le sandbox local de Codex. Les outils et les dépendances nécessaires doivent y être disponibles. Plusieurs `--check` sont possibles. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. La configuration et le commit de base sont figés pour chaque demande lors de sa réception.
+
+| Commande | Effet |
+| --- | --- |
+| `submit PROJET TEXTE --source ID` | Met la demande en file. Rejouer le même identifiant et le même texte rend le même dossier. |
+| `submit … --case SIGNATURE` | Rattache deux sources à une même demande encore en file si le projet, la base, la configuration et la signature fournie coïncident. |
+| `work --once` ou `work` | Traite la file une fois ou la surveille. Plusieurs processus peuvent consommer des demandes différentes. |
+| `status` ou `status ID` | Retourne la file ou le dossier détaillé en JSON. |
+| `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
+| `run ID` | Exécute la demande ou reprend après une interruption dans le budget restant. |
+| `import-orch PROJET TÂCHE --plan /chemin/orchestre.yaml` | Importe le titre, la demande et les critères d’une tâche existante dans un projet déjà enregistré. L’identifiant Orchestre sert de clé de rejeu. |
+| `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
+| `pr ID` | Pousse la branche approuvée et ouvre une PR draft sur GitHub avec `gh`. Une nouvelle invocation retrouve la PR ou enregistre sa fusion si elle a eu lieu. |
+
+Pickagent peut appeler `import-orch` puis `run` avec l’identifiant retourné ou laisser `work` consommer la file. Le branchement aux boards et la politique de fusion appartiennent à chaque projet.
+
+## Ce que le contrôleur vérifie
+
+Le plan contient les critères d’acceptation, les fichiers de chaque tâche et ses dépendances. Le contrôleur rejette les cycles, les chemins protégés et deux tâches indépendantes qui revendiquent le même fichier. Les tâches prêtes s’exécutent dans des worktrees distincts, avec la limite de parallélisme de la demande. Les tâches dépendantes voient les changements déjà intégrés.
+
+Le contrôleur compare les fichiers réellement modifiés au périmètre annoncé et construit les commits dans un dépôt de travail isolé. Il lance les checks sur leur résultat combiné. Un agent de revue en lecture seule inspecte ensuite le candidat dans un autre checkout et rend un résultat motivé pour chaque critère. Un échec déclenche une tentative avec le diagnostic et le dernier candidat intégré, dans la limite du budget.
+
+SQLite conserve les demandes et les événements. Un verrou par demande empêche deux contrôleurs de lancer la même exécution. Les sous-processus gérés conservent le verrou pendant leur vie. En cas d’arrêt brutal, la reprise conserve les traces et ouvre une nouvelle tentative à partir du dernier candidat enregistré, dans la limite des essais disponibles. Le temps écoulé depuis le départ d’une tentative interrompue est décompté à la reprise.
+
+Les worktrees, sorties d’agents, logs des checks et rapports `review.json` restent disponibles sous `~/.local/state/softwarefactory/runs/<id>/`. Le rapport de revue relie le verdict au SHA. `SFACTORY_HOME` ou l’option globale `--home` change le répertoire d’état. Utiliser ce runtime pour des dépôts de confiance sur la machine de développement. Une fusion ou un déploiement relève du circuit GitHub du projet.
+
+## Utiliser la bibliothèque
+
+```python
+from softwarefactory import Factory
+
+factory = Factory()
+factory.register("boutique", "/chemin/vers/boutique", [["python3", "-B", "tests/acceptance.py"]])
+job = factory.submit("boutique", "Conserver le filtre après rechargement", source="support:184")
+result = factory.run(job)
+print(result["state"], result["candidate"], result["artifacts"])
+```
+
+Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`, le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
+
+## Vérifier le framework
+
+```sh
+uv run --locked python -m unittest discover -s tests -v
+```
+
+La suite utilise de vrais dépôts Git, des worktrees, SQLite, des sous-processus et le sandbox de checks. Les réponses des agents et l’API GitHub sont contrôlées dans les tests automatisés. Le pilote en début de document exécute les agents Codex réels. Les choix d’architecture et les sources de recherche figurent dans [le cadre de conception](FRAMEWORK.md).

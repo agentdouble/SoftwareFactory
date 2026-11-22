@@ -66,11 +66,6 @@ class Factory:
             profile = data['profile']
             root = self.store.directory(job)
             bare = root / 'objects.git'
-            if not bare.exists():
-                git(root, 'init', '--bare', str(bare))
-            git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
-            git(bare, 'config', 'user.name', 'SoftwareFactory')
-            git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
             if data['state'] == 'running':
                 history = self.store.events(job)
                 last = next(e for e in reversed(history) if e['kind'] == 'running')
@@ -88,9 +83,17 @@ class Factory:
                 deadline = started + remaining
                 self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
                 attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
-                attempt_dir.mkdir()
                 try:
+                    attempt_dir.mkdir()
+                    git(root, 'init', '--bare', str(bare))
+                    git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
+                    git(bare, 'config', 'user.name', 'SoftwareFactory')
+                    git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
                     self._attempt(data, bare, attempt_dir, lock_fd, deadline)
+                except KeyboardInterrupt:
+                    self.store.record(job, 'interrupted', 'Exécution interrompue.', state='retry',
+                                      feedback='Exécution interrompue par son opérateur.')
+                    raise
                 except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     self.store.record(job, 'retry', str(exc), state='retry', feedback=str(exc))
                 finally:
@@ -156,6 +159,7 @@ class Factory:
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
+            'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             'Do not change files. The controller separately executed these checks successfully: '
             + json.dumps(profile['checks']) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         review = self.agent.invoke('reviewer', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])

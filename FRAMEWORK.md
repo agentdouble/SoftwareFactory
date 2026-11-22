@@ -2,6 +2,8 @@
 
 Cadre de fonctionnement proposé · 22 novembre 2026
 
+La CLI `sfactory`, la bibliothèque Python et le pilote sont disponibles. Le [guide du framework](README.md) décrit les capacités exécutables et les commandes. Ce document conserve les choix de conception et les extensions envisagées.
+
 SoftwareFactory transforme une demande en changement **vérifié sur une version précise**. Un agent reçoit et qualifie les demandes. Un coordinateur décide du découpage et lance les agents. Un contrôleur conserve l’état et applique les règles de passage. Le même circuit traite une demande manuelle et un signal automatique une fois leurs informations ramenées au même format.
 
 ## Principes repris des sources
