@@ -4,15 +4,16 @@ import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
-from .agents import Codex, validate_plan, verdict
+from .agents import Agent, Codex, validate_plan, verdict
 from .process import execute, git
 from .storage import FactoryError, Store
 
 
 class Factory:
-    def __init__(self, home=None, agent=None):
+    def __init__(self, home=None, agent: Agent | None = None):
         self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
         self.agent = agent or Codex()
 
@@ -60,7 +61,7 @@ class Factory:
     def run(self, job):
         with self.store.claim(job) as lock_fd:
             data = self.store.job(job)
-            if data['state'] in ('verified', 'approved', 'clarify', 'failed'):
+            if data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
                 return self.status(job)
             profile = data['profile']
             root = self.store.directory(job)
@@ -71,8 +72,11 @@ class Factory:
             git(bare, 'config', 'user.name', 'SoftwareFactory')
             git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
             if data['state'] == 'running':
+                history = self.store.events(job)
+                last = next(e for e in reversed(history) if e['kind'] == 'running')
+                age = max(0, time.time() - datetime.fromisoformat(last['time']).timestamp())
                 self.store.record(job, 'interrupted', 'Tentative précédente terminée sans verdict.',
-                                  state='retry', feedback='Tentative interrompue. Examiner le candidat disponible.')
+                                  state='retry', elapsed=data['elapsed'] + age, feedback='Tentative interrompue. Examiner le candidat disponible.')
             while True:
                 data = self.store.job(job)
                 remaining = profile['timeout'] - data['elapsed']
@@ -141,7 +145,9 @@ class Factory:
         for index, check in enumerate(profile['checks'], 1):
             log = folder / f'check-{index}.log'
             self.store.record(key, 'check_started', json.dumps([sha, check, str(log)]))
-            execute(check, verification, log, deadline, lock_fd)
+            command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(verification), '--', *check]
+            env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
+            execute(command, verification, log, deadline, lock_fd, env=env)
             self.store.record(key, 'check_passed', json.dumps([sha, index, str(log)]))
         if git(verification, 'diff', '--name-only', 'HEAD') or git(verification, 'rev-parse', 'HEAD') != sha:
             raise FactoryError('la vérification a modifié le candidat')

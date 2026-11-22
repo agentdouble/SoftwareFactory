@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -7,6 +6,9 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
+
+from softwarefactory.github import deliver
 
 from softwarefactory import Factory, FactoryError
 from softwarefactory.agents import validate_plan
@@ -146,3 +148,41 @@ class FactoryTest(unittest.TestCase):
         job = json.loads(payload)['id']
         row = json.loads(subprocess.check_output([*cli, 'status', job]))
         self.assertEqual(['works'], json.loads(row['request'])['criteria'])
+
+    def test_recovery_after_controller_crash(self):
+        self.register(attempts=2)
+        job = self.submit()
+        runner = """
+import os, sys
+from softwarefactory import Factory
+class Crash:
+    def invoke(self, *args):
+        os._exit(22)
+Factory(sys.argv[1], Crash()).run(sys.argv[2])
+"""
+        child = subprocess.run([sys.executable, '-c', runner, str(self.factory.store.home), job])
+        self.assertEqual(22, child.returncode)
+        self.assertEqual('running', self.factory.status(job)['state'])
+        data = self.factory.run(job)
+        self.assertEqual(('verified', 2), (data['state'], data['attempt']))
+        self.assertIn('interrupted', [e['kind'] for e in data['events']])
+
+    def test_pr_push_and_reconciliation(self):
+        remote = self.root / 'upstream.git'
+        git(self.root, 'init', '--bare', remote)
+        git(self.repo, 'remote', 'add', 'origin', remote)
+        git(self.repo, 'push', 'origin', 'main')
+        job = self.submit()
+        data = self.factory.run(job)
+        with self.assertRaises(FactoryError):
+            deliver(self.factory, job)
+        branch = self.factory.approve(job, data['candidate'])
+        pr = {'state': 'OPEN', 'isCrossRepository': False, 'headRefOid': data['candidate'], 'url': 'test-pr'}
+        with patch('softwarefactory.github.github_repo', return_value='test/repo'), patch('softwarefactory.github.gh') as api:
+            api.side_effect = ['[]', 'test-pr', json.dumps([pr]), json.dumps([dict(pr, state='MERGED')])]
+            self.assertEqual('test-pr', deliver(self.factory, job))
+            self.assertEqual(data['candidate'], git(remote, 'rev-parse', branch))
+            self.assertEqual('test-pr', deliver(self.factory, job))
+            self.assertEqual('test-pr', deliver(self.factory, job))
+            self.assertEqual('merged', self.factory.run(job)['state'])
+            self.assertEqual(1, sum(c.args[1] == 'create' for c in api.call_args_list))

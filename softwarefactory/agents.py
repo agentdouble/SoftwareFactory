@@ -1,6 +1,7 @@
 import json
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from .process import execute
 from .storage import FactoryError
@@ -89,6 +90,11 @@ def verdict(review, criteria):
             failures.append(row['evidence'])
     if failures:
         raise FactoryError('revue en échec: ' + ' / '.join(failures))
+
+
+class Agent(Protocol):
+    def invoke(self, role: str, prompt: str, cwd: Path, output: Path, deadline: float,
+               lock_fd: int, model: str | None) -> dict | str: ...
 
 
 class Codex:

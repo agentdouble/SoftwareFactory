@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from .engine import Factory
+from .github import deliver
 from .storage import Busy, FactoryError
 
 
@@ -46,6 +47,8 @@ def parser():
     approve = commands.add_parser('approve', help='matérialiser le candidat vérifié sur une branche locale')
     approve.add_argument('job')
     approve.add_argument('sha')
+    pr = commands.add_parser('pr', help='publier le candidat approuvé en PR draft ou retrouver sa PR')
+    pr.add_argument('job')
     work = commands.add_parser('work', help='consommer les demandes persistées')
     work.add_argument('--once', action='store_true')
     work.add_argument('--interval', type=float, default=3)
@@ -84,6 +87,8 @@ def dispatch(factory, args):
     if args.command == 'answer':
         factory.answer(args.job, args.text)
         return {'id': args.job, 'state': 'queued'}
+    if args.command == 'pr':
+        return {'url': deliver(factory, args.job)}
     if args.command == 'approve':
         return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
     if args.command == 'status':
