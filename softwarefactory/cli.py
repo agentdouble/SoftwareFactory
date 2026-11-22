@@ -21,7 +21,7 @@ def parser():
     init.add_argument('project')
     init.add_argument('--repo', default='.')
     init.add_argument('--branch')
-    init.add_argument('--check', action='append', required=True, help='commande et arguments, répétable')
+    init.add_argument('--check', action='append', default=[], help='imposer une commande de test (sinon choisie par le coordinateur), répétable')
     init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
     init.add_argument('--parallel', type=int, default=2)
     init.add_argument('--attempts', type=int, default=2)

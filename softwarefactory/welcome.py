@@ -1,5 +1,4 @@
 import re
-import shlex
 import uuid
 from pathlib import Path
 
@@ -40,11 +39,8 @@ def choose_project(factory, repo):
 
     default = re.sub(r'[^A-Za-z0-9._-]+', '-', repo.name).strip('-._')[:80] or 'projet'
     name = input(f'Nom du nouveau projet [{default}] : ').strip() or default
-    command = input('Commande de test du projet (Entrée pour quitter) : ').strip()
-    if command:
-        factory.register(name, repo, [shlex.split(command)], replace=False)
-        return name
-    return None
+    factory.register(name, repo, replace=False)
+    return name
 
 
 def welcome(factory):

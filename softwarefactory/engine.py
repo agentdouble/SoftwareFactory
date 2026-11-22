@@ -8,7 +8,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .agents import Agent, Codex, validate_plan, verdict
-from .process import execute, git
+from .checks import run_checks, validate_checks
+from .process import git
 from .storage import FactoryError, Store
 
 
@@ -17,7 +18,7 @@ class Factory:
         self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
         self.agent = agent or Codex()
 
-    def register(self, project, repo, checks, branch=None, parallel=2, attempts=2,
+    def register(self, project, repo, checks=(), branch=None, parallel=2, attempts=2,
                  timeout=900, max_tasks=6, protected=(), model=None, *, replace=True):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
@@ -27,9 +28,7 @@ class Factory:
         branch = branch or git(root, 'symbolic-ref', '--short', 'HEAD')
         git(root, 'check-ref-format', '--branch', branch)
         git(root, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
-        if not checks or not all(isinstance(c, (list, tuple)) and c and
-                                 all(isinstance(a, str) and a for a in c) for c in checks):
-            raise FactoryError('au moins une commande de vérification est requise')
+        validate_checks(checks, required=False)
         if min(parallel, attempts, timeout, max_tasks) < 1:
             raise FactoryError('les budgets doivent être positifs')
         self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
@@ -114,21 +113,34 @@ class Factory:
         }, ensure_ascii=False)
         plan = job['plan']
         if plan is None:
+            if profile['checks']:
+                check_instructions = ('The controller will run these mandatory commands. Leave checks empty: '
+                                      + json.dumps(profile['checks']))
+            else:
+                check_instructions = (
+                    'You own test selection. Inspect manifests, CI, scripts and tests to find the local commands '
+                    'that exercise the requested behavior. Return them in checks as executable/argument arrays '
+                    'to run from the candidate repo root without implicit shell expansion. If suitable tests are missing, '
+                    'plan a focused regression test with its file and a command that executes it, or supply a direct '
+                    'behavioral assertion. A check must fail when the behavior is broken. Never ask for a test command.')
             prompt = (
                 'Act as a software delivery coordinator. Inspect the repository first. '
                 'Qualify the request. Return question as an empty string when actionable. '
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
                 'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
+                'Criteria describe observable requested outcomes. Keep incidental setup and tool diagnostics out of them. '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
-                'Serialize changes to the same file. Do not edit anything. Request context:\n' + context)
+                'Serialize changes to the same file. Do not edit anything. ' + check_instructions + '\nRequest context:\n' + context)
             plan = self.agent.invoke('coordinator', prompt, workspace, folder / 'coordinator', deadline,
                                      lock_fd, profile['model'])
             validate_plan(plan, profile['max_tasks'], profile['protected'])
             if plan['question'].strip():
                 self.store.record(key, 'question', plan['question'], state='clarify', plan=json.dumps(plan))
                 return
+            validate_checks(profile['checks'] or plan.get('checks'))
             self.store.record(key, 'planned', ', '.join(t['id'] for t in plan['tasks']), plan=json.dumps(plan))
+        checks = profile['checks'] or plan['checks']
         complete = set()
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
@@ -145,23 +157,16 @@ class Factory:
         self.store.record(key, 'integrated', sha, candidate=sha)
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
-        for index, check in enumerate(profile['checks'], 1):
-            log = folder / f'check-{index}.log'
-            self.store.record(key, 'check_started', json.dumps([sha, check, str(log)]))
-            command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(verification), '--', *check]
-            env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
-            execute(command, verification, log, deadline, lock_fd, env=env)
-            self.store.record(key, 'check_passed', json.dumps([sha, index, str(log)]))
-        if git(verification, 'diff', '--name-only', 'HEAD') or git(verification, 'rev-parse', 'HEAD') != sha:
-            raise FactoryError('la vérification a modifié le candidat')
+        reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
-            'Do not change files. The controller separately executed these checks successfully: '
-            + json.dumps(profile['checks']) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+            'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
+            'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
+            + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         review = self.agent.invoke('reviewer', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
         verdict(review, plan['criteria'])

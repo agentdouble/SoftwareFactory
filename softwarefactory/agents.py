@@ -18,7 +18,7 @@ def array(items):
 
 STRING = {'type': 'string'}
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING)})
-PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK)})
+PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK), 'checks': array(array(STRING))})
 REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
 
 

@@ -107,6 +107,36 @@ class FactoryTest(unittest.TestCase):
         self.assertNotIn('reviewer', [role for role, prompt in self.agents.prompts])
         self.assertTrue(any('failed assertion' in prompt for role, prompt in self.agents.prompts if role == 'worker'))
 
+    def test_cli_project_without_checks_runs_the_coordinators_choice(self):
+        cli = [sys.executable, '-m', 'softwarefactory', '--home', str(self.factory.store.home)]
+        subprocess.run([*cli, 'init', 'auto', '--repo', str(self.repo)], check=True, capture_output=True)
+        self.agents.plan['checks'] = [[sys.executable, 'check.py']]
+        job = self.factory.submit('auto', 'Do both', 'auto-1')
+        data = self.factory.run(job)
+        self.assertEqual('verified', data['state'], data['feedback'])
+        started, = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'check_started']
+        self.assertEqual([data['candidate'], [sys.executable, 'check.py']], started[:2])
+        self.assertTrue(Path(started[2]).is_file())
+
+    def test_missing_or_invalid_agent_checks_cannot_run_workers(self):
+        self.factory.register('auto', self.repo, attempts=1)
+        for checks in ([], 'python check.py', [['python', None]]):
+            with self.subTest(checks=checks):
+                self.agents.plan['checks'] = checks
+                job = self.factory.submit('auto', 'Do both', str(checks))
+                data = self.factory.run(job)
+                self.assertEqual('failed', data['state'])
+                self.assertIn('vérification', data['feedback'])
+                self.assertNotIn('worker_started', [e['kind'] for e in data['events']])
+
+    def test_discovered_check_failure_prevents_verification(self):
+        self.factory.register('auto', self.repo, attempts=1)
+        self.agents.plan['checks'] = [[sys.executable, '-c', "raise SystemExit('broken behavior')"]]
+        data = self.factory.run(self.factory.submit('auto', 'Do both', 'auto-fail'))
+        self.assertEqual('failed', data['state'])
+        self.assertIn('broken behavior', data['feedback'])
+        self.assertNotIn('reviewer', [role for role, prompt in self.agents.prompts])
+
     def test_review_can_reject_passing_checks(self):
         self.agents.reject = True
         data = self.factory.run(self.submit())

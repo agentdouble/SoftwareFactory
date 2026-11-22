@@ -27,12 +27,12 @@ class WelcomeTest(unittest.TestCase):
 
     def test_interactive_launch_registers_then_runs_from_current_repo(self):
         result = {'state': 'verified', 'candidate': 'abc'}
-        with chdir(self.repo), patch('builtins.input', side_effect=['', 'python3 -m unittest', 'Ajouter un filtre']), \
+        with chdir(self.repo), patch('builtins.input', side_effect=['', 'Ajouter un filtre']), \
                 patch.object(self.factory, 'run', return_value=result) as run, redirect_stdout(io.StringIO()) as out:
             self.assertEqual(0, welcome(self.factory))
         job = self.factory.store.job(run.call_args.args[0])
         self.assertEqual(('test', 'Ajouter un filtre'), (job['project'], job['request']))
-        self.assertEqual([['python3', '-m', 'unittest']], job['profile']['checks'])
+        self.assertEqual([], job['profile']['checks'])
         self.assertIn('Commit vérifié : abc', out.getvalue())
 
     def test_can_select_existing_repo_from_outside_and_leave(self):

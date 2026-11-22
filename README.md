@@ -4,7 +4,7 @@ SoftwareFactory est un framework Python et une CLI pour confier une demande à u
 
 ## Essayer le pilote
 
-Dans un terminal, lancer `sfactory` seul pour soumettre une demande depuis le dépôt courant. Au premier lancement dans un projet, saisir son nom et sa commande de test. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0.
+Dans un terminal, lancer `sfactory` depuis le dépôt, accepter le nom du projet au premier lancement et décrire le résultat attendu. Le coordinateur inspecte les tests et choisit comment vérifier la demande. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0.
 
 Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le pilote utilise les modèles du compte Codex connecté.
 
@@ -20,13 +20,13 @@ Le pilote initialise un petit dépôt Git, constate que son test échoue et soum
 ## Brancher un projet
 
 ```sh
-sfactory init boutique --repo /chemin/vers/boutique --branch main \
-  --check 'python3 -B tests/acceptance.py' --protect tests/acceptance.py \
-  --parallel 2 --max-tasks 6 --attempts 2 --timeout 900
+sfactory init boutique --repo /chemin/vers/boutique
 sfactory submit boutique "Conserver le filtre choisi après rechargement" --source support:184 --run
 ```
 
-Adapter la commande de vérification au projet. Chaque `--check` est exécuté par arguments, dans un checkout propre du candidat, avec le sandbox local de Codex. Les outils et les dépendances nécessaires doivent y être disponibles. Plusieurs `--check` sont possibles. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. La configuration et le commit de base sont figés pour chaque demande lors de sa réception.
+Par défaut, le coordinateur choisit les commandes pour chaque demande à partir des scripts, de la CI et des tests du dépôt. Si les tests existants ne couvrent pas le comportement, il prévoit un test ciblé ou une assertion exécutable. Le contrôleur enregistre les commandes du plan et les exécute dans un checkout propre du candidat avec le sandbox local de Codex. Les outils et dépendances doivent y être disponibles.
+
+Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'python3 -B tests/acceptance.py'` à `init`. L’option est répétable. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. La configuration et le commit de base sont figés pour chaque demande lors de sa réception.
 
 | Commande | Effet |
 | --- | --- |
@@ -58,13 +58,13 @@ Les worktrees, sorties d’agents, logs des checks et rapports `review.json` res
 from softwarefactory import Factory
 
 factory = Factory()
-factory.register("boutique", "/chemin/vers/boutique", [["python3", "-B", "tests/acceptance.py"]])
+factory.register("boutique", "/chemin/vers/boutique")
 job = factory.submit("boutique", "Conserver le filtre après rechargement", source="support:184")
 result = factory.run(job)
 print(result["state"], result["candidate"], result["artifacts"])
 ```
 
-Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`, le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
+Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`. Pour un projet en vérification automatique, son champ `checks` contient au moins une liste d’arguments, par exemple `[["python3", "-m", "unittest", "discover", "-s", "tests"]]`. Le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
 
 ## Vérifier le framework
 
