@@ -10,12 +10,13 @@ from pathlib import Path
 from .engine import Factory
 from .github import deliver
 from .storage import Busy, FactoryError
+from .welcome import welcome
 
 
 def parser():
     root = argparse.ArgumentParser(prog='sfactory', description="Coordination d'agents de développement")
     root.add_argument('--home', help='répertoire de travail persistant')
-    commands = root.add_subparsers(dest='command', required=True)
+    commands = root.add_subparsers(dest='command')
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -109,8 +110,14 @@ def dispatch(factory, args):
 
 
 def main():
-    args = parser().parse_args()
+    root = parser()
+    args = root.parse_args()
     try:
+        if args.command is None:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                return welcome(Factory(args.home))
+            root.print_help()
+            return 0
         result = dispatch(Factory(args.home), args)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))

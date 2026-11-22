@@ -18,7 +18,7 @@ class Factory:
         self.agent = agent or Codex()
 
     def register(self, project, repo, checks, branch=None, parallel=2, attempts=2,
-                 timeout=900, max_tasks=6, protected=(), model=None):
+                 timeout=900, max_tasks=6, protected=(), model=None, *, replace=True):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
@@ -34,7 +34,7 @@ class Factory:
             raise FactoryError('les budgets doivent être positifs')
         self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
                                          attempts=attempts, timeout=timeout, max_tasks=max_tasks,
-                                         protected=list(protected), model=model))
+                                         protected=list(protected), model=model), replace=replace)
 
     def submit(self, project, request, source, case_key=None):
         if not request.strip() or not source.strip():

@@ -51,9 +51,17 @@ class Store:
         finally:
             db.close()
 
-    def register(self, name, profile):
+    def projects_for_repo(self, repo):
         with self.connection() as db:
-            db.execute('INSERT OR REPLACE INTO projects VALUES (?,?)', (name, json.dumps(profile)))
+            return [row[0] for row in db.execute(
+                "SELECT name FROM projects WHERE json_extract(profile,'$.repo')=? ORDER BY name", (str(repo),))]
+
+    def register(self, name, profile, replace=True):
+        with self.connection() as db:
+            if replace:
+                db.execute('INSERT OR REPLACE INTO projects VALUES (?,?)', (name, json.dumps(profile)))
+            elif not db.execute('INSERT OR IGNORE INTO projects VALUES (?,?)', (name, json.dumps(profile))).rowcount:
+                raise FactoryError(f'le nom de projet {name!r} est déjà utilisé')
 
     def profile(self, name):
         with self.connection() as db:

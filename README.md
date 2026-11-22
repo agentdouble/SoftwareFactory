@@ -4,6 +4,8 @@ SoftwareFactory est un framework Python et une CLI pour confier une demande à u
 
 ## Essayer le pilote
 
+Dans un terminal, lancer `sfactory` seul pour soumettre une demande depuis le dépôt courant. Au premier lancement dans un projet, saisir son nom et sa commande de test. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0.
+
 Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le pilote utilise les modèles du compte Codex connecté.
 
 ```sh
