@@ -1,0 +1,148 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from softwarefactory import Factory, FactoryError
+from softwarefactory.agents import validate_plan
+from softwarefactory.process import git
+from softwarefactory.storage import Busy
+
+
+def task(name, deps=()):
+    return dict(id=name, instructions='Update ' + name, files=[name + '.txt'], depends_on=list(deps))
+
+
+class Agents:
+    def __init__(self):
+        self.plan = dict(question='', criteria=['Both changes work'], tasks=[task('one'), task('two')])
+        self.barrier = threading.Barrier(2)
+        self.extra = False
+        self.reject = False
+        self.prompts = []
+
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+        self.prompts.append((role, prompt))
+        if role == 'coordinator':
+            return self.plan
+        if role == 'worker':
+            name = output.name.removeprefix('worker-')
+            self.barrier.wait(timeout=10)
+            (cwd / (name + '.txt')).write_text('done')
+            if self.extra:
+                (cwd / 'unplanned').touch()
+            return 'ok'
+        return {'results': [{'criterion': self.plan['criteria'][0], 'passed': not self.reject,
+                             'evidence': 'Inspected both files on ' + git(cwd, 'rev-parse', 'HEAD')}]}
+
+
+class FactoryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'main')
+        git(self.repo, 'config', 'user.email', 'test@example.invalid')
+        git(self.repo, 'config', 'user.name', 'Test')
+        (self.repo / 'check.py').write_text("from pathlib import Path\nassert all(Path(p).read_text() == 'done' for p in ['one.txt','two.txt'])")
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'baseline')
+        self.agents = Agents()
+        self.factory = Factory(self.root / 'state', self.agents)
+        self.register()
+
+    def register(self, attempts=1, checks=None):
+        self.factory.register('app', self.repo, checks or [[sys.executable, 'check.py']],
+                              attempts=attempts, protected=['check.py'])
+
+    def submit(self):
+        return self.factory.submit('app', 'Do both', 'ticket-1')
+
+    def test_parallel_integration_and_pinned_approval(self):
+        job = self.submit()
+        data = self.factory.run(job)
+        self.assertEqual('verified', data['state'], data['feedback'])
+        self.assertEqual(2, sum(e['kind'] == 'worker_started' for e in data['events']))
+        self.assertFalse((self.repo / 'one.txt').exists())
+        with self.assertRaises(FactoryError):
+            self.factory.approve(job, data['base'])
+        branch = self.factory.approve(job, data['candidate'])
+        self.assertEqual(data['candidate'], git(self.repo, 'rev-parse', branch))
+        self.assertEqual(branch, self.factory.approve(job, data['candidate']))
+        self.assertEqual('approved', self.factory.run(job)['state'])
+
+    def test_concurrent_replay_and_explicit_grouping(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = list(pool.map(lambda _: self.factory.submit('app', 'abc', 's1', 'same'), range(12)))
+        self.assertEqual(1, len(set(jobs)))
+        self.assertEqual(jobs[0], self.factory.submit('app', 'more detail', 's2', 'same'))
+        self.assertNotEqual(jobs[0], self.factory.submit('app', 'abc', 's3'))
+        self.assertEqual(2, len(self.factory.status(jobs[0])['signals']))
+        with self.assertRaises(FactoryError):
+            self.factory.submit('app', 'conflicting replay', 's1')
+        with self.factory.store.claim(jobs[0]), self.assertRaises(Busy):
+            self.factory.run(jobs[0])
+
+    def test_forbidden_write_is_never_exported(self):
+        self.agents.extra = True
+        data = self.factory.run(self.submit())
+        self.assertEqual('failed', data['state'])
+        self.assertIn('hors périmètre', data['feedback'])
+        self.assertIsNone(data['candidate'])
+
+    def test_failed_check_retries_with_feedback(self):
+        self.register(attempts=2, checks=[[sys.executable, '-c', "raise SystemExit('failed assertion')"]])
+        data = self.factory.run(self.submit())
+        self.assertEqual(('failed', 2), (data['state'], data['attempt']))
+        self.assertIn('failed assertion', data['feedback'])
+        self.assertNotIn('reviewer', [role for role, prompt in self.agents.prompts])
+        self.assertTrue(any('failed assertion' in prompt for role, prompt in self.agents.prompts if role == 'worker'))
+
+    def test_review_can_reject_passing_checks(self):
+        self.agents.reject = True
+        data = self.factory.run(self.submit())
+        self.assertEqual('failed', data['state'])
+        self.assertIn('revue en échec', data['feedback'])
+
+    def test_clarification_and_stale_base(self):
+        job = self.submit()
+        self.agents.plan['question'] = 'Which variant?'
+        self.assertEqual('clarify', self.factory.run(job)['state'])
+        self.factory.answer(job, 'Use the compact one')
+        self.agents.plan['question'] = ''
+        data = self.factory.run(job)
+        self.assertEqual('verified', data['state'], data['feedback'])
+        self.assertTrue(any('compact one' in p for _, p in self.agents.prompts))
+        git(self.repo, 'commit', '--allow-empty', '-m', 'new base')
+        with self.assertRaisesRegex(FactoryError, 'avancé'):
+            self.factory.approve(job, data['candidate'])
+
+    def test_dependency_validation(self):
+        def validate(tasks):
+            validate_plan(dict(question='', criteria=['pass'], tasks=tasks), 6, ['check.py'])
+        validate([task('one'), task('two', ['one'])])
+        second = dict(task('two'), files=['one.txt'])
+        with self.assertRaises(FactoryError):
+            validate([task('one'), second])
+        validate([task('one'), dict(second, depends_on=['one'])])
+        for tasks in ([task('one', ['one'])], [dict(task('one'), files=['../bad'])],
+                      [dict(task('one'), files=['check.py'])]):
+            with self.assertRaises(FactoryError):
+                validate(tasks)
+
+    def test_cli_and_orch_import(self):
+        plan = self.root / 'orchestre.yaml'
+        plan.write_text(json.dumps({'projects': [{'project_id': 'app', 'tasks': [
+            dict(id='A1', title='Try it', done_when=['works'])]}]}))
+        cli = [sys.executable, '-m', 'softwarefactory', '--home', str(self.factory.store.home)]
+        payload = subprocess.check_output([*cli, 'import-orch', 'app', 'A1', '--plan', str(plan)])
+        job = json.loads(payload)['id']
+        row = json.loads(subprocess.check_output([*cli, 'status', job]))
+        self.assertEqual(['works'], json.loads(row['request'])['criteria'])

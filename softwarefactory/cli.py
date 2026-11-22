@@ -1,0 +1,119 @@
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from .engine import Factory
+from .storage import Busy, FactoryError
+
+
+def parser():
+    root = argparse.ArgumentParser(prog='sfactory', description="Coordination d'agents de développement")
+    root.add_argument('--home', help='répertoire de travail persistant')
+    commands = root.add_subparsers(dest='command', required=True)
+    init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
+    init.add_argument('project')
+    init.add_argument('--repo', default='.')
+    init.add_argument('--branch')
+    init.add_argument('--check', action='append', required=True, help='commande et arguments, répétable')
+    init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
+    init.add_argument('--parallel', type=int, default=2)
+    init.add_argument('--attempts', type=int, default=2)
+    init.add_argument('--timeout', type=int, default=900, help='budget en secondes')
+    init.add_argument('--max-tasks', type=int, default=6)
+    init.add_argument('--model', help='modèle Codex à utiliser')
+    submit = commands.add_parser('submit', help='enregistrer une demande ou la traiter immédiatement')
+    submit.add_argument('project')
+    submit.add_argument('request')
+    submit.add_argument('--source', help='identifiant stable pour le rejeu')
+    submit.add_argument('--case', help='signature commune de reproduction pour grouper les demandes en file')
+    submit.add_argument('--run', action='store_true')
+    orch = commands.add_parser('import-orch', help='importer une tâche Orchestre par identifiant')
+    orch.add_argument('project')
+    orch.add_argument('task')
+    orch.add_argument('--plan', type=Path, default=Path.home() / 'lab/orch/orchestre.yaml')
+    run = commands.add_parser('run', help='traiter ou reprendre une demande')
+    run.add_argument('job')
+    status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
+    status.add_argument('job', nargs='?')
+    answer = commands.add_parser('answer', help='répondre à la question du coordinateur')
+    answer.add_argument('job')
+    answer.add_argument('text')
+    approve = commands.add_parser('approve', help='matérialiser le candidat vérifié sur une branche locale')
+    approve.add_argument('job')
+    approve.add_argument('sha')
+    work = commands.add_parser('work', help='consommer les demandes persistées')
+    work.add_argument('--once', action='store_true')
+    work.add_argument('--interval', type=float, default=3)
+    return root
+
+
+def import_orch(factory, args):
+    import yaml
+    plan = yaml.safe_load(args.plan.read_text()) or {}
+    for project in plan.get('projects', []):
+        if project.get('project_id') != args.project:
+            continue
+        for task in project.get('tasks', []):
+            if task.get('id') == args.task:
+                request = {'title': task.get('title'), 'request': task.get('source_request'),
+                           'criteria': task.get('done_when', [])}
+                if not request['title'] and not request['request']:
+                    raise FactoryError('tâche sans demande')
+                return factory.submit(args.project, json.dumps(request, ensure_ascii=False),
+                                      'orch:' + args.project + '/' + args.task)
+    raise FactoryError('tâche Orchestre introuvable')
+
+
+def dispatch(factory, args):
+    if args.command == 'init':
+        factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
+                         args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)
+        return {'project': args.project}
+    if args.command == 'submit':
+        job = factory.submit(args.project, args.request, args.source or 'manual:' + uuid.uuid4().hex, args.case)
+        return factory.run(job) if args.run else {'id': job}
+    if args.command == 'import-orch':
+        return {'id': import_orch(factory, args)}
+    if args.command == 'run':
+        return factory.run(args.job)
+    if args.command == 'answer':
+        factory.answer(args.job, args.text)
+        return {'id': args.job, 'state': 'queued'}
+    if args.command == 'approve':
+        return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
+    if args.command == 'status':
+        return factory.status(args.job) if args.job else factory.store.list()
+    if args.interval <= 0:
+        raise FactoryError('--interval doit être positif')
+    while True:
+        for job in factory.store.list():
+            if job['state'] in ('queued', 'running', 'retry'):
+                try:
+                    result = factory.run(job['id'])
+                    print(json.dumps({'id': job['id'], 'state': result['state']}), flush=True)
+                except Busy:
+                    continue
+        if args.once:
+            return
+        time.sleep(args.interval)
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        result = dispatch(Factory(args.home), args)
+        if result is not None:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        if isinstance(result, dict) and result.get('state') == 'failed' and args.command != 'status':
+            return 1
+        return 0
+    except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130

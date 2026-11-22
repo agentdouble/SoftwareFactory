@@ -1,0 +1,135 @@
+import fcntl
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+
+class FactoryError(Exception):
+    pass
+
+
+class Busy(FactoryError):
+    pass
+
+
+class Store:
+    def __init__(self, home):
+        self.home = Path(home).expanduser().resolve()
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.connection() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, profile TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS jobs(
+                    id TEXT PRIMARY KEY, project TEXT NOT NULL, source TEXT NOT NULL,
+                    request TEXT NOT NULL, profile TEXT NOT NULL, base TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
+                    plan TEXT, candidate TEXT, feedback TEXT NOT NULL DEFAULT '',
+                    elapsed REAL NOT NULL DEFAULT 0, UNIQUE(project, source)
+                );
+                CREATE TABLE IF NOT EXISTS signals(
+                    project TEXT NOT NULL, source TEXT NOT NULL, request TEXT NOT NULL,
+                    case_key TEXT, job TEXT NOT NULL, PRIMARY KEY(project, source)
+                );
+                CREATE INDEX IF NOT EXISTS signals_case ON signals(project, case_key);
+                INSERT OR IGNORE INTO signals(project,source,request,job) SELECT project,source,request,id FROM jobs;
+                CREATE TABLE IF NOT EXISTS events(
+                    seq INTEGER PRIMARY KEY, job TEXT NOT NULL,
+                    time TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    kind TEXT NOT NULL, detail TEXT NOT NULL
+                );
+            """)
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.home / 'factory.sqlite3', timeout=15)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def register(self, name, profile):
+        with self.connection() as db:
+            db.execute('INSERT OR REPLACE INTO projects VALUES (?,?)', (name, json.dumps(profile)))
+
+    def profile(self, name):
+        with self.connection() as db:
+            row = db.execute('SELECT profile FROM projects WHERE name=?', (name,)).fetchone()
+        if row is None:
+            raise FactoryError(f'projet inconnu: {name}')
+        return json.loads(row[0])
+
+    def submit(self, project, source, request, profile, base, case_key=None):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = db.execute('SELECT job,request FROM signals WHERE project=? AND source=?',
+                                  (project, source)).fetchone()
+            if existing:
+                if existing['request'] != request:
+                    raise FactoryError('cet identifiant source désigne déjà une demande différente')
+                return existing['job']
+            encoded = json.dumps(profile)
+            related = db.execute("""
+                SELECT j.id FROM signals s JOIN jobs j ON s.job=j.id
+                WHERE s.project=? AND s.case_key=? AND j.base=? AND j.profile=? AND j.state='queued'
+                ORDER BY j.rowid LIMIT 1
+            """, (project, case_key, base, encoded)).fetchone() if case_key else None
+            job = related['id'] if related else uuid.uuid4().hex
+            if not related:
+                db.execute('INSERT INTO jobs(id,project,source,request,profile,base) VALUES (?,?,?,?,?,?)',
+                           (job, project, source, request, encoded, base))
+            db.execute('INSERT INTO signals VALUES (?,?,?,?,?)', (project, source, request, case_key, job))
+            db.execute('INSERT INTO events(job,kind,detail) VALUES (?,?,?)',
+                       (job, 'signal_attached' if related else 'queued', source))
+            return job
+
+    def signals(self, job):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                'SELECT source,request,case_key FROM signals WHERE job=? ORDER BY rowid', (job,))]
+
+    def job(self, job):
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
+        if row is None:
+            raise FactoryError(f'demande inconnue: {job}')
+        data = dict(row)
+        for key in ('profile', 'plan'):
+            if data[key] is not None:
+                data[key] = json.loads(data[key])
+        return data
+
+    def list(self):
+        with self.connection() as db:
+            rows = db.execute('SELECT id, project, source, state, attempt, candidate FROM jobs ORDER BY rowid')
+            return [dict(row) for row in rows]
+
+    def events(self, job):
+        with self.connection() as db:
+            return [dict(r) for r in db.execute(
+                'SELECT seq,time,kind,detail FROM events WHERE job=? ORDER BY seq', (job,))]
+
+    def record(self, job, kind, detail='', **changes):
+        with self.connection() as db:
+            if changes:
+                fields = ','.join(f'{key}=?' for key in changes)
+                db.execute(f'UPDATE jobs SET {fields} WHERE id=?', (*changes.values(), job))
+            db.execute('INSERT INTO events(job,kind,detail) VALUES (?,?,?)', (job, kind, detail))
+
+    def directory(self, job):
+        self.job(job)
+        path = self.home / 'runs' / job
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @contextmanager
+    def claim(self, job):
+        with (self.directory(job) / 'lock').open('a') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise Busy('demande déjà en cours') from exc
+            yield handle.fileno()

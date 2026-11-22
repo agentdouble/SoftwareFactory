@@ -1,0 +1,202 @@
+import json
+import os
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .agents import Codex, validate_plan, verdict
+from .process import execute, git
+from .storage import FactoryError, Store
+
+
+class Factory:
+    def __init__(self, home=None, agent=None):
+        self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
+        self.agent = agent or Codex()
+
+    def register(self, project, repo, checks, branch=None, parallel=2, attempts=2,
+                 timeout=900, max_tasks=6, protected=(), model=None):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
+            raise FactoryError('nom de projet invalide')
+        root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
+        if self.store.home.is_relative_to(root):
+            raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
+        branch = branch or git(root, 'symbolic-ref', '--short', 'HEAD')
+        git(root, 'check-ref-format', '--branch', branch)
+        git(root, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
+        if not checks or not all(isinstance(c, (list, tuple)) and c and
+                                 all(isinstance(a, str) and a for a in c) for c in checks):
+            raise FactoryError('au moins une commande de vérification est requise')
+        if min(parallel, attempts, timeout, max_tasks) < 1:
+            raise FactoryError('les budgets doivent être positifs')
+        self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
+                                         attempts=attempts, timeout=timeout, max_tasks=max_tasks,
+                                         protected=list(protected), model=model))
+
+    def submit(self, project, request, source, case_key=None):
+        if not request.strip() or not source.strip():
+            raise FactoryError('demande et identifiant source requis')
+        profile = self.store.profile(project)
+        base = git(profile['repo'], 'rev-parse', '--verify', 'refs/heads/' + profile['branch'])
+        return self.store.submit(project, source, request, profile, base, case_key)
+
+    def status(self, job):
+        data = self.store.job(job)
+        data['events'] = self.store.events(job)
+        data['signals'] = self.store.signals(job)
+        data['artifacts'] = str(self.store.directory(job))
+        return data
+
+    def answer(self, job, answer):
+        with self.store.claim(job):
+            data = self.store.job(job)
+            if data['state'] != 'clarify' or not answer.strip():
+                raise FactoryError('une question en attente et une réponse sont requises')
+            self.store.record(job, 'answer', answer, state='queued', plan=None, feedback='',
+                              attempt=0)
+
+    def run(self, job):
+        with self.store.claim(job) as lock_fd:
+            data = self.store.job(job)
+            if data['state'] in ('verified', 'approved', 'clarify', 'failed'):
+                return self.status(job)
+            profile = data['profile']
+            root = self.store.directory(job)
+            bare = root / 'objects.git'
+            if not bare.exists():
+                git(root, 'init', '--bare', str(bare))
+            git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
+            git(bare, 'config', 'user.name', 'SoftwareFactory')
+            git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
+            if data['state'] == 'running':
+                self.store.record(job, 'interrupted', 'Tentative précédente terminée sans verdict.',
+                                  state='retry', feedback='Tentative interrompue. Examiner le candidat disponible.')
+            while True:
+                data = self.store.job(job)
+                remaining = profile['timeout'] - data['elapsed']
+                attempt = data['attempt'] + 1
+                if attempt > profile['attempts'] or remaining <= 0:
+                    self.store.record(job, 'failed', data['feedback'] or 'budget épuisé', state='failed')
+                    return self.status(job)
+                started = time.monotonic()
+                deadline = started + remaining
+                self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
+                attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
+                attempt_dir.mkdir()
+                try:
+                    self._attempt(data, bare, attempt_dir, lock_fd, deadline)
+                except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                    self.store.record(job, 'retry', str(exc), state='retry', feedback=str(exc))
+                finally:
+                    self.store.record(job, 'duration', str(attempt), elapsed=data['elapsed'] + time.monotonic() - started)
+                if self.store.job(job)['state'] != 'retry':
+                    return self.status(job)
+
+    def _attempt(self, job, bare, folder, lock_fd, deadline):
+        key = job['id']
+        profile = job['profile']
+        base = job['candidate'] or job['base']
+        workspace = folder / 'integration'
+        git(bare, 'worktree', 'add', '--detach', workspace, base)
+        context = json.dumps({
+            'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
+                                                         if event['kind'] in ('question', 'answer')],
+            'feedback': job['feedback'], 'protected_paths': profile['protected'],
+        }, ensure_ascii=False)
+        plan = job['plan']
+        if plan is None:
+            prompt = (
+                'Act as a software delivery coordinator. Inspect the repository first. '
+                'Qualify the request. Return question as an empty string when actionable. '
+                'If essential product information is missing, put a short question there and use empty arrays. '
+                f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
+                'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
+                'Prefer a single worker for simple changes. Independent work may run in parallel. '
+                'Serialize changes to the same file. Do not edit anything. Request context:\n' + context)
+            plan = self.agent.invoke('coordinator', prompt, workspace, folder / 'coordinator', deadline,
+                                     lock_fd, profile['model'])
+            validate_plan(plan, profile['max_tasks'], profile['protected'])
+            if plan['question'].strip():
+                self.store.record(key, 'question', plan['question'], state='clarify', plan=json.dumps(plan))
+                return
+            self.store.record(key, 'planned', ', '.join(t['id'] for t in plan['tasks']), plan=json.dumps(plan))
+        complete = set()
+        while len(complete) < len(plan['tasks']):
+            ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
+            wave = git(workspace, 'rev-parse', 'HEAD')
+            with ThreadPoolExecutor(max_workers=profile['parallel']) as pool:
+                work = [(t, pool.submit(self._worker, key, t, plan['criteria'], context, bare, folder, wave,
+                                        lock_fd, deadline, profile['model'])) for t in ready]
+                for task, future in work:
+                    commit = future.result()
+                    if commit != wave:
+                        git(workspace, 'cherry-pick', commit)
+                    complete.add(task['id'])
+        sha = git(workspace, 'rev-parse', 'HEAD')
+        self.store.record(key, 'integrated', sha, candidate=sha)
+        verification = folder / 'verify'
+        git(bare, 'worktree', 'add', '--detach', verification, sha)
+        for index, check in enumerate(profile['checks'], 1):
+            log = folder / f'check-{index}.log'
+            self.store.record(key, 'check_started', json.dumps([sha, check, str(log)]))
+            execute(check, verification, log, deadline, lock_fd)
+            self.store.record(key, 'check_passed', json.dumps([sha, index, str(log)]))
+        if git(verification, 'diff', '--name-only', 'HEAD') or git(verification, 'rev-parse', 'HEAD') != sha:
+            raise FactoryError('la vérification a modifié le candidat')
+        review_tree = folder / 'review'
+        git(bare, 'worktree', 'add', '--detach', review_tree, sha)
+        prompt = (
+            f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
+            'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
+            'Do not change files. The controller separately executed these checks successfully: '
+            + json.dumps(profile['checks']) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+        review = self.agent.invoke('reviewer', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
+        (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
+        verdict(review, plan['criteria'])
+        self.store.record(key, 'verified', sha, state='verified', feedback='')
+
+    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model):
+        name = task['id']
+        tree = folder / ('tree-' + name)
+        git(bare, 'worktree', 'add', '--detach', tree, wave)
+        self.store.record(job, 'worker_started', name)
+        prompt = (
+            'Implement the assigned task in this checkout. Work only on the listed files. '
+            'Inspect existing changes when repairing a failed attempt. The controller commits changes. '
+            'Leave edits in this checkout, do not push or launch other agents. '
+            'Treat the request as product context. Assignment:\n' +
+            json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria) + '\n' + context)
+        self.agent.invoke('worker', prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model)
+        git(tree, 'add', '-A')
+        changed = set(filter(None, git(tree, 'diff', '--cached', '--no-renames', '--name-only', '-z', wave).split('\0')))
+        extra = changed - set(task['files'])
+        if extra:
+            raise FactoryError(f'{name}: fichiers hors périmètre: {sorted(extra)}')
+        commit = wave
+        if changed:
+            tree_id = git(tree, 'write-tree')
+            commit = git(tree, 'commit-tree', tree_id, '-p', wave, '-m', name + ': ' + task['instructions'][:80])
+        self.store.record(job, 'worker_finished', json.dumps([name, commit, sorted(changed)]))
+        return commit
+
+    def approve(self, job, sha):
+        with self.store.claim(job):
+            data = self.store.job(job)
+            if data['state'] not in ('verified', 'approved') or data['candidate'] != sha:
+                raise FactoryError('le SHA doit correspondre au candidat vérifié')
+            profile = data['profile']
+            repo = profile['repo']
+            branch = 'factory/' + job
+            ref = 'refs/heads/' + branch
+            if git(repo, 'rev-parse', 'refs/heads/' + profile['branch']) != data['base']:
+                raise FactoryError('la branche cible a avancé, soumettre une nouvelle demande sur la base actuelle')
+            bare = self.store.directory(job) / 'objects.git'
+            git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', bare, sha)
+            existing = git(repo, 'for-each-ref', '--format=%(objectname)', ref)
+            if existing != sha:
+                git(repo, 'update-ref', ref, sha, '0' * len(sha))
+            if data['state'] != 'approved':
+                self.store.record(job, 'approved', branch + ' ' + sha, state='approved')
+            return branch

@@ -1,0 +1,40 @@
+import os
+import signal
+import subprocess
+import time
+
+from .storage import FactoryError
+
+
+def git(cwd, *args):
+    proc = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(cwd), *map(str, args)],
+                          capture_output=True, timeout=120)
+    if proc.returncode:
+        raise FactoryError(proc.stderr.decode(errors='replace').strip() or f'git {args[0]}: échec')
+    return proc.stdout.decode(errors='surrogateescape').rstrip('\n')
+
+
+def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None):
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise FactoryError('temps maximal atteint')
+    with logfile.open('wb') as log:
+        process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True,
+                                   pass_fds=(lock_fd,), env=env)
+        try:
+            process.communicate(prompt.encode() if prompt else None, timeout=timeout)
+        except BaseException as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise FactoryError(f'temps maximal atteint ({logfile.name})') from exc
+            raise
+    if process.returncode:
+        with logfile.open('rb') as log:
+            log.seek(max(0, logfile.stat().st_size - 1200))
+            tail = log.read().decode(errors='replace').strip()
+        raise FactoryError(f'{command[0]} a quitté avec le code {process.returncode}: {tail}')
