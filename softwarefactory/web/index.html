@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Suivi des agents · SoftwareFactory</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><div class="wrap mast"><div class="brand"><i class="brandmark" aria-hidden="true"></i>SoftwareFactory</div><span id="connection" role="status" class="connection">Connexion…</span></div></header>
+  <main class="wrap">
+    <section class="intro">
+      <div><h1>Suivi des agents</h1><div id="request-info"></div></div>
+      <label class="picker">Demande suivie<select id="job-picker"><option>Chargement…</option></select></label>
+    </section>
+    <p id="notice" role="status" hidden></p>
+    <div id="workspace" hidden>
+      <div class="columns">
+        <section class="board panel">
+          <div class="panel-head"><h2>Agents</h2><span class="count" id="working"></span></div>
+          <div id="runs"></div>
+        </section>
+        <section class="panel log-panel">
+          <div class="panel-head"><h2>Journal</h2><span class="clock-mark" aria-hidden="true">◷</span></div>
+          <div id="journal"></div>
+        </section>
+      </div>
+      <details id="feedback" hidden><summary>Diagnostic de la demande</summary><pre></pre></details>
+    </div>
+  </main>
+</body>
+</html>

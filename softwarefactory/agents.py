@@ -98,7 +98,7 @@ class Agent(Protocol):
 
 
 class Codex:
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None):
         output.mkdir(parents=True, exist_ok=True)
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
@@ -111,7 +111,7 @@ class Codex:
             schema_file = output / 'schema.json'
             schema_file.write_text(json.dumps(schema))
             command.extend(['--output-schema', str(schema_file)])
-        execute([*command, '-'], cwd, output / 'agent.log', deadline, lock_fd, prompt)
+        execute([*command, '-'], cwd, output / 'agent.log', deadline, lock_fd, prompt, on_spawn=on_spawn)
         if not message.exists():
             raise FactoryError(f'{role}: réponse absente')
         result = message.read_text().strip()

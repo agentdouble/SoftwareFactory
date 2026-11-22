@@ -39,6 +39,7 @@ class Store:
                     time TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                     kind TEXT NOT NULL, detail TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS events_job_seq ON events(job,seq);
             """)
 
     @contextmanager

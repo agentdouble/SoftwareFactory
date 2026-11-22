@@ -15,3 +15,6 @@ sfactory = "softwarefactory.cli:main"
 
 [tool.setuptools]
 packages = ["softwarefactory"]
+
+[tool.setuptools.package-data]
+softwarefactory = ["web/*.html", "web/*.css", "web/*.js"]

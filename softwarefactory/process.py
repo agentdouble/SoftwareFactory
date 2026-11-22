@@ -14,7 +14,7 @@ def git(cwd, *args):
     return proc.stdout.decode(errors='surrogateescape').rstrip('\n')
 
 
-def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None):
+def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, on_spawn=None):
     timeout = deadline - time.monotonic()
     if timeout <= 0:
         raise FactoryError('temps maximal atteint')
@@ -23,6 +23,8 @@ def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None):
                                    stderr=subprocess.STDOUT, start_new_session=True,
                                    pass_fds=(lock_fd,), env=env)
         try:
+            if on_spawn:
+                on_spawn(process.pid)
             process.communicate(prompt.encode() if prompt else None, timeout=timeout)
         except BaseException as exc:
             try:

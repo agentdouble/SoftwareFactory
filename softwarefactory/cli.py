@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .dashboard import PORT, serve
 from .engine import Factory
 from .github import deliver
 from .progress import run_with_progress
@@ -43,6 +44,10 @@ def parser():
     run.add_argument('job')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
+    watch = commands.add_parser('watch', help='voir les agents en direct dans le navigateur')
+    watch.add_argument('job', nargs='?')
+    watch.add_argument('--port', type=int, default=PORT)
+    watch.add_argument('--no-open', action='store_true', help='afficher le lien sans ouvrir le navigateur')
     answer = commands.add_parser('answer', help='répondre à la question du coordinateur')
     answer.add_argument('job')
     answer.add_argument('text')
@@ -95,6 +100,8 @@ def dispatch(factory, args):
         return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
     if args.command == 'status':
         return factory.status(args.job) if args.job else factory.store.list()
+    if args.command == 'watch':
+        return serve(factory.store, args.job, args.port, sys.stdout.isatty() and not args.no_open)
     if args.interval <= 0:
         raise FactoryError('--interval doit être positif')
     while True:

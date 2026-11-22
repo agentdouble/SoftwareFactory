@@ -19,6 +19,12 @@ sfactory run "$job"
 
 Le pilote initialise un petit dépôt Git, constate que son test échoue et soumet deux corrections indépendantes. Une fois la demande `verified`, le champ `candidate` contient le SHA testé. Le plan, les événements horodatés et le chemin des preuves sont disponibles avec `sfactory status "$job"`.
 
+## Voir les agents en direct
+
+Lancer `sfactory watch` dans un deuxième terminal. Le navigateur ouvre le suivi local, actualisé chaque seconde. Par défaut, il suit la demande active. Le sélecteur permet de rester sur une demande précise ou de revoir une exécution terminée. Les barres partagent l’échelle temporelle de chaque tentative et montrent quand plusieurs workers travaillent en parallèle. Pour les nouveaux appels Codex, chaque ligne affiche aussi le PID du processus lancé.
+
+`sfactory watch ID` ouvre directement la demande. Le serveur écoute sur `127.0.0.1:8741` et se ferme avec Ctrl+C dans son terminal. `--no-open` affiche uniquement l’adresse et `--port 0` choisit un port libre. Utiliser le même `--home` ou `SFACTORY_HOME` que le processus à observer. L’accueil interactif donne le lien direct quand le suivi est déjà ouvert sur le port habituel.
+
 ## Brancher un projet
 
 ```sh

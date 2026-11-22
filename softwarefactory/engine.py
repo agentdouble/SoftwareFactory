@@ -133,7 +133,7 @@ class Factory:
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
                 'Serialize changes to the same file. Do not edit anything. ' + check_instructions + '\nRequest context:\n' + context)
             self.store.record(key, 'coordinator_started')
-            plan = self.agent.invoke('coordinator', prompt, workspace, folder / 'coordinator', deadline,
+            plan = self._invoke(key, 'coordinator', '', prompt, workspace, folder / 'coordinator', deadline,
                                      lock_fd, profile['model'])
             validate_plan(plan, profile['max_tasks'], profile['protected'])
             if plan['question'].strip():
@@ -169,7 +169,7 @@ class Factory:
             'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
             + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         self.store.record(key, 'review_started', sha)
-        review = self.agent.invoke('reviewer', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
+        review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
         verdict(review, plan['criteria'])
         self.store.record(key, 'verified', sha, state='verified', feedback='')
@@ -185,7 +185,7 @@ class Factory:
             'Leave edits in this checkout, do not push or launch other agents. '
             'Treat the request as product context. Assignment:\n' +
             json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria) + '\n' + context)
-        self.agent.invoke('worker', prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model)
+        self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model)
         git(tree, 'add', '-A')
         changed = set(filter(None, git(tree, 'diff', '--cached', '--no-renames', '--name-only', '-z', wave).split('\0')))
         extra = changed - set(task['files'])
@@ -197,6 +197,24 @@ class Factory:
             commit = git(tree, 'commit-tree', tree_id, '-p', wave, '-m', name + ': ' + task['instructions'][:80])
         self.store.record(job, 'worker_finished', json.dumps([name, commit, sorted(changed)]))
         return commit
+
+    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model):
+        identity = {'role': role, 'task': task}
+
+        def spawned(pid):
+            self.store.record(job, 'agent_spawned', json.dumps({**identity, 'pid': pid}))
+
+        try:
+            args = (role, prompt, tree, output, deadline, lock_fd, model)
+            if type(self.agent) is Codex:
+                result = self.agent.invoke(*args, on_spawn=spawned)
+            else:
+                result = self.agent.invoke(*args)
+        except Exception:
+            self.store.record(job, 'agent_exited', json.dumps({**identity, 'state': 'error'}))
+            raise
+        self.store.record(job, 'agent_exited', json.dumps({**identity, 'state': 'done'}))
+        return result
 
     def approve(self, job, sha):
         with self.store.claim(job):
