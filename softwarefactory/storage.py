@@ -115,10 +115,10 @@ class Store:
             rows = db.execute('SELECT id, project, source, state, attempt, candidate FROM jobs ORDER BY rowid')
             return [dict(row) for row in rows]
 
-    def events(self, job):
+    def events(self, job, after=0):
         with self.connection() as db:
             return [dict(r) for r in db.execute(
-                'SELECT seq,time,kind,detail FROM events WHERE job=? ORDER BY seq', (job,))]
+                'SELECT seq,time,kind,detail FROM events WHERE job=? AND seq>? ORDER BY seq', (job, after))]
 
     def record(self, job, kind, detail='', **changes):
         with self.connection() as db:

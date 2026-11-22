@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .engine import Factory
 from .github import deliver
+from .progress import run_with_progress
 from .storage import Busy, FactoryError
 from .welcome import welcome
 
@@ -80,11 +81,11 @@ def dispatch(factory, args):
         return {'project': args.project}
     if args.command == 'submit':
         job = factory.submit(args.project, args.request, args.source or 'manual:' + uuid.uuid4().hex, args.case)
-        return factory.run(job) if args.run else {'id': job}
+        return run_with_progress(factory, job) if args.run else {'id': job}
     if args.command == 'import-orch':
         return {'id': import_orch(factory, args)}
     if args.command == 'run':
-        return factory.run(args.job)
+        return run_with_progress(factory, args.job)
     if args.command == 'answer':
         factory.answer(args.job, args.text)
         return {'id': args.job, 'state': 'queued'}

@@ -27,12 +27,33 @@ class WelcomeTest(unittest.TestCase):
 
     def test_interactive_launch_registers_then_runs_from_current_repo(self):
         result = {'state': 'verified', 'candidate': 'abc'}
-        with chdir(self.repo), patch('builtins.input', side_effect=['', 'Ajouter un filtre']), \
+        with chdir(self.repo), patch('builtins.input', side_effect=['', 'Ajouter un filtre', '.']), \
                 patch.object(self.factory, 'run', return_value=result) as run, redirect_stdout(io.StringIO()) as out:
             self.assertEqual(0, welcome(self.factory))
         job = self.factory.store.job(run.call_args.args[0])
         self.assertEqual(('test', 'Ajouter un filtre'), (job['project'], job['request']))
         self.assertEqual([], job['profile']['checks'])
+        self.assertIn('Commit vérifié : abc', out.getvalue())
+
+    def test_paste_and_inline_answer_resume_the_same_job(self):
+        requests = ['Un jeu rapide', '', 'sur le web.', '.', 'Une cible', 'au toucher', '.']
+        self.factory.register('game', self.repo)
+
+        def run(job):
+            row = self.factory.store.job(job)
+            self.assertEqual('Un jeu rapide\n\nsur le web.', row['request'])
+            if any(e['kind'] == 'answer' for e in self.factory.store.events(job)):
+                return {'state': 'verified', 'candidate': 'abc'}
+            self.factory.store.record(job, 'question', 'Quelle mécanique ?', state='clarify')
+            return {'state': 'clarify', 'plan': {'question': 'Quelle mécanique ?'}}
+
+        with chdir(self.repo), patch('builtins.input', side_effect=requests), \
+                patch.object(self.factory, 'run', side_effect=run), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, welcome(self.factory))
+        job, = self.factory.store.list()
+        answers = [e['detail'] for e in self.factory.store.events(job['id']) if e['kind'] == 'answer']
+        self.assertEqual(['Une cible\nau toucher'], answers)
+        self.assertIn('Quelle mécanique ?', out.getvalue())
         self.assertIn('Commit vérifié : abc', out.getvalue())
 
     def test_can_select_existing_repo_from_outside_and_leave(self):

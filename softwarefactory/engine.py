@@ -132,6 +132,7 @@ class Factory:
                 'Criteria describe observable requested outcomes. Keep incidental setup and tool diagnostics out of them. '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
                 'Serialize changes to the same file. Do not edit anything. ' + check_instructions + '\nRequest context:\n' + context)
+            self.store.record(key, 'coordinator_started')
             plan = self.agent.invoke('coordinator', prompt, workspace, folder / 'coordinator', deadline,
                                      lock_fd, profile['model'])
             validate_plan(plan, profile['max_tasks'], profile['protected'])
@@ -167,6 +168,7 @@ class Factory:
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
             'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
             + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+        self.store.record(key, 'review_started', sha)
         review = self.agent.invoke('reviewer', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
         verdict(review, plan['criteria'])
