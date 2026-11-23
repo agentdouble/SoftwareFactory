@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .branches import DEV
 from .dashboard import PORT, serve
 from .engine import Factory
 from .github import deliver
@@ -23,7 +24,7 @@ def parser():
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
-    init.add_argument('--branch')
+    init.add_argument('--branch', choices=[DEV], help='branche de développement du projet')
     init.add_argument('--check', action='append', default=[], help='imposer une commande de test (sinon choisie par le coordinateur), répétable')
     init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
     init.add_argument('--parallel', type=int, default=2)

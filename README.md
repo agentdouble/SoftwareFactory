@@ -8,7 +8,7 @@ Dans le dépôt, lancer `sfactory`. Le formulaire sélectionne le projet et plac
 
 Le coordinateur inspecte les tests et choisit comment vérifier la demande. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0. Les commandes `run` et `submit --run` conservent leur sortie JSON et affichent la progression sur la sortie d’erreur quand celle-ci est un terminal.
 
-Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le pilote utilise les modèles du compte Codex connecté.
+Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le coordinateur, les workers et le vérificateur utilisent le modèle du projet avec un effort de raisonnement `high`. Le modèle et l’effort effectifs figurent dans le fichier `agent.log` de chaque rôle.
 
 ```sh
 uv tool install --editable .
@@ -25,7 +25,7 @@ Le terminal de `sfactory` affiche en direct le coordinateur, les workers, leur P
 
 Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0.1:8741`. Il présente les durées des agents sur une échelle commune et permet de consulter les tentatives précédentes. Utiliser le même `--home` ou `SFACTORY_HOME` que la demande.
 
-Pour publier les PR de tâche, connecter `origin` au dépôt GitHub, y pousser la branche de départ et authentifier Git ainsi que `gh` avec les droits de publication. Le terminal affiche les liens et les erreurs de publication. `sfactory status ID` les conserve dans `task_prs`. Après avoir rétabli l’accès, `sfactory run ID` reprend les publications en attente, y compris pour une demande terminée. Une correction ultérieure de la même tâche met à jour sa branche et sa PR.
+Pour publier les PR de tâche, connecter `origin` au dépôt GitHub et authentifier Git et `gh` avec les droits de publication. Le terminal affiche les liens et les erreurs de publication. `sfactory status ID` les conserve dans `task_prs`. Après avoir rétabli l’accès, `sfactory run ID` reprend les publications en attente, y compris pour une demande terminée. Une correction ultérieure de la même tâche met à jour sa branche et sa PR.
 
 ## Brancher un projet
 
@@ -33,6 +33,8 @@ Pour publier les PR de tâche, connecter `origin` au dépôt GitHub, y pousser l
 sfactory init boutique --repo /chemin/vers/boutique
 sfactory submit boutique "Conserver le filtre choisi après rechargement" --source support:184 --run
 ```
+
+À l’inscription du projet ou à sa prochaine demande, `sfactory` prépare les branches `dev` et `prod` et crée celles qui manquent sur `origin` s’il est configuré. Pour un dépôt neuf, elles démarrent au commit initial. Chaque nouvelle demande part du commit de `dev` sur `origin`, ou de `dev` local pour un dépôt sans distant. Toutes les PR ciblent directement `dev`. Une PR dépendante inclut les changements de ses prérequis et indique leur ordre de fusion. La promotion de `dev` vers `prod` est une décision humaine. Les demandes déjà enregistrées gardent leur base historique.
 
 Par défaut, le coordinateur choisit les commandes pour chaque demande à partir des scripts, de la CI et des tests du dépôt. Si les tests existants ne couvrent pas le comportement, il prévoit un test ciblé ou une assertion exécutable. Le contrôleur enregistre les commandes du plan et les exécute dans un checkout propre du candidat avec le sandbox local de Codex. Les outils et dépendances doivent y être disponibles.
 
@@ -54,7 +56,7 @@ Pickagent peut appeler `import-orch` puis `run` avec l’identifiant retourné o
 
 ## Ce que le contrôleur vérifie
 
-Le plan contient les critères d’acceptation, les fichiers de chaque tâche et ses dépendances. Le contrôleur rejette les cycles, les chemins protégés et deux tâches indépendantes qui revendiquent le même fichier. Les tâches prêtes s’exécutent dans des worktrees distincts, avec la limite de parallélisme de la demande. Les tâches dépendantes voient les changements déjà intégrés.
+Le coordinateur choisit une tâche pour un changement simple et découpe les demandes plus larges. Par défaut, il peut planifier jusqu’à six tâches et le contrôleur lance jusqu’à deux workers en parallèle. `--max-tasks` et `--parallel` ajustent ces limites à l’inscription du projet. Le plan contient les critères d’acceptation, les fichiers et les dépendances. Le contrôleur rejette les cycles, les chemins protégés et deux tâches indépendantes qui revendiquent le même fichier. Chaque worker dispose de son propre worktree et reçoit les changements de ses prérequis.
 
 Le contrôleur compare les fichiers réellement modifiés au périmètre annoncé et construit les commits dans un dépôt de travail isolé. Il lance les checks sur leur résultat combiné. Un agent de revue en lecture seule inspecte ensuite le candidat dans un autre checkout et rend un résultat motivé pour chaque critère. Un échec déclenche une tentative avec le diagnostic et le dernier candidat intégré, dans la limite du budget.
 

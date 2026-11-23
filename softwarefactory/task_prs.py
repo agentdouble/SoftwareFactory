@@ -4,6 +4,7 @@ import subprocess
 from .github import gh, github_slug
 from .process import git
 from .storage import FactoryError
+from .task_tree import task_tree
 
 
 def origin(repo):
@@ -42,9 +43,7 @@ def select_base(job, bare, row, dependencies):
     return wave, f"sf-base/{job['id']}/{wave}"
 
 
-def prepare(store, job, bare, row, previous, slug, dependencies):
-    if row['head']:
-        return row
+def legacy_publication(job, bare, row, previous, dependencies):
     wave, source = row['wave'], row['source']
     if previous:
         base, target, old = previous['base_sha'], previous['base_ref'], previous['head']
@@ -57,6 +56,24 @@ def prepare(store, job, bare, row, previous, slug, dependencies):
                 git(bare, 'merge-tree', '--write-tree', '--merge-base=' + wave, old, source))
         head = old if tree == git(bare, 'rev-parse', old + '^{tree}') else git(
             bare, 'commit-tree', tree, '-p', old, '-m', 'Tâche ' + row['task'])
+    return base, target, head
+
+
+def prepare(store, job, bare, row, previous, slug, dependencies):
+    if row['head']:
+        return row
+    if job['profile'].get('production_branch'):
+        base, target = job['base'], job['profile']['branch']
+        old = previous['head'] if previous else base
+        tree = task_tree(store, job, bare, row)
+        if old == row['wave'] and tree == git(bare, 'rev-parse', row['source'] + '^{tree}'):
+            head = row['source']
+        elif tree == git(bare, 'rev-parse', old + '^{tree}'):
+            head = old
+        else:
+            head = git(bare, 'commit-tree', tree, '-p', old, '-m', 'Tâche ' + row['task'])
+    else:
+        base, target, head = legacy_publication(job, bare, row, previous, dependencies)
     git(bare, 'update-ref', f"refs/sfactory/publications/{row['seq']}", head)
     with store.connection() as db:
         db.execute('UPDATE task_outputs SET head=?,base_sha=?,base_ref=?,slug=? WHERE seq=?',

@@ -54,7 +54,7 @@ def deliver(factory, job):
             raise FactoryError('PR enregistrée introuvable sur origin')
         if git(repo, 'rev-parse', 'refs/heads/' + branch) != sha:
             raise FactoryError('la branche approuvée a changé')
-        if git(repo, 'rev-parse', 'refs/heads/' + target) != data['base']:
+        if not data['profile'].get('production_branch') and git(repo, 'rev-parse', 'refs/heads/' + target) != data['base']:
             raise FactoryError('la base locale a avancé')
         push_url = git(repo, 'remote', 'get-url', '--push', 'origin')
         upstream = git(repo, 'ls-remote', '--heads', push_url, 'refs/heads/' + target).split()
