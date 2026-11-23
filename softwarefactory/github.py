@@ -7,12 +7,16 @@ from .process import git
 from .storage import FactoryError
 
 
-def github_repo(repo):
-    url = git(repo, 'remote', 'get-url', '--push', 'origin')
+def github_slug(url):
     match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+)', url)
-    if not match:
+    return match[1].removesuffix('.git') if match else None
+
+
+def github_repo(repo):
+    slug = github_slug(git(repo, 'remote', 'get-url', '--push', 'origin'))
+    if not slug:
         raise FactoryError('origin doit cibler un dépôt github.com identifiable')
-    return match[1].removesuffix('.git')
+    return slug
 
 
 def gh(repo, *args, body=None):

@@ -1,6 +1,6 @@
 # SoftwareFactory
 
-SoftwareFactory est un framework Python et une CLI pour confier une demande à une équipe d’agents de développement. Un coordinateur Codex inspecte le dépôt, pose une question si nécessaire et produit un plan. Le contrôleur valide le plan, lance les agents, assemble leurs commits et fait vérifier le résultat. La sortie est un commit identifié, ses preuves et, sur demande, une branche locale ou une PR GitHub.
+SoftwareFactory est un framework Python et une CLI pour confier une demande à une équipe d’agents de développement. Un coordinateur Codex inspecte le dépôt, pose une question si nécessaire et produit un plan. Le contrôleur lance les agents et ouvre automatiquement une PR GitHub en brouillon pour chaque tâche qui produit un changement dans son périmètre. Les tests et la revue portent ensuite sur le résultat assemblé.
 
 ## Essayer le pilote
 
@@ -24,6 +24,8 @@ Le pilote initialise un petit dépôt Git, constate que son test échoue et soum
 Le terminal de `sfactory` affiche en direct le coordinateur, les workers, leur PID, leur durée et le vérificateur. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
 
 Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0.1:8741`. Il présente les durées des agents sur une échelle commune et permet de consulter les tentatives précédentes. Utiliser le même `--home` ou `SFACTORY_HOME` que la demande.
+
+Pour publier les PR de tâche, connecter `origin` au dépôt GitHub, y pousser la branche de départ et authentifier Git ainsi que `gh` avec les droits de publication. Le terminal affiche les liens et les erreurs de publication. `sfactory status ID` les conserve dans `task_prs`. Après avoir rétabli l’accès, `sfactory run ID` reprend les publications en attente, y compris pour une demande terminée. Une correction ultérieure de la même tâche met à jour sa branche et sa PR.
 
 ## Brancher un projet
 

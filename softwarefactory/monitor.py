@@ -2,7 +2,7 @@ import fcntl
 import json
 
 from .events import event_message
-from .storage import FactoryError
+from .storage import FactoryError, latest_task_prs
 
 
 def controller_present(home, job):
@@ -115,7 +115,9 @@ def snapshot(store, selected=None):
                          (selected,)).fetchone()
         events = [dict(e) for e in db.execute(
             'SELECT seq, time, kind, detail FROM events WHERE job=? ORDER BY seq', (selected,))]
+        publications = latest_task_prs(db, selected)
     plan = json.loads(row['plan']) if row['plan'] else {}
     runs = agent_runs(events, item['state'], plan)
     return {'jobs': jobs, 'job': {**item, 'request': row['request'], 'runs': runs, 'journal': journal(events),
-                                  'feedback': row['feedback'], 'question': plan.get('question', '')}}
+                                  'feedback': row['feedback'], 'question': plan.get('question', ''),
+                                  'task_prs': publications}}

@@ -11,6 +11,7 @@ from .agents import Agent, Codex, validate_plan, verdict
 from .checks import run_checks, validate_checks
 from .process import git
 from .storage import FactoryError, Store
+from .task_prs import origin, publish_pending
 
 
 class Factory:
@@ -39,6 +40,7 @@ class Factory:
         if not request.strip() or not source.strip():
             raise FactoryError('demande et identifiant source requis')
         profile = self.store.profile(project)
+        profile['github_origin'] = origin(profile['repo'])[1]
         base = git(profile['repo'], 'rev-parse', '--verify', 'refs/heads/' + profile['branch'])
         return self.store.submit(project, source, request, profile, base, case_key)
 
@@ -46,6 +48,7 @@ class Factory:
         data = self.store.job(job)
         data['events'] = self.store.events(job)
         data['signals'] = self.store.signals(job)
+        data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))
         return data
 
@@ -59,6 +62,7 @@ class Factory:
 
     def run(self, job):
         with self.store.claim(job) as lock_fd:
+            publish_pending(self.store, job)
             data = self.store.job(job)
             if data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
                 return self.status(job)
@@ -195,7 +199,10 @@ class Factory:
         if changed:
             tree_id = git(tree, 'write-tree')
             commit = git(tree, 'commit-tree', tree_id, '-p', wave, '-m', name + ': ' + task['instructions'][:80])
-        self.store.record(job, 'worker_finished', json.dumps([name, commit, sorted(changed)]))
+            git(bare, 'update-ref', f'refs/sfactory/outputs/{name}/{commit}', commit)
+        self.store.finish_worker(job, name, wave, commit, changed)
+        if changed:
+            publish_pending(self.store, job, name)
         return commit
 
     def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model):

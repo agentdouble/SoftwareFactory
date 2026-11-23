@@ -40,6 +40,12 @@ class Store:
                     kind TEXT NOT NULL, detail TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_job_seq ON events(job,seq);
+                CREATE TABLE IF NOT EXISTS task_outputs(
+                    seq INTEGER PRIMARY KEY, job TEXT NOT NULL, task TEXT NOT NULL, wave TEXT NOT NULL,
+                    source TEXT NOT NULL, head TEXT, base_sha TEXT, base_ref TEXT, slug TEXT,
+                    state TEXT NOT NULL DEFAULT 'pending', url TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                    UNIQUE(job,task,source)
+                );
             """)
 
     @contextmanager
@@ -128,6 +134,18 @@ class Store:
                 db.execute(f'UPDATE jobs SET {fields} WHERE id=?', (*changes.values(), job))
             db.execute('INSERT INTO events(job,kind,detail) VALUES (?,?,?)', (job, kind, detail))
 
+    def finish_worker(self, job, task, wave, source, changed):
+        with self.connection() as db:
+            if changed:
+                db.execute('INSERT OR IGNORE INTO task_outputs(job,task,wave,source) VALUES (?,?,?,?)',
+                           (job, task, wave, source))
+            detail = json.dumps([task, source, sorted(changed)])
+            db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'worker_finished',?)", (job, detail))
+
+    def task_prs(self, job):
+        with self.connection() as db:
+            return latest_task_prs(db, job)
+
     def directory(self, job):
         self.job(job)
         path = self.home / 'runs' / job
@@ -142,3 +160,11 @@ class Store:
             except BlockingIOError as exc:
                 raise Busy('demande déjà en cours') from exc
             yield handle.fileno()
+
+
+def latest_task_prs(db, job):
+    return [dict(r) for r in db.execute("""
+        SELECT task,state,head,url,error,base_ref FROM task_outputs WHERE seq IN
+        (SELECT coalesce(min(CASE WHEN state!='opened' THEN seq END), max(seq))
+         FROM task_outputs WHERE job=? GROUP BY task) ORDER BY seq
+    """, (job,))]

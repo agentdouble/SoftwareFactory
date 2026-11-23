@@ -13,7 +13,8 @@ def event_message(event):
     if kind == 'worker_started':
         return f'Agent au travail · {detail}'
     if kind == 'worker_finished':
-        return f'Agent terminé · {json.loads(detail)[0]}'
+        task, _, files = json.loads(detail)
+        return f'Agent terminé · {task}' + ('' if files else ' · aucun changement')
     if kind == 'integrated':
         return f'Candidat assemblé · {detail[:12]}'
     if kind == 'check_started':
@@ -24,4 +25,7 @@ def event_message(event):
         return 'Le vérificateur relit le candidat et les résultats des tests.'
     if kind == 'retry':
         return f'Échec de la tentative · {detail}'
+    if kind == 'task_pr':
+        pr = json.loads(detail)
+        return f"PR · {pr['task']} · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
     return None

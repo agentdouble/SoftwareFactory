@@ -46,7 +46,9 @@ def frame(job):
 
 
 def publication_line(row):
-    detail = row['url'] if row['state'] == 'opened' else row['error'] or row['state']
+    detail = ' · '.join(filter(None, [row['url'], row['error']]))
+    if not detail:
+        detail = 'publication en cours'
     return printable(f'PR · {row["task"]} · {detail}')
 
 
