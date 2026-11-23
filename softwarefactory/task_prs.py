@@ -53,7 +53,8 @@ def prepare(store, job, bare, row, previous, slug, dependencies):
         old = base
     head = source
     if old != wave:
-        tree = git(bare, 'merge-tree', '--write-tree', '--merge-base=' + wave, old, source)
+        tree = (git(bare, 'rev-parse', source + '^{tree}') if wave == base else
+                git(bare, 'merge-tree', '--write-tree', '--merge-base=' + wave, old, source))
         head = old if tree == git(bare, 'rev-parse', old + '^{tree}') else git(
             bare, 'commit-tree', tree, '-p', old, '-m', 'Tâche ' + row['task'])
     git(bare, 'update-ref', f"refs/sfactory/publications/{row['seq']}", head)

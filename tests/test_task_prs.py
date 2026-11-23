@@ -110,3 +110,25 @@ class TaskPRTest(unittest.TestCase):
         result = self.factory.run(self.job)
         self.assertEqual('opened', result['task_prs'][0]['state'])
         self.assertEqual((1, 1), (team.reviews, self.created_count))
+
+    def test_retry_before_integration_replaces_task_diff_on_same_branch(self):
+        generation = 0
+        slow_calls = 0
+
+        def changes(name, review):
+            nonlocal generation, slow_calls
+            if name == 'fast':
+                generation += 1
+                return {'fast': str(generation)}
+            self.assertTrue(self.created.wait(6))
+            slow_calls += 1
+            if slow_calls == 1:
+                raise FactoryError('travail interrompu')
+            return {}
+        result = self.start(WorkerTeam([task('fast', ['fast']), task('slow', ['slow'])], changes), attempts=2)
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual('opened', result['task_prs'][0]['state'])
+        branch = f'sf-task/{self.job}/fast'
+        self.assertEqual('2', git(self.remote, 'show', branch + ':fast'))
+        self.assertEqual('1', git(self.remote, 'show', branch + '^:fast'))
+        self.assertEqual(1, self.created_count)
