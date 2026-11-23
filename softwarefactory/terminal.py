@@ -39,17 +39,17 @@ def frame(job):
             pid = f' · PID {agent["pid"]}' if agent['pid'] else ''
             lines.append(f'{branch} {name}   {STATES[agent["state"]]} {elapsed(agent)}{pid}')
     for publication in job.get('task_prs', []):
-        lines.append(publication_line(publication))
+        url = publication['url']
+        number = url.rsplit('/', 1)[-1] if url else ''
+        label = 'PR #' + number if number.isdecimal() else 'PR'
+        lines.append(f'{label} · {publication["task"]}')
+        if url:
+            lines.append(url)
+        if publication['state'] != 'opened':
+            lines.append(publication['error'] or 'Publication en cours')
     if job['journal']:
         lines.append('› ' + job['journal'][0]['text'])
     return [printable(line) for line in lines]
-
-
-def publication_line(row):
-    detail = ' · '.join(filter(None, [row['url'], row['error']]))
-    if not detail:
-        detail = 'publication en cours'
-    return printable(f'PR · {row["task"]} · {detail}')
 
 
 def follow(store, job=None, *, stopped=None, stream=None):
@@ -58,6 +58,7 @@ def follow(store, job=None, *, stopped=None, stream=None):
     stop = threading.Event() if observing else stopped
     interactive = stream.isatty() and os.environ.get('TERM') != 'dumb'
     previous = None
+    previous_frame = None
     try:
         if interactive:
             stream.write('\x1b[?1049h\x1b[?25l')
@@ -68,7 +69,9 @@ def follow(store, job=None, *, stopped=None, stream=None):
             if interactive:
                 size = shutil.get_terminal_size((100, 24))
                 visible = [s[:max(1, size.columns - 1)] for s in lines[:max(1, size.lines - 1)]]
-                stream.write('\x1b[H\x1b[J' + '\n'.join(visible))
+                if visible != previous_frame:
+                    stream.write('\x1b[H\x1b[J' + '\n'.join(visible))
+                    previous_frame = visible
             elif previous != lines:
                 stream.write('\n'.join(lines) + '\n')
             stream.flush()
