@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .agents import Agent, Codex, validate_plan, verdict
+from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .process import git
 from .storage import FactoryError, Store
@@ -26,22 +27,27 @@ class Factory:
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
         if self.store.home.is_relative_to(root):
             raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
-        branch = branch or git(root, 'symbolic-ref', '--short', 'HEAD')
-        git(root, 'check-ref-format', '--branch', branch)
-        git(root, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
+        if branch not in (None, DEV):
+            raise FactoryError(f'les PR de SoftwareFactory ciblent la branche {DEV}')
         validate_checks(checks, required=False)
         if min(parallel, attempts, timeout, max_tasks) < 1:
             raise FactoryError('les budgets doivent être positifs')
-        self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
+        if not replace:
+            self.store.check_available(project)
+        development_base(root)
+        self.store.register(project, dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
                                          attempts=attempts, timeout=timeout, max_tasks=max_tasks,
                                          protected=list(protected), model=model), replace=replace)
 
     def submit(self, project, request, source, case_key=None):
         if not request.strip() or not source.strip():
             raise FactoryError('demande et identifiant source requis')
+        replay = self.store.replay(project, source, request)
+        if replay:
+            return replay
         profile = self.store.profile(project)
         profile['github_origin'] = origin(profile['repo'])[1]
-        base = git(profile['repo'], 'rev-parse', '--verify', 'refs/heads/' + profile['branch'])
+        base = development_base(profile['repo'])
         return self.store.submit(project, source, request, profile, base, case_key)
 
     def status(self, job):
@@ -114,6 +120,9 @@ class Factory:
             'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
                                                          if event['kind'] in ('question', 'answer')],
             'feedback': job['feedback'], 'protected_paths': profile['protected'],
+            'project': job['project'], 'repository': profile.get('github_origin') or profile['repo'],
+            'target_branch': profile['branch'], 'base_commit': job['base'],
+            'production_branch': profile.get('production_branch'),
         }, ensure_ascii=False)
         plan = job['plan']
         if plan is None:
@@ -129,6 +138,11 @@ class Factory:
                     'behavioral assertion. A check must fail when the behavior is broken. Never ask for a test command.')
             prompt = (
                 'Act as a software delivery coordinator. Inspect the repository first. '
+                'This checkout is the assigned repository at the pinned base commit. The controller owns '
+                'branch setup, task branches and draft PRs to the target branch in the context. '
+                'Production promotion is a separate human decision. Never ask which repository or branch '
+                'to use. An empty checkout is valid for new development. If a change requires existing code '
+                'that is missing, ask only about the missing product behavior or source files. '
                 'Qualify the request. Return question as an empty string when actionable. '
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
@@ -232,7 +246,7 @@ class Factory:
             repo = profile['repo']
             branch = 'factory/' + job
             ref = 'refs/heads/' + branch
-            if git(repo, 'rev-parse', 'refs/heads/' + profile['branch']) != data['base']:
+            if current_target(profile) != data['base']:
                 raise FactoryError('la branche cible a avancé, soumettre une nouvelle demande sur la base actuelle')
             bare = self.store.directory(job) / 'objects.git'
             git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', bare, sha)

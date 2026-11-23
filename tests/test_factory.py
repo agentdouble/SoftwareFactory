@@ -72,6 +72,10 @@ class FactoryTest(unittest.TestCase):
         data = self.factory.run(job)
         self.assertEqual('verified', data['state'], data['feedback'])
         self.assertEqual(2, sum(e['kind'] == 'worker_started' for e in data['events']))
+        prompt = next(p for role, p in self.agents.prompts if role == 'coordinator')
+        context = json.loads(prompt.split('Request context:\n')[1])
+        self.assertEqual((str(self.repo.resolve()), 'dev', 'prod', data['base']),
+                         (context['repository'], context['target_branch'], context['production_branch'], context['base_commit']))
         self.assertFalse((self.repo / 'one.txt').exists())
         with self.assertRaises(FactoryError):
             self.factory.approve(job, data['base'])
@@ -152,6 +156,7 @@ class FactoryTest(unittest.TestCase):
         data = self.factory.run(job)
         self.assertEqual('verified', data['state'], data['feedback'])
         self.assertTrue(any('compact one' in p for _, p in self.agents.prompts))
+        git(self.repo, 'switch', 'dev')
         git(self.repo, 'commit', '--allow-empty', '-m', 'new base')
         with self.assertRaisesRegex(FactoryError, 'avancé'):
             self.factory.approve(job, data['candidate'])

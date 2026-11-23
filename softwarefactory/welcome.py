@@ -2,6 +2,7 @@ import re
 import uuid
 from pathlib import Path
 
+from .branches import DEV
 from .process import git
 from .progress import run_with_progress
 from .storage import FactoryError
@@ -35,7 +36,6 @@ def welcome(factory):
             return 0
         profiles = {name: factory.store.profile(name)['branch'] for name in factory.store.projects_for_repo(repo)}
         default = re.sub(r'[^A-Za-z0-9._-]+', '-', repo.name).strip('-._')[:80] or 'projet'
-        branch = '' if profiles else git(repo, 'branch', '--show-current')
         source = 'manual:' + uuid.uuid4().hex
 
         def submit(name, text):
@@ -43,7 +43,7 @@ def welcome(factory):
                 factory.register(name, repo, replace=False)
             return factory.submit(name, text, source)
 
-        job = compose(profiles, submit, default_name=default, branch=branch)
+        job = compose(profiles, submit, default_name=default, branch=DEV)
     except EOFError:
         return 0
     if not job:
