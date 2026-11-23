@@ -26,68 +26,46 @@ def choose_repo():
         directory = Path(path).expanduser()
 
 
-def choose_project(factory, repo):
-    names = factory.store.projects_for_repo(repo)
-    if len(names) == 1:
-        return names[0]
-    if names:
-        print('Projets enregistrés pour ce dépôt :', ', '.join(names))
-        while name := input('Nom du projet (Entrée pour quitter) : ').strip():
-            if name in names:
-                return name
-            print('Choisis un nom dans la liste.')
-        return None
-
-    default = re.sub(r'[^A-Za-z0-9._-]+', '-', repo.name).strip('-._')[:80] or 'projet'
-    name = input(f'Nom du nouveau projet [{default}] : ').strip() or default
-    factory.register(name, repo, replace=False)
-    return name
-
-
-def read_message(label):
-    print(f'{label} · Termine par un point seul sur une ligne pour envoyer (Entrée au début pour quitter).')
-    lines = []
-    while True:
-        try:
-            line = input('> ')
-        except EOFError:
-            print()
-            break
-        if line == '.' or (not lines and not line.strip()):
-            break
-        lines.append(line)
-    return '\n'.join(lines).strip()
-
-
 def welcome(factory):
-    print('SoftwareFactory')
+    from .compose import compose
+
     try:
         repo = choose_repo()
         if repo is None:
             return 0
-        print(f'Dépôt : {repo}')
-        project = choose_project(factory, repo)
-        if project is None:
-            return 0
-        print(f'Projet : {project} · branche {factory.store.profile(project)["branch"]}')
-        request = read_message('Ta demande')
+        profiles = {name: factory.store.profile(name)['branch'] for name in factory.store.projects_for_repo(repo)}
+        default = re.sub(r'[^A-Za-z0-9._-]+', '-', repo.name).strip('-._')[:80] or 'projet'
+        branch = '' if profiles else git(repo, 'branch', '--show-current')
+        source = 'manual:' + uuid.uuid4().hex
+
+        def submit(name, text):
+            if not profiles and name not in factory.store.projects_for_repo(repo):
+                factory.register(name, repo, replace=False)
+            return factory.submit(name, text, source)
+
+        job = compose(profiles, submit, default_name=default, branch=branch)
     except EOFError:
-        print()
         return 0
-    if not request:
+    if not job:
         return 0
-    job = factory.submit(project, request, 'manual:' + uuid.uuid4().hex)
     print(f'Demande {job} en cours.', flush=True)
     while True:
         result = run_with_progress(factory, job)
         if result['state'] != 'clarify':
             break
-        print(f'Le coordinateur attend ta réponse.\n{result["plan"]["question"]}')
-        answer = read_message('Ta réponse')
-        if not answer:
+        project = result['project']
+
+        def answer(_name, text):
+            factory.answer(job, text)
+            return job
+
+        try:
+            answered = compose({project: result['profile']['branch']}, answer, question=result['plan']['question'])
+        except EOFError:
+            answered = None
+        if not answered:
             print(f'Pour reprendre : sfactory answer {job} "Ta réponse" puis sfactory run {job}')
             return 0
-        factory.answer(job, answer)
         print('Réponse enregistrée. Le coordinateur reprend.', flush=True)
     print(f'État : {result["state"]}')
     if result['state'] == 'verified':

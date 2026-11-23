@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "A durable local coordinator for coding agents and verified Git changes"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6.0,<7"]
+dependencies = [
+    "prompt-toolkit>=3.0.48,<4",
+    "PyYAML>=6.0,<7",
+]
 
 [project.scripts]
 sfactory = "softwarefactory.cli:main"

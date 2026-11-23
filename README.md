@@ -4,7 +4,7 @@ SoftwareFactory est un framework Python et une CLI pour confier une demande à u
 
 ## Essayer le pilote
 
-Dans un terminal, lancer `sfactory` depuis le dépôt et accepter le nom du projet au premier lancement. Saisir ou coller la demande sur une ou plusieurs lignes, puis écrire un point seul sur une ligne pour l’envoyer. Les lignes vides à l’intérieur du texte sont conservées. Le terminal affiche les étapes du traitement et le temps écoulé. Si le coordinateur pose une question, y répondre dans le même terminal pour reprendre la demande.
+Dans le dépôt, lancer `sfactory`. Le formulaire sélectionne le projet et place le curseur dans **Nouvelle demande**. Écrire ou coller le texte, puis cliquer sur **Valider**. Au clavier, `Ctrl+S` envoie la demande et `Entrée` ajoute une ligne. Le suivi des agents s’ouvre dans le même terminal. Si le coordinateur pose une question, le même formulaire permet d’y répondre.
 
 Le coordinateur inspecte les tests et choisit comment vérifier la demande. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0. Les commandes `run` et `submit --run` conservent leur sortie JSON et affichent la progression sur la sortie d’erreur quand celle-ci est un terminal.
 
