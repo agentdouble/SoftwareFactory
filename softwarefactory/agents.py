@@ -102,6 +102,7 @@ class Codex:
         output.mkdir(parents=True, exist_ok=True)
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
+                   '-c', 'model_reasoning_effort="high"',
                    '--sandbox', 'workspace-write' if role == 'worker' else 'read-only',
                    '--color', 'never', '--output-last-message', str(message)]
         if model:
