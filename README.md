@@ -21,9 +21,9 @@ Le pilote initialise un petit dépôt Git, constate que son test échoue et soum
 
 ## Voir les agents en direct
 
-Lancer `sfactory watch` dans un deuxième terminal. Le navigateur ouvre le suivi local, actualisé chaque seconde. Par défaut, il suit la demande active. Le sélecteur permet de rester sur une demande précise ou de revoir une exécution terminée. Les barres partagent l’échelle temporelle de chaque tentative et montrent quand plusieurs workers travaillent en parallèle. Pour les nouveaux appels Codex, chaque ligne affiche aussi le PID du processus lancé.
+Le terminal de `sfactory` affiche en direct le coordinateur, les workers, leur PID, leur durée et le vérificateur. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
 
-`sfactory watch ID` ouvre directement la demande. Le serveur écoute sur `127.0.0.1:8741` et se ferme avec Ctrl+C dans son terminal. `--no-open` affiche uniquement l’adresse et `--port 0` choisit un port libre. Utiliser le même `--home` ou `SFACTORY_HOME` que le processus à observer. L’accueil interactif donne le lien direct quand le suivi est déjà ouvert sur le port habituel.
+Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0.1:8741`. Il présente les durées des agents sur une échelle commune et permet de consulter les tentatives précédentes. Utiliser le même `--home` ou `SFACTORY_HOME` que la demande.
 
 ## Brancher un projet
 

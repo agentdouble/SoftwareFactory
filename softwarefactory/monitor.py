@@ -1,7 +1,7 @@
 import fcntl
 import json
 
-from .progress import event_message
+from .events import event_message
 from .storage import FactoryError
 
 

@@ -28,7 +28,7 @@ class ProgressTest(unittest.TestCase):
             return {'state': 'verified'}
 
         factory.run.side_effect = run
-        with patch('sys.stderr', terminal):
+        with patch('sys.stderr', terminal), patch.dict('os.environ', TERM='dumb'):
             self.assertEqual({'state': 'verified'}, run_with_progress(factory, 'job'))
         self.assertEqual(1, terminal.getvalue().count('Le coordinateur analyse'))
 

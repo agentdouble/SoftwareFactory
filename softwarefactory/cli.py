@@ -12,6 +12,7 @@ from .engine import Factory
 from .github import deliver
 from .progress import run_with_progress
 from .storage import Busy, FactoryError
+from .terminal import follow
 from .welcome import welcome
 
 
@@ -44,9 +45,10 @@ def parser():
     run.add_argument('job')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
-    watch = commands.add_parser('watch', help='voir les agents en direct dans le navigateur')
+    watch = commands.add_parser('watch', help='voir les agents en direct dans le terminal')
     watch.add_argument('job', nargs='?')
-    watch.add_argument('--port', type=int, default=PORT)
+    watch.add_argument('--web', action='store_true', help='ouvrir le tableau dans le navigateur')
+    watch.add_argument('--port', type=int)
     watch.add_argument('--no-open', action='store_true', help='afficher le lien sans ouvrir le navigateur')
     answer = commands.add_parser('answer', help='répondre à la question du coordinateur')
     answer.add_argument('job')
@@ -101,7 +103,9 @@ def dispatch(factory, args):
     if args.command == 'status':
         return factory.status(args.job) if args.job else factory.store.list()
     if args.command == 'watch':
-        return serve(factory.store, args.job, args.port, sys.stdout.isatty() and not args.no_open)
+        if args.web or args.no_open or args.port is not None:
+            return serve(factory.store, args.job, PORT if args.port is None else args.port, sys.stdout.isatty() and not args.no_open)
+        return follow(factory.store, args.job)
     if args.interval <= 0:
         raise FactoryError('--interval doit être positif')
     while True:

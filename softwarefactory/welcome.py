@@ -1,9 +1,7 @@
 import re
-import shlex
 import uuid
 from pathlib import Path
 
-from .dashboard import PORT, listening, local_url
 from .process import git
 from .progress import run_with_progress
 from .storage import FactoryError
@@ -80,9 +78,6 @@ def welcome(factory):
         return 0
     job = factory.submit(project, request, 'manual:' + uuid.uuid4().hex)
     print(f'Demande {job} en cours.', flush=True)
-    view = local_url(PORT, job) if listening(factory.store) else shlex.join(
-        ['sfactory', '--home', str(factory.store.home), 'watch', job])
-    print(f'Vue des agents : {view}', flush=True)
     while True:
         result = run_with_progress(factory, job)
         if result['state'] != 'clarify':
