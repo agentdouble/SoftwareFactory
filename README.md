@@ -49,6 +49,7 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
 | `run ID` | Exécute la demande ou reprend après une interruption dans le budget restant. |
 | `import-orch PROJET TÂCHE --plan /chemin/orchestre.yaml` | Importe le titre, la demande et les critères d’une tâche existante dans un projet déjà enregistré. L’identifiant Orchestre sert de clé de rejeu. |
+| `verify-pr ID [--task TÂCHE]` | Rejoue les vérifications sur la version de fusion que GitHub prépare actuellement. Retourne un code d’échec si une PR est en échec ou si la vérification reste sans conclusion. |
 | `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
 | `pr ID` | Pousse la branche approuvée et ouvre une PR draft sur GitHub avec `gh`. Une nouvelle invocation retrouve la PR ou enregistre sa fusion si elle a eu lieu. |
 
@@ -63,6 +64,20 @@ Le contrôleur compare les fichiers réellement modifiés au périmètre annonc�
 SQLite conserve les demandes et les événements. Un verrou par demande empêche deux contrôleurs de lancer la même exécution. Les sous-processus gérés conservent le verrou pendant leur vie. En cas d’arrêt brutal, la reprise conserve les traces et ouvre une nouvelle tentative à partir du dernier candidat enregistré, dans la limite des essais disponibles. Le temps écoulé depuis le départ d’une tentative interrompue est décompté à la reprise.
 
 Les worktrees, sorties d’agents, logs des checks et rapports `review.json` restent disponibles sous `~/.local/state/softwarefactory/runs/<id>/`. Le rapport de revue relie le verdict au SHA. `SFACTORY_HOME` ou l’option globale `--home` change le répertoire d’état. Utiliser ce runtime pour des dépôts de confiance sur la machine de développement. Une fusion ou un déploiement relève du circuit GitHub du projet.
+
+## Preuves par critère
+
+Pour chaque nouvelle demande, le coordinateur associe chaque critère à au moins une assertion dans `plan.proofs`. Chaque assertion contient un identifiant, le texte exact du critère, la tâche responsable (ou une chaîne vide pour un comportement partagé), une commande, les fichiers de test à figer et la valeur attendue. Les demandes possédant déjà un ancien plan conservent leur parcours historique.
+
+La commande exerce le produit puis écrit une seule ligne `SFACTORY_OBSERVED <valeur mesurée>`. Une mesure utilise un code de sortie zéro, y compris quand sa valeur diffère de la valeur attendue. Le contrôleur fait la comparaison. Un scénario ignoré, une exception ou une observation absente ou ambiguë donne un résultat sans conclusion et empêche la validation. Le reviewer contrôle que la mesure porte sur le comportement demandé. Dans le pilote, `python3 -B probe.py persist` enregistre le mode compact puis lance un nouveau processus pour le relire.
+
+Pour un bug, `baseline` décrit le symptôme à reproduire sur le commit initial. Le contrôleur y rejoue la même commande avant les travaux. Pour une nouvelle fonctionnalité ou une propriété déjà satisfaite, ce champ vaut `null`. Les fichiers déclarés dans `test_files` sont comparés à leur version initiale. Chaque mesure dispose de son propre checkout. `sfactory status ID` expose le SHA, la commande, la valeur attendue, la valeur observée et le chemin du journal.
+
+En cas d’écart attribué à une tâche, le contrôleur transmet le diagnostic à une nouvelle session de ce worker sur le dernier candidat intégré. Pour une erreur partagée, un problème d’environnement ou une objection en revue, un agent en lecture seule identifie les tâches à corriger ou signale le blocage. Le nouveau candidat repasse toutes les preuves et les contrôles du projet avant la revue.
+
+Après la validation locale, SoftwareFactory vérifie chaque PR de tâche publiée sur sa référence GitHub `refs/pull/N/merge`. Il teste les critères attribués à la tâche et à ses prérequis, les critères partagés et les contrôles du projet. La PR du candidat approuvé est vérifiée à sa publication avec tous les critères. Les droits GitHub de lecture des PR et d’écriture des commentaires et statuts de commit sont nécessaires. Le rapport publié sur la PR identifie la base, la tête et le commit de fusion testé. Le statut GitHub `SoftwareFactory/proofs` pointe sur ce rapport. Les sorties détaillées restent dans le dossier local de la demande.
+
+Quand la cible ou la tête avance, relancer `sfactory verify-pr ID`. La commande vérifie à nouveau les parents du commit avant publication. Le caractère obligatoire du statut avant fusion se configure dans les règles de la branche cible sur GitHub. Le dernier résultat de chaque PR figure dans `pr_verifications`, indépendamment du verdict local du candidat.
 
 ## Utiliser la bibliothèque
 

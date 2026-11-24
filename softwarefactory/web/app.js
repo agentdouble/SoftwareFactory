@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
-const names = {coordinator: 'Coordinateur', worker: 'Worker', reviewer: 'Vérificateur'};
-const glyphs = {coordinator: '◇', worker: '›_', reviewer: '✓'};
+const names = {coordinator: 'Coordinateur', worker: 'Worker', reviewer: 'Vérificateur', diagnostician: 'Diagnostic'};
+const glyphs = {coordinator: '◇', worker: '›_', reviewer: '✓', diagnostician: '?'};
 const labels = {
   queued: 'En file', running: 'En cours', clarify: 'Question en attente', retry: 'Nouvel essai',
   verified: 'Vérifiée', failed: 'Échec', approved: 'Approuvée', pr_opened: 'PR ouverte', merged: 'Fusionnée',

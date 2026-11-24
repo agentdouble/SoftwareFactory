@@ -16,8 +16,15 @@ class WorkerTeam:
         self.reviews = 0
 
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+        if role == 'diagnostician':
+            return dict(tasks=[t['id'] for t in self.tasks], reason='Inspect the integration')
         if role == 'coordinator':
-            return dict(question='', criteria=['Fonctionne'], tasks=self.tasks)
+            return dict(question='', criteria=['Fonctionne'], tasks=self.tasks,
+                        proofs=[dict(id='output', criterion='Fonctionne', owner='', baseline=None,
+                                     expected='True', command=['python3', '-c',
+                                     "from pathlib import Path; import sys; print('SFACTORY_OBSERVED', "
+                                     "any(Path(p).is_file() for p in sys.argv[1:]))",
+                                     *[p for task in self.tasks for p in task['files']]])])
         if role == 'reviewer':
             self.reviews += 1
             return {'results': [dict(criterion='Fonctionne', passed=self.reviews > 1 or not self.reject_once,

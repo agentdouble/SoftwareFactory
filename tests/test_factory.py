@@ -23,6 +23,10 @@ def task(name, deps=()):
 class Agents:
     def __init__(self):
         self.plan = dict(question='', criteria=['Both changes work'], tasks=[task('one'), task('two')])
+        self.plan['proofs'] = [dict(id='both', criterion='Both changes work', owner='', baseline=None,
+                                    expected='True', command=[sys.executable, '-c',
+                                    "from pathlib import Path; print('SFACTORY_OBSERVED', all("
+                                    "Path(p).read_text() == 'done' for p in ['one.txt', 'two.txt']))"])]
         self.barrier = threading.Barrier(2)
         self.extra = False
         self.reject = False
@@ -30,6 +34,8 @@ class Agents:
 
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
         self.prompts.append((role, prompt))
+        if role == 'diagnostician':
+            return dict(tasks=['one', 'two'], reason='Inspect both changes')
         if role == 'coordinator':
             return self.plan
         if role == 'worker':

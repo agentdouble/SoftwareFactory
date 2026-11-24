@@ -18,7 +18,11 @@ def array(items):
 
 STRING = {'type': 'string'}
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING)})
-PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK), 'checks': array(array(STRING))})
+PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
+             'test_files': array(STRING), 'expected': STRING, 'baseline': {'type': ['string', 'null']}})
+DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
+PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
+            'proofs': array(PROOF), 'checks': array(array(STRING))})
 REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
 
 
@@ -107,7 +111,7 @@ class Codex:
                    '--color', 'never', '--output-last-message', str(message)]
         if model:
             command.extend(['--model', model])
-        schema = {'coordinator': PLAN, 'reviewer': REVIEW}.get(role)
+        schema = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS}.get(role)
         if schema:
             schema_file = output / 'schema.json'
             schema_file.write_text(json.dumps(schema))

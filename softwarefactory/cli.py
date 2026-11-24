@@ -11,6 +11,7 @@ from .branches import DEV
 from .dashboard import PORT, serve
 from .engine import Factory
 from .github import deliver
+from .pr_verification import verify_pull_requests
 from .progress import run_with_progress
 from .storage import Busy, FactoryError
 from .terminal import follow
@@ -59,6 +60,9 @@ def parser():
     approve.add_argument('sha')
     pr = commands.add_parser('pr', help='publier le candidat approuvé en PR draft ou retrouver sa PR')
     pr.add_argument('job')
+    verify = commands.add_parser('verify-pr', help='rejouer les preuves sur le commit de fusion GitHub')
+    verify.add_argument('job')
+    verify.add_argument('--task')
     work = commands.add_parser('work', help='consommer les demandes persistées')
     work.add_argument('--once', action='store_true')
     work.add_argument('--interval', type=float, default=3)
@@ -98,7 +102,17 @@ def dispatch(factory, args):
         factory.answer(args.job, args.text)
         return {'id': args.job, 'state': 'queued'}
     if args.command == 'pr':
-        return {'url': deliver(factory, args.job)}
+        url = deliver(factory, args.job)
+        with factory.store.claim(args.job) as lock_fd:
+            results = verify_pull_requests(factory.store, factory.store.job(args.job), lock_fd)
+        return {'url': url, 'pr_verifications': results}
+    if args.command == 'verify-pr':
+        with factory.store.claim(args.job) as lock_fd:
+            results = verify_pull_requests(factory.store, factory.store.job(args.job), lock_fd, force=True, task=args.task)
+        if not results:
+            raise FactoryError('aucune PR éligible avec preuves pour cette demande et cette tâche')
+        return {'state': 'verified' if all(r['state'] == 'passed' for r in results) else 'failed',
+                'pr_verifications': results}
     if args.command == 'approve':
         return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
     if args.command == 'status':

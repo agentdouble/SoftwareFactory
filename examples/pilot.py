@@ -17,13 +17,13 @@ for cmd in (['init', '-b', 'main'], ['add', '.'], ['commit', '-m', 'Initial dens
 if subprocess.run([sys.executable, '-B', 'check.py'], cwd=repo, capture_output=True).returncode == 0:
     raise SystemExit('Le défaut attendu est absent du dépôt témoin.')
 registration = ['sfactory', 'init', args.project, '--repo', str(repo), '--check', 'python3 -B check.py',
-                '--protect', 'check.py', '--parallel', '2']
+                '--protect', 'check.py', '--protect', 'probe.py', '--parallel', '2']
 if args.model:
     registration.extend(['--model', args.model])
 subprocess.run(registration, check=True, stdout=sys.stderr)
 request = ('Répartis ces deux corrections indépendantes entre deux agents en parallèle. '
            'Dans preferences.py, save écrit la densité dans le fichier fourni et load la relit, '
            'avec normal par défaut pour un chemin inexistant. Dans labels.py, label renvoie '
-           'Compact ou Normal pour les valeurs compact ou normal. Conserver les signatures existantes.')
+           'Compact ou Normal pour les valeurs compact ou normal. Conserver les signatures existantes. Les scénarios rejouables sont fournis dans probe.py.')
 result = subprocess.check_output(['sfactory', 'submit', args.project, request, '--source', 'demo:density'])
 print(json.loads(result)['id'])
