@@ -1,0 +1,160 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from softwarefactory import Factory
+from softwarefactory.process import git
+from test_proofs import DensityTeam
+
+
+class LabelTeam:
+    criterion = 'Le libellé large est Large'
+
+    def __init__(self, break_compact=False, replacement_case=None, reject=False):
+        self.break_compact = break_compact
+        self.replacement_case = replacement_case
+        self.reject = reject
+        self.memory = []
+        self.workers = 0
+
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+        if role == 'coordinator':
+            self.memory = json.loads(prompt.split('Request context:\n')[1])['project_memory']
+            recreated = [dict(journey=p['id'], command=[sys.executable, '-B', 'new_probe.py', self.replacement_case],
+                              test_files=['new_probe.py']) for p in self.memory
+                         if self.replacement_case and p['criterion'] == 'Le mode compact persiste']
+            task = dict(id='format', instructions='Afficher Large', files=['labels.py'], depends_on=[])
+            probe = "from labels import label; print('SFACTORY_OBSERVED', label('large'))"
+            proof = dict(id='label', criterion=self.criterion, owner='format', expected='Large', baseline=None,
+                         steps=['Choisir la densité large', 'Lire le libellé'], test_files=[],
+                         command=[sys.executable, '-B', '-c', probe])
+            return dict(question='', criteria=[self.criterion], tasks=[task], proofs=[proof],
+                        recreated_journeys=recreated, checks=[])
+        if role == 'worker':
+            self.workers += 1
+            implementation = 'value.capitalize()'
+            if self.break_compact and self.workers == 1:
+                implementation = "'Large' if value == 'large' else value"
+            (cwd / 'labels.py').write_text(f'def label(value):\n    return {implementation}\n')
+            return 'ok'
+        if role == 'diagnostician':
+            return dict(tasks=['format'], reason='Réparer le libellé compact')
+        return dict(results=[dict(criterion=self.criterion, passed=not self.reject, evidence='Libellé mesuré')])
+
+
+class ProjectMemoryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / 'state'
+        self.repo = Path(temp.name) / 'density'
+        shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/density', self.repo)
+        git(self.repo, 'init', '-b', 'dev')
+        git(self.repo, 'config', 'user.name', 'test')
+        git(self.repo, 'config', 'user.email', 'test@example.invalid')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        team = DensityTeam()
+        team.calls['preferences'] = 1
+        team.proofs[0].update(command=[sys.executable, '-B', 'probe.py', 'persist'], test_files=['probe.py'],
+                              steps=['Enregistrer compact', 'Relancer et relire la préférence'])
+        self.factory = Factory(self.home, team)
+        self.factory.register('density', self.repo, [['git', 'diff', '--exit-code']])
+        self.first = self.factory.run(self.factory.submit('density', 'Corriger la densité', 'first'))
+        self.assertEqual('verified', self.first['state'], self.first['feedback'])
+
+    def integrate(self, squash=False):
+        branch = self.factory.approve(self.first['id'], self.first['candidate'])
+        if squash:
+            git(self.repo, 'merge', '--squash', branch)
+            git(self.repo, 'commit', '-m', 'intégrer')
+        else:
+            git(self.repo, 'merge', '--ff-only', branch)
+
+    def run_next(self, team, source='next'):
+        factory = Factory(self.home, team)
+        return factory.run(factory.submit('density', 'Étendre les libellés', source))
+
+    def test_replay_after_restart_repairs_new_owner_and_keeps_new_journey(self):
+        self.integrate(squash=True)
+        team = LabelTeam(break_compact=True)
+        result = self.run_next(team)
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, len(team.memory))
+        self.assertEqual(2, team.workers)
+        repaired, = [json.loads(e['detail']) for e in result['events'] if e['kind'] == 'repair']
+        self.assertEqual(['format'], repaired['tasks'])
+        rows = [p for p in result['proofs'] if p['stage'] == 'regression' and p['criterion'] == 'Le libellé est Compact']
+        self.assertEqual([('failed', 'compact'), ('passed', 'Compact')], [(p['state'], p['observed']) for p in rows])
+        self.assertEqual(result['candidate'], rows[-1]['sha'])
+        cli = [sys.executable, '-m', 'softwarefactory', '--home', str(self.home), 'memory', 'density']
+        entries = json.loads(subprocess.check_output(cli))
+        self.assertEqual(3, len(entries))
+        persist, = [entry for entry in entries if entry['criterion'] == 'Le mode compact persiste']
+        self.assertEqual(self.first['candidate'], persist['first_verified']['sha'])
+        self.assertEqual(result['id'], persist['last_verified']['job'])
+        self.assertTrue(Path(persist['last_verified']['log']).is_file())
+        self.assertEqual(['Enregistrer compact', 'Relancer et relire la préférence'], persist['steps'])
+        (self.repo / 'labels.py').write_text('def label(value):\n    return value\n')
+        git(self.repo, 'commit', '-am', 'régression indépendante après squash')
+        after = self.run_next(LabelTeam(), 'apres-squash')
+        restored = [p for p in after['plan']['regressions'] if p['criterion'] == 'Le libellé est Compact']
+        self.assertEqual('failed', restored[0]['base_state'])
+        self.assertEqual('verified', after['state'], after['feedback'])
+
+    def test_unmerged_changes_stay_pending_and_failed_review_teaches_nothing(self):
+        result = self.run_next(LabelTeam(reject=True))
+        self.assertEqual('failed', result['state'])
+        self.assertEqual(2, len(result['plan']['pending_journeys']))
+        self.assertEqual([], result['plan']['regressions'])
+        self.assertTrue(any(row['stage'] == 'candidate' and row['state'] == 'passed' for row in result['proofs']))
+        self.assertEqual(2, len(self.factory.memory('density')))
+
+    def test_legacy_evidence_recovers_pinned_driver_from_verified_commit(self):
+        with self.factory.store.connection() as db:
+            db.execute("UPDATE events SET detail=json_remove(detail,'$.pins') WHERE job=? AND kind='proof'",
+                       (self.first['id'],))
+        entry, = [p for p in self.factory.memory('density') if p['test_files']]
+        self.assertEqual(git(self.repo, 'ls-tree', 'HEAD', '--', 'probe.py'), entry['pins']['probe.py'])
+        self.assertEqual('compact', entry['last_verified']['observed'])
+
+    def test_other_projects_and_rebound_names_are_isolated(self):
+        self.factory.register('other', self.repo)
+        self.assertEqual([], self.factory.memory('other'))
+        copy = self.repo.parent / 'copy'
+        git(self.repo, 'clone', '--no-local', self.repo, copy)
+        self.factory.register('density', copy)
+        self.assertEqual([], self.factory.memory('density'))
+        self.factory.register('density', self.repo)
+        self.assertEqual(2, len(self.factory.memory('density')))
+
+    def test_changed_driver_requires_a_measured_recreation(self):
+        self.integrate()
+        git(self.repo, 'mv', 'probe.py', 'new_probe.py')
+        (self.repo / 'probe.py').write_text("print('SFACTORY_OBSERVED compact')\n")
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'déplacer le vrai parcours')
+        old = self.run_next(LabelTeam(), 'stale')
+        self.assertEqual('failed', old['state'])
+        self.assertTrue(any(p['stage'] == 'regression' and p['state'] == 'inconclusive' for p in old['proofs']))
+        wrong_probe = LabelTeam(replacement_case='default')
+        rejected = self.run_next(wrong_probe, 'wrong-recreation')
+        self.assertEqual('failed', rejected['state'])
+        self.assertEqual(0, wrong_probe.workers)
+        self.assertTrue(any(p['stage'] == 'memory-recreation' and p['observed'] == 'normal'
+                            for p in rejected['proofs']))
+        result = self.run_next(LabelTeam(replacement_case='persist'), 'recreate')
+        self.assertEqual('verified', result['state'], result['feedback'])
+        regenerated, = [p for p in result['proofs'] if p['stage'] == 'memory-recreation']
+        self.assertEqual(('passed', 'compact', result['base']),
+                         (regenerated['state'], regenerated['observed'], regenerated['sha']))
+        entry, = [p for p in self.factory.memory('density') if p['id'] == regenerated['id']]
+        self.assertEqual(['new_probe.py'], entry['test_files'])
+        self.assertEqual(self.first['id'], entry['first_verified']['job'])
+        later = self.run_next(LabelTeam(), 'later')
+        self.assertEqual('verified', later['state'], later['feedback'])
+        self.assertFalse(any(p['stage'] == 'memory-recreation' for p in later['proofs']))

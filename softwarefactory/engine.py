@@ -8,8 +8,13 @@ from datetime import datetime
 from pathlib import Path
 
 from .agents import Agent, Codex, validate_plan, verdict
+from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
+from .pr_verification import verify_pull_requests
 from .process import git
+from .project_memory import catalog, freeze_regressions, inspect_base
+from .proofs import ProofFailure, retry_owners, run_proofs, validate_proofs
+from .repair import RepairNeeded, request_repair
 from .storage import FactoryError, Store
 from .task_prs import origin, publish_pending
 
@@ -26,27 +31,47 @@ class Factory:
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
         if self.store.home.is_relative_to(root):
             raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
-        branch = branch or git(root, 'symbolic-ref', '--short', 'HEAD')
-        git(root, 'check-ref-format', '--branch', branch)
-        git(root, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
+        if branch not in (None, DEV):
+            raise FactoryError(f'les PR de SoftwareFactory ciblent la branche {DEV}')
         validate_checks(checks, required=False)
         if min(parallel, attempts, timeout, max_tasks) < 1:
             raise FactoryError('les budgets doivent être positifs')
-        self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
-                                         attempts=attempts, timeout=timeout, max_tasks=max_tasks,
-                                         protected=list(protected), model=model), replace=replace)
+        if not replace:
+            self.store.check_available(project)
+        development_base(root)
+        profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
+                       attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected), model=model)
+        self.store.register(project, dict(profile, proof_version=1, github_origin=origin(root)[1]), replace=replace)
 
     def submit(self, project, request, source, case_key=None):
         if not request.strip() or not source.strip():
             raise FactoryError('demande et identifiant source requis')
+        replay = self.store.replay(project, source, request)
+        if replay:
+            return replay
         profile = self.store.profile(project)
+        profile['proof_version'] = 1
         profile['github_origin'] = origin(profile['repo'])[1]
-        base = git(profile['repo'], 'rev-parse', '--verify', 'refs/heads/' + profile['branch'])
+        base = development_base(profile['repo'])
         return self.store.submit(project, source, request, profile, base, case_key)
+
+    def memory(self, project):
+        profile = self.store.profile(project)
+        if Path(profile['repo']).is_dir():
+            profile['github_origin'] = origin(profile['repo'])[1]
+        journeys, _ = catalog(self.store, project, profile)
+        return list(journeys.values())
 
     def status(self, job):
         data = self.store.job(job)
         data['events'] = self.store.events(job)
+        latest = {}
+        for event in data['events']:
+            if event['kind'] == 'pr_verification':
+                result = json.loads(event['detail'])
+                latest[result['url']] = result
+        data['pr_verifications'] = list(latest.values())
+        data['proofs'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'proof']
         data['signals'] = self.store.signals(job)
         data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))
@@ -65,6 +90,7 @@ class Factory:
             publish_pending(self.store, job)
             data = self.store.job(job)
             if data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
+                verify_pull_requests(self.store, data, lock_fd)
                 return self.status(job)
             profile = data['profile']
             root = self.store.directory(job)
@@ -92,7 +118,14 @@ class Factory:
                     git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
                     git(bare, 'config', 'user.name', 'SoftwareFactory')
                     git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
-                    self._attempt(data, bare, attempt_dir, lock_fd, deadline)
+                    self._attempt(dict(data, attempt=attempt), bare, attempt_dir, lock_fd, deadline)
+                except RepairNeeded as exc:
+                    if exc.tasks:
+                        self.store.record(job, 'repair', json.dumps({'tasks': exc.tasks}), state='retry', feedback=str(exc))
+                    else:
+                        self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
+                except ProofFailure as exc:
+                    self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except KeyboardInterrupt:
                     self.store.record(job, 'interrupted', 'Exécution interrompue.', state='retry',
                                       feedback='Exécution interrompue par son opérateur.')
@@ -101,7 +134,9 @@ class Factory:
                     self.store.record(job, 'retry', str(exc), state='retry', feedback=str(exc))
                 finally:
                     self.store.record(job, 'duration', str(attempt), elapsed=data['elapsed'] + time.monotonic() - started)
-                if self.store.job(job)['state'] != 'retry':
+                updated = self.store.job(job)
+                if updated['state'] != 'retry':
+                    verify_pull_requests(self.store, updated, lock_fd)
                     return self.status(job)
 
     def _attempt(self, job, bare, folder, lock_fd, deadline):
@@ -110,12 +145,18 @@ class Factory:
         base = job['candidate'] or job['base']
         workspace = folder / 'integration'
         git(bare, 'worktree', 'add', '--detach', workspace, base)
+        plan = job['plan']
+        memory = (inspect_base(self.store, job, bare, folder, deadline, lock_fd)
+                  if plan is None else plan.get('regressions', []))
         context = json.dumps({
+            'project_memory': memory,
             'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
                                                          if event['kind'] in ('question', 'answer')],
             'feedback': job['feedback'], 'protected_paths': profile['protected'],
+            'project': job['project'], 'repository': profile.get('github_origin') or profile['repo'],
+            'target_branch': profile['branch'], 'base_commit': job['base'],
+            'production_branch': profile.get('production_branch'),
         }, ensure_ascii=False)
-        plan = job['plan']
         if plan is None:
             if profile['checks']:
                 check_instructions = ('The controller will run these mandatory commands. Leave checks empty: '
@@ -129,13 +170,37 @@ class Factory:
                     'behavioral assertion. A check must fail when the behavior is broken. Never ask for a test command.')
             prompt = (
                 'Act as a software delivery coordinator. Inspect the repository first. '
+                'This checkout is the assigned repository at the pinned base commit. The controller owns '
+                'branch setup, task branches and draft PRs to the target branch in the context. '
+                'Production promotion is a separate human decision. Never ask which repository or branch '
+                'to use. An empty checkout is valid for new development. If a change requires existing code '
+                'that is missing, ask only about the missing product behavior or source files. '
                 'Qualify the request. Return question as an empty string when actionable. '
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
                 'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
                 'Criteria describe observable requested outcomes. Keep incidental setup and tool diagnostics out of them. '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
-                'Serialize changes to the same file. Do not edit anything. ' + check_instructions + '\nRequest context:\n' + context)
+                'Serialize changes to the same file. Do not edit anything. ' + check_instructions +
+                ' Supply a frozen proof for every exact criterion. Each proof has a lowercase slug id, the exact '
+                'criterion text, its owner task ID (empty for shared/unknown), and a standalone argv command. '
+                'Exercise the actual behavior and print exactly one line SFACTORY_OBSERVED <actual value> from '
+                'the observed state. Exit zero for a measured value including a mismatch. For skipped tests, '
+                'missing dependencies or failed setup, exit nonzero or emit no marker. Never print an expected '
+                'constant as evidence. Keep the probe in the plan, e.g. python3 -B -c with inline source. '
+                'List every existing test script or fixture used by the proof in test_files so its version stays '
+                'pinned. Use [] for a self-contained inline test. Do not assign these files to workers. '
+                'Use a single-line expected value. For a bug fix also supply baseline as the exact observable '
+                'broken value on the original commit. For a new feature or invariant use null. Probes must run '
+                'unchanged in fresh checkouts, without files generated by workers on the baseline. '
+                'Include steps describing the real actions in order for each new proof. Consult project_memory to '
+                'design executable journeys for new or uncovered behavior, including interactions with existing paths. '
+                'The controller independently replays the required historical journeys. If a historical command is '
+                'inconclusive because its driver or API moved, or its pinned file needs to change in this task, '
+                'inspect the checkout and recreate the same steps and observation through the current entry point. '
+                'Return its journey id, command and test_files in recreated_journeys. The replacement must already '
+                'demonstrate the original outcome on this base. '
+                'Otherwise leave recreated_journeys empty.' + '\nRequest context:\n' + context)
             self.store.record(key, 'coordinator_started')
             plan = self._invoke(key, 'coordinator', '', prompt, workspace, folder / 'coordinator', deadline,
                                      lock_fd, profile['model'])
@@ -143,10 +208,16 @@ class Factory:
             if plan['question'].strip():
                 self.store.record(key, 'question', plan['question'], state='clarify', plan=json.dumps(plan))
                 return
+            if profile.get('proof_version') or 'proofs' in plan:
+                validate_proofs(plan)
             validate_checks(profile['checks'] or plan.get('checks'))
+            plan = freeze_regressions(plan, memory, self.store, job, bare, folder, deadline, lock_fd)
             self.store.record(key, 'planned', ', '.join(t['id'] for t in plan['tasks']), plan=json.dumps(plan))
         checks = profile['checks'] or plan['checks']
-        complete = set()
+        proofs = plan.get('proofs', [])
+        run_proofs(self.store, key, bare, folder, 'baseline', job['base'], proofs, deadline, lock_fd)
+        selected = retry_owners(self.store.events(key)) if job['candidate'] else None
+        complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
@@ -162,21 +233,46 @@ class Factory:
         self.store.record(key, 'integrated', sha, candidate=sha)
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
-        reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
+        try:
+            measured = run_proofs(self.store, key, bare, folder, 'candidate', sha, proofs, deadline, lock_fd,
+                                  regressions=plan.get('regressions', []))
+            reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
+        except FactoryError as exc:
+            self._repair(exc, plan, job, workspace, folder, deadline, lock_fd)
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
+            'Inspect the frozen proof commands. Reject hardcoded observations, masked setup failures, missing '
+            'regression reproductions and probes that ignore the real entry point of the requested behavior. '
+            'Check that each documented journey step is exercised by its command. '
+            'For recreated journeys compare the new commands to the original steps and expected observations '
+            'in project_memory. Reject any weakening of a historical scenario in your verdict. '
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
             'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
-            + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+            + json.dumps(reports + measured) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
-        verdict(review, plan['criteria'])
+        try:
+            verdict(review, plan['criteria'])
+        except FactoryError as exc:
+            self._repair(exc, plan, job, review_tree, folder, deadline, lock_fd)
         self.store.record(key, 'verified', sha, state='verified', feedback='')
+
+    def _repair(self, error, plan, job, checkout, folder, deadline, lock_fd):
+        if not plan.get('proofs'):
+            raise error
+        if job['attempt'] >= job['profile']['attempts']:
+            raise RepairNeeded([], str(error))
+
+        def diagnose(prompt):
+            return self._invoke(job['id'], 'diagnostician', '', prompt, checkout, folder / 'diagnosis',
+                                deadline, lock_fd, job['profile']['model'])
+
+        request_repair(error, plan, diagnose)
 
     def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model):
         name = task['id']
@@ -232,7 +328,7 @@ class Factory:
             repo = profile['repo']
             branch = 'factory/' + job
             ref = 'refs/heads/' + branch
-            if git(repo, 'rev-parse', 'refs/heads/' + profile['branch']) != data['base']:
+            if current_target(profile) != data['base']:
                 raise FactoryError('la branche cible a avancé, soumettre une nouvelle demande sur la base actuelle')
             bare = self.store.directory(job) / 'objects.git'
             git(repo, 'fetch', '--no-tags', '--no-write-fetch-head', bare, sha)

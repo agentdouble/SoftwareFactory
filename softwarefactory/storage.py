@@ -21,6 +21,8 @@ class Store:
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, profile TEXT NOT NULL);
+                UPDATE projects SET profile=json_set(profile,'$.branch','dev','$.production_branch','prod')
+                    WHERE json_extract(profile,'$.production_branch') IS NULL;
                 CREATE TABLE IF NOT EXISTS jobs(
                     id TEXT PRIMARY KEY, project TEXT NOT NULL, source TEXT NOT NULL,
                     request TEXT NOT NULL, profile TEXT NOT NULL, base TEXT NOT NULL,
@@ -28,6 +30,7 @@ class Store:
                     plan TEXT, candidate TEXT, feedback TEXT NOT NULL DEFAULT '',
                     elapsed REAL NOT NULL DEFAULT 0, UNIQUE(project, source)
                 );
+                CREATE INDEX IF NOT EXISTS jobs_project ON jobs(project);
                 CREATE TABLE IF NOT EXISTS signals(
                     project TEXT NOT NULL, source TEXT NOT NULL, request TEXT NOT NULL,
                     case_key TEXT, job TEXT NOT NULL, PRIMARY KEY(project, source)
@@ -63,6 +66,11 @@ class Store:
             return [row[0] for row in db.execute(
                 "SELECT name FROM projects WHERE json_extract(profile,'$.repo')=? ORDER BY name", (str(repo),))]
 
+    def check_available(self, name):
+        with self.connection() as db:
+            if db.execute('SELECT 1 FROM projects WHERE name=?', (name,)).fetchone():
+                raise FactoryError(f'le nom de projet {name!r} est déjà utilisé')
+
     def register(self, name, profile, replace=True):
         with self.connection() as db:
             if replace:
@@ -76,6 +84,13 @@ class Store:
         if row is None:
             raise FactoryError(f'projet inconnu: {name}')
         return json.loads(row[0])
+
+    def replay(self, project, source, request):
+        with self.connection() as db:
+            row = db.execute('SELECT job,request FROM signals WHERE project=? AND source=?', (project, source)).fetchone()
+        if row and row['request'] != request:
+            raise FactoryError('cet identifiant source désigne déjà une demande différente')
+        return row['job'] if row else None
 
     def submit(self, project, source, request, profile, base, case_key=None):
         with self.connection() as db:
