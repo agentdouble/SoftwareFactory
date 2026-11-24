@@ -25,6 +25,14 @@ def event_message(event):
         return 'Le vérificateur relit le candidat et les résultats des tests.'
     if kind == 'retry':
         return f'Échec de la tentative · {detail}'
+    if kind == 'proof':
+        row = json.loads(detail)
+        return f"Preuve · {row['id']} · {row['stage']} · {row['state']} · {row['sha'][:12]}"
+    if kind == 'repair':
+        return 'Correction · ' + ', '.join(json.loads(detail)['tasks'])
+    if kind == 'pr_verification':
+        result = json.loads(detail)
+        return f"Vérification PR · {result['state']} · {result.get('report') or result['url']}"
     if kind == 'task_pr':
         pr = json.loads(detail)
         return f"PR · {pr['task']} · {pr['url'] if pr['state'] == 'opened' else pr['error']}"

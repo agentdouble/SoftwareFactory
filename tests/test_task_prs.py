@@ -16,8 +16,15 @@ class WorkerTeam:
         self.reviews = 0
 
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+        if role == 'diagnostician':
+            return dict(tasks=[t['id'] for t in self.tasks], reason='Inspect the integration')
         if role == 'coordinator':
-            return dict(question='', criteria=['Fonctionne'], tasks=self.tasks)
+            return dict(question='', criteria=['Fonctionne'], tasks=self.tasks,
+                        proofs=[dict(id='output', criterion='Fonctionne', owner='', baseline=None,
+                                     expected='True', command=['python3', '-c',
+                                     "from pathlib import Path; import sys; print('SFACTORY_OBSERVED', "
+                                     "any(Path(p).is_file() for p in sys.argv[1:]))",
+                                     *[p for task in self.tasks for p in task['files']]])])
         if role == 'reviewer':
             self.reviews += 1
             return {'results': [dict(criterion='Fonctionne', passed=self.reviews > 1 or not self.reject_once,
@@ -43,6 +50,7 @@ class TaskPRTest(unittest.TestCase):
             'commit', '--allow-empty', '-m', 'base')
         self.remote = self.root / 'github.git'
         git(self.root, 'init', '--bare', self.remote)
+        git(self.repo, 'remote', 'add', 'origin', self.remote)
         git(self.repo, 'push', self.remote, 'main')
         self.prs = {}
         self.created = threading.Event()
@@ -84,22 +92,28 @@ class TaskPRTest(unittest.TestCase):
         result = self.start(WorkerTeam([task('slow', ['slow.txt']), task('fast', ['fast.txt'])], changes))
         self.assertEqual('verified', result['state'], result['feedback'])
         pr, = result['task_prs']
-        self.assertEqual(('fast', 'opened', 'main'), (pr['task'], pr['state'], pr['base_ref']))
+        self.assertEqual(('fast', 'opened', 'dev'), (pr['task'], pr['state'], pr['base_ref']))
         self.assertEqual(1, self.created_count)
 
-    def test_dependent_edit_targets_parent_and_retry_updates_existing_pr(self):
-        tasks = [task('first', ['shared']), task('second', ['shared'], ['first'])]
+    def test_dependent_edit_targets_dev_and_retry_updates_existing_pr(self):
+        tasks = [task('first', ['shared', 'needed']), task('unrelated', ['other']), task('second', ['shared'], ['first'])]
         def changes(name, review):
             if name == 'first' and review:
                 return {}
+            if name == 'first':
+                return {'shared': 'first0', 'needed': 'from first'}
+            if name == 'unrelated':
+                return {} if review else {'other': 'unrelated'}
             return {'shared': name + str(review)}
         result = self.start(WorkerTeam(tasks, changes, reject_once=True), attempts=2)
         self.assertEqual('verified', result['state'], result['feedback'])
         parent, child = [f'sf-task/{self.job}/{n}' for n in ('first', 'second')]
-        self.assertEqual(parent, self.prs[child]['baseRefName'])
+        self.assertTrue(all(pr['baseRefName'] == 'dev' for pr in self.prs.values()))
         self.assertEqual('second1', git(self.remote, 'show', child + ':shared'))
+        self.assertEqual('from first', git(self.remote, 'show', child + ':needed'))
+        self.assertEqual(['needed', 'shared'], git(self.remote, 'ls-tree', '--name-only', child).splitlines())
         self.assertEqual('first0', git(self.remote, 'show', parent + ':shared'))
-        self.assertEqual(2, self.created_count)
+        self.assertEqual(3, self.created_count)
         self.assertTrue(all(p['state'] == 'opened' for p in result['task_prs']))
 
     def test_lost_create_response_reconciled_without_rerunning_agents(self):
@@ -109,6 +123,23 @@ class TaskPRTest(unittest.TestCase):
         self.assertEqual('error', result['task_prs'][0]['state'])
         result = self.factory.run(self.job)
         self.assertEqual('opened', result['task_prs'][0]['state'])
+        self.assertEqual((1, 1), (team.reviews, self.created_count))
+
+    def test_frontend_task_retries_screenshot_without_reopening_pr_or_worker(self):
+        team = WorkerTeam([task('page', ['index.html'])], lambda name, review: {'index.html': '<main>Bonjour</main>'})
+        with patch('softwarefactory.pr_previews.publish', side_effect=FactoryError('capture indisponible')) as preview:
+            result = self.start(team)
+            self.assertEqual('verified', result['state'], result['feedback'])
+            self.assertEqual('error', result['pr_screenshots'][0]['state'])
+            head = git(self.remote, 'rev-parse', f'sf-task/{self.job}/page')
+            self.assertEqual(head, preview.call_args.kwargs['expected_head'])
+            preview.side_effect = None
+            preview.return_value = dict(state='published', sha=head, images=2, assets='fixture')
+            result = self.factory.run(self.job)
+            self.assertEqual('published', result['pr_screenshots'][0]['state'])
+            calls = preview.call_count
+            self.factory.run(self.job)
+            self.assertEqual(calls, preview.call_count)
         self.assertEqual((1, 1), (team.reviews, self.created_count))
 
     def test_retry_before_integration_replaces_task_diff_on_same_branch(self):

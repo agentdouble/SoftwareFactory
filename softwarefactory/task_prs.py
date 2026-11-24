@@ -1,16 +1,11 @@
 import json
 import subprocess
 
-from .github import gh, github_slug
+from .github import gh, origin
 from .process import git
+from .pr_previews import automatic as publish_preview
 from .storage import FactoryError
-
-
-def origin(repo):
-    if 'origin' not in git(repo, 'remote').splitlines():
-        return '', None
-    url = git(repo, 'remote', 'get-url', '--push', 'origin')
-    return url, github_slug(url)
+from .task_tree import task_tree
 
 
 def remote_tip(repo, url, branch):
@@ -42,9 +37,7 @@ def select_base(job, bare, row, dependencies):
     return wave, f"sf-base/{job['id']}/{wave}"
 
 
-def prepare(store, job, bare, row, previous, slug, dependencies):
-    if row['head']:
-        return row
+def legacy_publication(job, bare, row, previous, dependencies):
     wave, source = row['wave'], row['source']
     if previous:
         base, target, old = previous['base_sha'], previous['base_ref'], previous['head']
@@ -57,6 +50,24 @@ def prepare(store, job, bare, row, previous, slug, dependencies):
                 git(bare, 'merge-tree', '--write-tree', '--merge-base=' + wave, old, source))
         head = old if tree == git(bare, 'rev-parse', old + '^{tree}') else git(
             bare, 'commit-tree', tree, '-p', old, '-m', 'Tâche ' + row['task'])
+    return base, target, head
+
+
+def prepare(store, job, bare, row, previous, slug, dependencies):
+    if row['head']:
+        return row
+    if job['profile'].get('production_branch'):
+        base, target = job['base'], job['profile']['branch']
+        old = previous['head'] if previous else base
+        tree = task_tree(store, job, bare, row)
+        if old == row['wave'] and tree == git(bare, 'rev-parse', row['source'] + '^{tree}'):
+            head = row['source']
+        elif tree == git(bare, 'rev-parse', old + '^{tree}'):
+            head = old
+        else:
+            head = git(bare, 'commit-tree', tree, '-p', old, '-m', 'Tâche ' + row['task'])
+    else:
+        base, target, head = legacy_publication(job, bare, row, previous, dependencies)
     git(bare, 'update-ref', f"refs/sfactory/publications/{row['seq']}", head)
     with store.connection() as db:
         db.execute('UPDATE task_outputs SET head=?,base_sha=?,base_ref=?,slug=? WHERE seq=?',
@@ -119,8 +130,6 @@ def publish_pending(store, job_id, task=None):
         query = "SELECT * FROM task_outputs WHERE job=? AND state!='opened'"
         rows = db.execute(query + (' AND task=?' if task else '') + ' ORDER BY seq',
                           (job_id, task) if task else (job_id,)).fetchall()
-    if not rows:
-        return
     job = store.job(job_id)
     bare = store.directory(job_id) / 'objects.git'
     blocked = set()
@@ -142,3 +151,13 @@ def publish_pending(store, job_id, task=None):
         except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
             outcome(store, job_id, row, 'error', url=previous['url'] if previous else '', error=str(exc)[:1200])
             blocked.add(name)
+
+    with store.connection() as db:
+        sql = "SELECT * FROM task_outputs WHERE job=? AND state='opened'"
+        if task is not None:
+            sql += ' AND task=?'
+        opened = db.execute(sql + ' ORDER BY seq', (job_id, task) if task is not None else (job_id,)).fetchall()
+    latest = {row['task']: row for row in opened}
+    for row in latest.values():
+        if row['slug']:
+            publish_preview(store, job, bare, origin, row['slug'], row['url'], row['base_sha'], row['head'])

@@ -10,7 +10,8 @@ STATES = {'working': 'actif', 'done': 'terminé', 'error': 'échec', 'stopped': 
           'queued': 'en file', 'running': 'en cours', 'retry': 'nouvel essai', 'failed': 'échec',
           'verified': 'vérifiée', 'clarify': 'question en attente', 'approved': 'approuvée',
           'pr_opened': 'PR ouverte', 'merged': 'fusionnée', 'interrupted': 'interrompue'}
-ROLES = {'worker': 'Worker', 'coordinator': 'Coordinateur', 'reviewer': 'Vérificateur'}
+ROLES = {'worker': 'Worker', 'coordinator': 'Coordinateur', 'reviewer': 'Vérificateur', 'diagnostician': 'Diagnostic',
+         'design-reviewer': 'Revue design'}
 
 
 def printable(value):
