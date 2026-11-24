@@ -78,6 +78,9 @@ class Factory:
         data['pr_verifications'] = list(latest.values())
         data['proofs'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'proof']
         data['design'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'design']
+        latest_previews = {r['url']: r for r in (json.loads(e['detail']) for e in data['events']
+                                                  if e['kind'] == 'pr_screenshots')}
+        data['pr_screenshots'] = list(latest_previews.values())
         data['signals'] = self.store.signals(job)
         data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))

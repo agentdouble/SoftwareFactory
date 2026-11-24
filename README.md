@@ -122,8 +122,17 @@ Les écarts de police et les textes explicitement interdits déclenchent la bouc
 | `sfactory design check PROJET --job ID` | Tester le candidat exact d’une demande existante. `--rev REF` teste une révision du dépôt local, par défaut `dev`. |
 | `sfactory design decide PROJET RAPPORT CLÉ garder` | Accepter le texte ou la différence désignée dans le rapport. `retirer` mémorise le refus. Rejouer ensuite le contrôle. |
 | `sfactory design baseline PROJET RAPPORT VUE` | Choisir explicitement les deux captures comme références de cette vue pour les prochaines demandes. |
+| `sfactory design screenshots PROJET --pr NUMÉRO` | Ajouter ou actualiser les captures dans la description d’une PR existante, y compris après fusion. |
 
 Chaque rapport JSON relie les captures, les textes examinés et le verdict au SHA. Une capture approuvée permet de comparer les pixels à largeur identique et de montrer l’image des différences. Une modification intentionnelle peut devenir la nouvelle référence par la commande `baseline`. Les exemples annotés guident l’appréciation du reviewer dès le premier passage.
+
+### Captures dans les PR
+
+À la publication d’une PR de tâche ou du candidat, une modification du front web déclenche des captures à 390 et 1 440 px. La description affiche les images des vues concernées et le commit rendu. Sur une PR ouverte, les captures proviennent de sa tête. Après fusion, la commande manuelle utilise le commit effectivement fusionné. Les PNG restent accessibles avec les droits du dépôt GitHub, sur une branche `sfactory-previews/pr-N`. Les liens ciblent le commit des images. Une nouvelle capture actualise la même section de la description et conserve le texte des contributeurs.
+
+Pour associer une vue à certains fichiers, ajouter par exemple `"paths": ["src/factures/*", "templates/facture.html"]` dans sa configuration. Un changement visuel partagé qui ne correspond à aucune vue précise déclenche la capture de toutes les vues. Sans profil design, le contrôleur cherche un `index.html` statique à la racine ou dans `web/`, `frontend/` ou `public/`. Pour une application qui nécessite un build ou des données de recette, configurer ses vues et son état visible avec `sfactory design configure`.
+
+`sfactory status ID` expose le résultat de publication dans `pr_screenshots`. Si la capture ou l’écriture GitHub échoue, la PR reste ouverte et le diagnostic y figure. Relancer `sfactory run ID` pour les PR de tâche, `sfactory pr ID` pour le candidat, ou la commande `design screenshots` pour une PR précise.
 
 ## Utiliser la bibliothèque
 

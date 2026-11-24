@@ -4,8 +4,10 @@ import subprocess
 from .storage import FactoryError
 
 
-def api(repo, path, payload=None, *, pages=False):
+def api(repo, path, payload=None, *, pages=False, method=None):
     args = ['gh', 'api', path]
+    if method:
+        args.extend(['--method', method])
     if pages:
         args.extend(['--paginate', '--slurp'])
     if payload is not None:

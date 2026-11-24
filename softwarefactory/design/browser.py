@@ -82,14 +82,15 @@ def rendered(page, view):
     return rows
 
 
-def capture(checkout, policy, folder, sha, deadline, lock_fd):
+def capture(checkout, policy, folder, sha, deadline, lock_fd, *, screenshots_only=False):
     for index, command in enumerate(policy.get('build', [])):
         sandbox_check(checkout, command, folder / f'build-{index}.log', deadline, lock_fd)
     if git(checkout, 'rev-parse', 'HEAD') != sha or git(checkout, 'diff', 'HEAD', '--name-only'):
         raise FactoryError('le build design a modifié la version suivie du candidat')
     request = folder / 'render.json'
     result = folder / 'pages.json'
-    request.write_text(json.dumps(dict(policy=policy, checkout=str(checkout), sha=sha, deadline=deadline)))
+    request.write_text(json.dumps(dict(policy=policy, checkout=str(checkout), sha=sha, deadline=deadline,
+                                       screenshots_only=screenshots_only)))
     execute([sys.executable, '-I', '-m', 'softwarefactory.design.browser', str(request)], folder,
             folder / 'browser.log', deadline, lock_fd)
     pages = json.loads(result.read_text())
@@ -98,7 +99,7 @@ def capture(checkout, policy, folder, sha, deadline, lock_fd):
     return pages
 
 
-def render_pages(checkout, policy, folder, sha, deadline):
+def render_pages(checkout, policy, folder, sha, deadline, *, screenshots_only=False):
     pages = []
     with sync_playwright() as playwright:
         try:
@@ -120,12 +121,21 @@ def render_pages(checkout, policy, folder, sha, deadline):
                     response = page.goto(ORIGIN + view['path'])
                     if not response or not response.ok:
                         raise FactoryError('vue design indisponible: ' + view['path'])
-                    page.locator(view['ready']).first.wait_for(state='visible')
+                    static_preview = screenshots_only and view.get('require_content')
+                    state = 'attached' if static_preview else 'visible'
+                    page.locator(view['ready']).first.wait_for(state=state)
                     page.wait_for_function("document.fonts.status === 'loaded'")
                     page.evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
+                    if static_preview and not page.evaluate("""() => document.body.innerText.trim() ||
+                        [...document.querySelectorAll('img, svg, canvas, video, input, button, select, textarea')]
+                            .some(element => element.getBoundingClientRect().width && element.getBoundingClientRect().height)"""):
+                        raise FactoryError('vue vide, configurer le build et la vue avec sfactory design configure')
                     name = f"{view['id']}-{width}"
                     shot = folder / (name + '.png')
                     page.screenshot(path=shot, full_page=True, animations='disabled', caret='hide')
+                    if screenshots_only:
+                        pages.append(dict(view=view['id'], width=width, image=str(shot), sha=sha))
+                        continue
                     rows = rendered(page, view)
                     data = dict(view=view['id'], width=width, image=str(shot), texts=rows, browser=browser.version,
                                 platform=platform.system(), sha=sha)
@@ -144,5 +154,6 @@ def render_pages(checkout, policy, folder, sha, deadline):
 if __name__ == '__main__':
     request = Path(sys.argv[1])
     data = json.loads(request.read_text())
-    pages = render_pages(Path(data['checkout']), data['policy'], request.parent, data['sha'], data['deadline'])
+    pages = render_pages(Path(data['checkout']), data['policy'], request.parent, data['sha'], data['deadline'],
+                         screenshots_only=data['screenshots_only'])
     request.with_name('pages.json').write_text(json.dumps(pages, ensure_ascii=False))

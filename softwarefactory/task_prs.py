@@ -1,17 +1,11 @@
 import json
 import subprocess
 
-from .github import gh, github_slug
+from .github import gh, origin
 from .process import git
+from .pr_previews import automatic as publish_preview
 from .storage import FactoryError
 from .task_tree import task_tree
-
-
-def origin(repo):
-    if 'origin' not in git(repo, 'remote').splitlines():
-        return '', None
-    url = git(repo, 'remote', 'get-url', '--push', 'origin')
-    return url, github_slug(url)
 
 
 def remote_tip(repo, url, branch):
@@ -136,8 +130,6 @@ def publish_pending(store, job_id, task=None):
         query = "SELECT * FROM task_outputs WHERE job=? AND state!='opened'"
         rows = db.execute(query + (' AND task=?' if task else '') + ' ORDER BY seq',
                           (job_id, task) if task else (job_id,)).fetchall()
-    if not rows:
-        return
     job = store.job(job_id)
     bare = store.directory(job_id) / 'objects.git'
     blocked = set()
@@ -159,3 +151,13 @@ def publish_pending(store, job_id, task=None):
         except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
             outcome(store, job_id, row, 'error', url=previous['url'] if previous else '', error=str(exc)[:1200])
             blocked.add(name)
+
+    with store.connection() as db:
+        sql = "SELECT * FROM task_outputs WHERE job=? AND state='opened'"
+        if task is not None:
+            sql += ' AND task=?'
+        opened = db.execute(sql + ' ORDER BY seq', (job_id, task) if task is not None else (job_id,)).fetchall()
+    latest = {row['task']: row for row in opened}
+    for row in latest.values():
+        if row['slug']:
+            publish_preview(store, job, bare, origin, row['slug'], row['url'], row['base_sha'], row['head'])

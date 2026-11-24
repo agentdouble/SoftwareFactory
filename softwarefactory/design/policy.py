@@ -74,6 +74,9 @@ def configure(store, project, profile, file):
             raise FactoryError('sélecteur visible requis pour identifier l’état de la vue')
         if not isinstance(view.get('forbidden', []), list):
             raise FactoryError('liste de textes interdits requise')
+        if 'paths' in view and (not isinstance(view['paths'], list) or not view['paths']
+                                or not all(isinstance(p, str) and p.strip() for p in view['paths'])):
+            raise FactoryError('liste de chemins de front invalide')
         for rule in view.get('forbidden', []):
             if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str) and rule[k].strip()
                                                      for k in ('text', 'within')):

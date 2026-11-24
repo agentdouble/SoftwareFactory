@@ -6,9 +6,9 @@ import time
 from .storage import FactoryError
 
 
-def git(cwd, *args, env=None):
+def git(cwd, *args, env=None, input_text=None):
     proc = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(cwd), *map(str, args)],
-                          capture_output=True, timeout=120, env=env)
+                          capture_output=True, timeout=120, env=env, input=input_text.encode() if input_text is not None else None)
     if proc.returncode:
         raise FactoryError(proc.stderr.decode(errors='replace').strip() or f'git {args[0]}: échec')
     return proc.stdout.decode(errors='surrogateescape').rstrip('\n')

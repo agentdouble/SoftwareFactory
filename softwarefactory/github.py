@@ -4,6 +4,7 @@ import re
 import subprocess
 
 from .process import git
+from .pr_previews import automatic as publish_preview
 from .storage import FactoryError
 
 
@@ -12,8 +13,15 @@ def github_slug(url):
     return match[1].removesuffix('.git') if match else None
 
 
+def origin(repo):
+    if 'origin' not in git(repo, 'remote').splitlines():
+        return '', None
+    url = git(repo, 'remote', 'get-url', '--push', 'origin')
+    return url, github_slug(url)
+
+
 def github_repo(repo):
-    slug = github_slug(git(repo, 'remote', 'get-url', '--push', 'origin'))
+    _, slug = origin(repo)
     if not slug:
         raise FactoryError('origin doit cibler un dépôt github.com identifiable')
     return slug
@@ -49,6 +57,8 @@ def deliver(factory, job):
             state = 'merged' if pr['state'] == 'MERGED' else 'pr_opened'
             if state != data['state']:
                 factory.store.record(job, state, pr['url'], state=state)
+            publish_preview(factory.store, data, factory.store.directory(job) / 'objects.git',
+                            origin, slug, pr['url'], data['base'], sha)
             return pr['url']
         if data['state'] != 'approved':
             raise FactoryError('PR enregistrée introuvable sur origin')
@@ -70,4 +80,6 @@ def deliver(factory, job):
                  '--title', 'SoftwareFactory · ' + data['request'].splitlines()[0][:120],
                  '--body-file', '-', body=body)
         factory.store.record(job, 'pr_opened', url, state='pr_opened')
+        publish_preview(factory.store, data, factory.store.directory(job) / 'objects.git',
+                        origin, slug, url, data['base'], sha)
         return url

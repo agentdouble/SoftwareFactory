@@ -4,6 +4,7 @@ import uuid
 from pathlib import Path
 
 from ..process import git
+from ..pr_previews import publish as publish_preview
 from ..project_memory import repository
 from ..storage import FactoryError
 from ..task_prs import origin
@@ -19,6 +20,9 @@ def commands(parent):
     config = sub.add_parser('configure')
     config.add_argument('project')
     config.add_argument('file', type=Path)
+    screenshots = sub.add_parser('screenshots', help='ajouter les captures à la description d’une PR')
+    screenshots.add_argument('project')
+    screenshots.add_argument('--pr', type=int, required=True)
     check = sub.add_parser('check')
     check.add_argument('project')
     source = check.add_mutually_exclusive_group()
@@ -38,11 +42,17 @@ def commands(parent):
 def dispatch(factory, args):
     store = factory.store
     profile = store.profile(args.project)
-    profile['github_origin'] = origin(profile['repo'])[1]
+    remote, profile['github_origin'] = origin(profile['repo'])
     if args.design_action == 'configure':
         policy = configure(store, args.project, profile, args.file)
         return dict(project=args.project, views=[v['id'] for v in policy['views']])
     policy = settings(store, args.project, profile)
+    if args.design_action == 'screenshots':
+        if args.pr < 1 or not profile['github_origin']:
+            raise FactoryError('numéro de PR positif et dépôt GitHub requis')
+        if policy:
+            profile['design'] = policy
+        return publish_preview(profile, remote, profile['github_origin'], args.pr)
     if args.design_action == 'show':
         if policy:
             for view in policy['views']:

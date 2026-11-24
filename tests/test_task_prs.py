@@ -125,6 +125,23 @@ class TaskPRTest(unittest.TestCase):
         self.assertEqual('opened', result['task_prs'][0]['state'])
         self.assertEqual((1, 1), (team.reviews, self.created_count))
 
+    def test_frontend_task_retries_screenshot_without_reopening_pr_or_worker(self):
+        team = WorkerTeam([task('page', ['index.html'])], lambda name, review: {'index.html': '<main>Bonjour</main>'})
+        with patch('softwarefactory.pr_previews.publish', side_effect=FactoryError('capture indisponible')) as preview:
+            result = self.start(team)
+            self.assertEqual('verified', result['state'], result['feedback'])
+            self.assertEqual('error', result['pr_screenshots'][0]['state'])
+            head = git(self.remote, 'rev-parse', f'sf-task/{self.job}/page')
+            self.assertEqual(head, preview.call_args.kwargs['expected_head'])
+            preview.side_effect = None
+            preview.return_value = dict(state='published', sha=head, images=2, assets='fixture')
+            result = self.factory.run(self.job)
+            self.assertEqual('published', result['pr_screenshots'][0]['state'])
+            calls = preview.call_count
+            self.factory.run(self.job)
+            self.assertEqual(calls, preview.call_count)
+        self.assertEqual((1, 1), (team.reviews, self.created_count))
+
     def test_retry_before_integration_replaces_task_diff_on_same_branch(self):
         generation = 0
         slow_calls = 0
