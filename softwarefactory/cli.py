@@ -7,9 +7,12 @@ import time
 import uuid
 from pathlib import Path
 
+from .branches import DEV
 from .dashboard import PORT, serve
+from .design import cli as design_cli
 from .engine import Factory
 from .github import deliver
+from .pr_verification import verify_pull_requests
 from .progress import run_with_progress
 from .storage import Busy, FactoryError
 from .terminal import follow
@@ -20,10 +23,11 @@ def parser():
     root = argparse.ArgumentParser(prog='sfactory', description="Coordination d'agents de développement")
     root.add_argument('--home', help='répertoire de travail persistant')
     commands = root.add_subparsers(dest='command')
+    design_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
-    init.add_argument('--branch')
+    init.add_argument('--branch', choices=[DEV], help='branche de développement du projet')
     init.add_argument('--check', action='append', default=[], help='imposer une commande de test (sinon choisie par le coordinateur), répétable')
     init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
     init.add_argument('--parallel', type=int, default=2)
@@ -45,6 +49,8 @@ def parser():
     run.add_argument('job')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
+    memory = commands.add_parser('memory', help='consulter les parcours vérifiés du projet')
+    memory.add_argument('project')
     watch = commands.add_parser('watch', help='voir les agents en direct dans le terminal')
     watch.add_argument('job', nargs='?')
     watch.add_argument('--web', action='store_true', help='ouvrir le tableau dans le navigateur')
@@ -58,6 +64,9 @@ def parser():
     approve.add_argument('sha')
     pr = commands.add_parser('pr', help='publier le candidat approuvé en PR draft ou retrouver sa PR')
     pr.add_argument('job')
+    verify = commands.add_parser('verify-pr', help='rejouer les preuves sur le commit de fusion GitHub')
+    verify.add_argument('job')
+    verify.add_argument('--task')
     work = commands.add_parser('work', help='consommer les demandes persistées')
     work.add_argument('--once', action='store_true')
     work.add_argument('--interval', type=float, default=3)
@@ -82,6 +91,8 @@ def import_orch(factory, args):
 
 
 def dispatch(factory, args):
+    if args.command == 'design':
+        return design_cli.dispatch(factory, args)
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
                          args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)
@@ -97,9 +108,21 @@ def dispatch(factory, args):
         factory.answer(args.job, args.text)
         return {'id': args.job, 'state': 'queued'}
     if args.command == 'pr':
-        return {'url': deliver(factory, args.job)}
+        url = deliver(factory, args.job)
+        with factory.store.claim(args.job) as lock_fd:
+            results = verify_pull_requests(factory.store, factory.store.job(args.job), lock_fd)
+        return {'url': url, 'pr_verifications': results}
+    if args.command == 'verify-pr':
+        with factory.store.claim(args.job) as lock_fd:
+            results = verify_pull_requests(factory.store, factory.store.job(args.job), lock_fd, force=True, task=args.task)
+        if not results:
+            raise FactoryError('aucune PR éligible avec preuves pour cette demande et cette tâche')
+        return {'state': 'verified' if all(r['state'] == 'passed' for r in results) else 'failed',
+                'pr_verifications': results}
     if args.command == 'approve':
         return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
+    if args.command == 'memory':
+        return factory.memory(args.project)
     if args.command == 'status':
         return factory.status(args.job) if args.job else factory.store.list()
     if args.command == 'watch':
@@ -110,7 +133,7 @@ def dispatch(factory, args):
         raise FactoryError('--interval doit être positif')
     while True:
         for job in factory.store.list():
-            if job['state'] in ('queued', 'running', 'retry'):
+            if job['state'] in ('queued', 'running', 'retry', 'design_resume'):
                 try:
                     result = factory.run(job['id'])
                     print(json.dumps({'id': job['id'], 'state': result['state']}), flush=True)
@@ -133,7 +156,7 @@ def main():
         result = dispatch(Factory(args.home), args)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
-        if isinstance(result, dict) and result.get('state') == 'failed' and args.command != 'status':
+        if isinstance(result, dict) and result.get('state') in ('failed', 'inconclusive', 'question') and args.command != 'status':
             return 1
         return 0
     except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
