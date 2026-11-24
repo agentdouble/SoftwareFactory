@@ -79,6 +79,24 @@ class MergeProofTest(unittest.TestCase):
         self.assertEqual('passed', self.verify(force=True)['state'])
         self.assertEqual(1, len(self.comments))
 
+    def test_task_pr_replays_project_journeys_on_its_merge_commit(self):
+        job = self.store.job(self.key)
+        regression = dict(job['plan']['proofs'][0], id='journey-established', owner='', expected='normal',
+                          criterion='Le mode historique reste normal', test_files=[], pins={})
+        job['plan']['regressions'] = [regression]
+        self.store.record(self.key, 'planned', plan=json.dumps(job['plan']), state='verified')
+        with self.store.connection() as db:
+            db.execute("""INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                          VALUES (?,?,?,?,?,?,'opened',?)""", (self.key, 'mode', self.base, self.head, self.head,
+                                                               'dev', 'https://github.com/test/app/pull/9'))
+        result = self.verify()
+        self.assertEqual(('failed', 'mode'), (result['state'], result['task']))
+        self.assertEqual(['pending', 'failure'], [s['state'] for s in self.statuses])
+        self.assertIn('Mode compact · `compact` · passed', self.comments[0]['body'])
+        self.assertIn('Le mode historique reste normal · `journey-established` · failed', self.comments[0]['body'])
+        row, = [p for p in self.factory.status(self.key)['proofs'] if p['stage'] == 'merge-regression']
+        self.assertEqual((self.merge, 'compact'), (row['sha'], row['observed']))
+
     def test_stale_base_or_replaced_head_never_receives_success(self):
         self.view.side_effect = [json.dumps(self.info), json.dumps(dict(self.info, baseRefOid=self.head))]
         result = self.verify()

@@ -87,7 +87,8 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     state = 'passed'
     diagnosis = ''
     try:
-        rows = run_proofs(store, key, bare, folder, 'merge', sha, proofs, deadline, lock_fd)
+        rows = run_proofs(store, key, bare, folder, 'merge', sha, proofs, deadline, lock_fd,
+                          regressions=job['plan'].get('regressions', []))
         checkout = folder / 'integration'
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
         checks = job['profile']['checks'] or job['plan']['checks']

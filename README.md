@@ -45,6 +45,7 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `submit PROJET TEXTE --source ID` | Met la demande en file. Rejouer le même identifiant et le même texte rend le même dossier. |
 | `submit … --case SIGNATURE` | Rattache deux sources à une même demande encore en file si le projet, la base, la configuration et la signature fournie coïncident. |
 | `work --once` ou `work` | Traite la file une fois ou la surveille. Plusieurs processus peuvent consommer des demandes différentes. |
+| `memory PROJET` | Liste les parcours vérifiés du projet, leurs étapes, leur commande et la première et la dernière preuve. |
 | `status` ou `status ID` | Retourne la file ou le dossier détaillé en JSON. |
 | `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
 | `run ID` | Exécute la demande ou reprend après une interruption dans le budget restant. |
@@ -78,6 +79,16 @@ En cas d’écart attribué à une tâche, le contrôleur transmet le diagnostic
 Après la validation locale, SoftwareFactory vérifie chaque PR de tâche publiée sur sa référence GitHub `refs/pull/N/merge`. Il teste les critères attribués à la tâche et à ses prérequis, les critères partagés et les contrôles du projet. La PR du candidat approuvé est vérifiée à sa publication avec tous les critères. Les droits GitHub de lecture des PR et d’écriture des commentaires et statuts de commit sont nécessaires. Le rapport publié sur la PR identifie la base, la tête et le commit de fusion testé. Le statut GitHub `SoftwareFactory/proofs` pointe sur ce rapport. Les sorties détaillées restent dans le dossier local de la demande.
 
 Quand la cible ou la tête avance, relancer `sfactory verify-pr ID`. La commande vérifie à nouveau les parents du commit avant publication. Le caractère obligatoire du statut avant fusion se configure dans les règles de la branche cible sur GitHub. Le dernier résultat de chaque PR figure dans `pr_verifications`, indépendamment du verdict local du candidat.
+
+## Mémoire de test par projet
+
+`sfactory memory boutique` affiche les parcours dont une commande a mesuré le résultat attendu sur un candidat validé en revue. Chaque parcours conserve ses étapes, sa commande, ses fichiers de test figés, la valeur attendue et les liens vers la première et la dernière exécution vérifiées. Les demandes précédentes qui possèdent déjà ces preuves alimentent aussi la mémoire. Le catalogue se reconstruit depuis la base SQLite du même `SFACTORY_HOME`, pour le nom de projet et le dépôt concernés.
+
+À la demande suivante, le contrôleur rejoue les parcours sur le commit de départ. Un parcours devient obligatoire si la mesure réussit sur cette base ou si son historique Git contient une version où le comportement a été établi. Un parcours issu d’une branche encore indépendante et dont le comportement n’a pas été retrouvé sur cette base reste consultable dans `plan.pending_journeys`. Le coordinateur reçoit ces résultats pour concevoir les parcours de la nouvelle fonctionnalité.
+
+Par exemple, une demande vérifie que le choix « compact » persiste après redémarrage. Une demande ultérieure ajoute une densité « large ». Même si son plan ne mentionne que « large », le contrôleur rejoue le parcours « enregistrer compact, redémarrer, relire » sur le candidat et sur la version de fusion de chaque PR. Une régression sur le candidat déclenche le diagnostic et la correction dans le budget de la demande.
+
+Si le pilote de test a été déplacé, le coordinateur peut recréer la commande à partir des étapes conservées. Le contrôleur exige la même observation sur la base puis sur le candidat. La revue vérifie que la nouvelle commande exerce toujours le parcours initial. Une recréation validée garde l'identifiant et l'historique du parcours. Les étapes `memory-base`, `memory-recreation`, `regression` et `merge-regression` sont visibles dans `sfactory status ID`.
 
 ## Utiliser la bibliothèque
 

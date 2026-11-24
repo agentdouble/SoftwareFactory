@@ -30,6 +30,7 @@ class Store:
                     plan TEXT, candidate TEXT, feedback TEXT NOT NULL DEFAULT '',
                     elapsed REAL NOT NULL DEFAULT 0, UNIQUE(project, source)
                 );
+                CREATE INDEX IF NOT EXISTS jobs_project ON jobs(project);
                 CREATE TABLE IF NOT EXISTS signals(
                     project TEXT NOT NULL, source TEXT NOT NULL, request TEXT NOT NULL,
                     case_key TEXT, job TEXT NOT NULL, PRIMARY KEY(project, source)

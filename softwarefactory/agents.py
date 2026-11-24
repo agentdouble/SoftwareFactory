@@ -19,10 +19,12 @@ def array(items):
 STRING = {'type': 'string'}
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING)})
 PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
-             'test_files': array(STRING), 'expected': STRING, 'baseline': {'type': ['string', 'null']}})
+             'test_files': array(STRING), 'steps': array(STRING), 'expected': STRING,
+             'baseline': {'type': ['string', 'null']}})
+RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_files': array(STRING)})
 DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
 PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
-            'proofs': array(PROOF), 'checks': array(array(STRING))})
+            'proofs': array(PROOF), 'recreated_journeys': array(RECREATED_JOURNEY), 'checks': array(array(STRING))})
 REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
 
 

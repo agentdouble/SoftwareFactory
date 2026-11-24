@@ -47,6 +47,8 @@ def parser():
     run.add_argument('job')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
+    memory = commands.add_parser('memory', help='consulter les parcours vérifiés du projet')
+    memory.add_argument('project')
     watch = commands.add_parser('watch', help='voir les agents en direct dans le terminal')
     watch.add_argument('job', nargs='?')
     watch.add_argument('--web', action='store_true', help='ouvrir le tableau dans le navigateur')
@@ -115,6 +117,8 @@ def dispatch(factory, args):
                 'pr_verifications': results}
     if args.command == 'approve':
         return {'branch': factory.approve(args.job, args.sha), 'sha': args.sha}
+    if args.command == 'memory':
+        return factory.memory(args.project)
     if args.command == 'status':
         return factory.status(args.job) if args.job else factory.store.list()
     if args.command == 'watch':

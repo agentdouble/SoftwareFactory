@@ -42,19 +42,25 @@ def validate_proofs(plan):
                 raise FactoryError('observation attendue invalide')
         if baseline == expected:
             raise FactoryError('le symptôme de base doit différer du résultat attendu')
-        test_files = proof.get('test_files', [])
-        if not isinstance(test_files, list):
-            raise FactoryError('liste de fichiers de test invalide')
-        for path in test_files:
-            if (not isinstance(path, str) or not path or PurePosixPath(path).is_absolute()
-                    or any(part in ('', '..', '.', '.git') for part in path.split('/'))
-                    or path in assigned or '\0' in path):
-                raise FactoryError('fichier de test invalide ou modifiable par un worker')
+        validate_test_files(proof.get('test_files', []), assigned)
+        steps = proof.get('steps', [proof['criterion']])
+        if not isinstance(steps, list) or not steps or any(not isinstance(s, str) or not s.strip() for s in steps):
+            raise FactoryError('étapes de parcours invalides')
         validate_checks([proof.get('command')])
         identifiers.add(identifier)
         covered.add(proof['criterion'])
     if covered != set(plan['criteria']):
         raise FactoryError('critère sans preuve exécutable')
+
+
+def validate_test_files(test_files, assigned):
+    if not isinstance(test_files, list):
+        raise FactoryError('liste de fichiers de test invalide')
+    for path in test_files:
+        if (not isinstance(path, str) or not path or PurePosixPath(path).is_absolute()
+                or any(part in ('', '..', '.', '.git') for part in path.split('/'))
+                or path in assigned or '\0' in path):
+            raise FactoryError('fichier de test invalide ou modifiable par un worker')
 
 
 def observation(log):
@@ -79,16 +85,21 @@ def measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd):
     log = directory / 'output.log'
     expected = proof['baseline'] if stage == 'baseline' else proof['expected']
     row = dict(id=proof['id'], criterion=proof['criterion'], owner=proof['owner'], command=proof['command'],
-               stage=stage, sha=sha, expected=expected, observed=None, state='inconclusive', detail='', log=str(log))
+               steps=proof.get('steps') or [proof['criterion']], stage=stage, sha=sha, expected=expected,
+               observed=None, state='inconclusive', detail='', log=str(log), pins={})
     try:
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
         if proof.get('test_files'):
             base = store.job(job)['base']
             for path in proof['test_files']:
-                pinned = git(bare, '--literal-pathspecs', 'ls-tree', base, '--', path)
+                if stage in ('memory-base', 'regression', 'merge-regression'):
+                    pinned = proof['pins'].get(path, '')
+                else:
+                    pinned = git(bare, '--literal-pathspecs', 'ls-tree', base, '--', path)
                 actual = git(bare, '--literal-pathspecs', 'ls-tree', sha, '--', path)
                 if not pinned.startswith(('100644 blob ', '100755 blob ')) or actual != pinned:
                     raise FactoryError(f'fichier de test absent, modifié ou non régulier: {path}')
+                row['pins'][path] = actual
         sandbox_check(checkout, proof['command'], log, deadline, lock_fd)
         if git(checkout, 'rev-parse', 'HEAD') != sha or git(checkout, 'diff', '--name-only', 'HEAD'):
             raise FactoryError('la preuve a modifié le candidat')
@@ -100,9 +111,13 @@ def measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd):
     return row
 
 
-def run_proofs(store, job, bare, folder, stage, sha, proofs, deadline, lock_fd):
+def run_proofs(store, job, bare, folder, stage, sha, proofs, deadline, lock_fd, *, regressions=()):
     results = [measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd) for proof in proofs
                if stage != 'baseline' or proof['baseline'] is not None]
+    if regressions:
+        replay_stage = {'candidate': 'regression', 'merge': 'merge-regression'}[stage]
+        results.extend(measure(store, job, bare, folder, replay_stage, sha, proof, deadline, lock_fd)
+                       for proof in regressions)
     if any(r['state'] != 'passed' for r in results):
         raise ProofFailure(results)
     return results
