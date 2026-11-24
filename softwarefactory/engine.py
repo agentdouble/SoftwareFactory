@@ -10,6 +10,8 @@ from pathlib import Path
 from .agents import Agent, Codex, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
+from .design import gate as design_gate
+from .design.policy import settings as design_settings
 from .pr_verification import verify_pull_requests
 from .process import git
 from .project_memory import catalog, freeze_regressions, inspect_base
@@ -52,6 +54,9 @@ class Factory:
         profile = self.store.profile(project)
         profile['proof_version'] = 1
         profile['github_origin'] = origin(profile['repo'])[1]
+        design = design_settings(self.store, project, profile)
+        if design:
+            profile['design'] = design
         base = development_base(profile['repo'])
         return self.store.submit(project, source, request, profile, base, case_key)
 
@@ -72,6 +77,7 @@ class Factory:
                 latest[result['url']] = result
         data['pr_verifications'] = list(latest.values())
         data['proofs'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'proof']
+        data['design'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'design']
         data['signals'] = self.store.signals(job)
         data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))
@@ -82,6 +88,12 @@ class Factory:
             data = self.store.job(job)
             if data['state'] != 'clarify' or not answer.strip():
                 raise FactoryError('une question en attente et une réponse sont requises')
+            question = next(e for e in reversed(self.store.events(job)) if e['kind'] == 'question')
+            design = next((e for e in reversed(self.store.events(job)) if e['kind'] == 'design'), None)
+            if design and design['seq'] + 1 == question['seq']:
+                design_gate.answer_question(self.store, data, json.loads(design['detail'])['questions'][0], answer)
+                self.store.record(job, 'design_answer', answer, state='design_resume', feedback='')
+                return
             self.store.record(job, 'answer', answer, state='queued', plan=None, feedback='',
                               attempt=0)
 
@@ -104,7 +116,7 @@ class Factory:
             while True:
                 data = self.store.job(job)
                 remaining = profile['timeout'] - data['elapsed']
-                attempt = data['attempt'] + 1
+                attempt = data['attempt'] if data['state'] == 'design_resume' else data['attempt'] + 1
                 if attempt > profile['attempts'] or remaining <= 0:
                     self.store.record(job, 'failed', data['feedback'] or 'budget épuisé', state='failed')
                     return self.status(job)
@@ -150,6 +162,7 @@ class Factory:
                   if plan is None else plan.get('regressions', []))
         context = json.dumps({
             'project_memory': memory,
+            'design': {k: profile['design'].get(k) for k in ('font', 'references', 'views')} if 'design' in profile else None,
             'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
                                                          if event['kind'] in ('question', 'answer')],
             'feedback': job['feedback'], 'protected_paths': profile['protected'],
@@ -218,6 +231,8 @@ class Factory:
         run_proofs(self.store, key, bare, folder, 'baseline', job['base'], proofs, deadline, lock_fd)
         selected = retry_owners(self.store.events(key)) if job['candidate'] else None
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
+        if job['state'] == 'design_resume':
+            complete = {t['id'] for t in plan['tasks']}
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
@@ -234,6 +249,20 @@ class Factory:
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
         try:
+            if 'design' in profile:
+                def review_design(prompt, images, tree, out):
+                    return self._invoke(key, 'design-reviewer', '', prompt, tree, out, deadline, lock_fd,
+                                        profile['model'], images=images)
+                result = design_gate.inspect(self.store, job, bare, sha, folder / 'design', deadline, lock_fd,
+                                             'candidate', review_design)
+                self.store.record(key, 'design', json.dumps(design_gate.summary(result), ensure_ascii=False))
+                if result['state'] == 'question':
+                    first = result['questions'][0]
+                    question = f"{first['label']} · {first['reason']} Garder ou retirer ? {result['folder']}/report.json"
+                    self.store.record(key, 'question', question, state='clarify')
+                    return
+                if result['state'] != 'passed':
+                    raise FactoryError(design_gate.detail(result))
             measured = run_proofs(self.store, key, bare, folder, 'candidate', sha, proofs, deadline, lock_fd,
                                   regressions=plan.get('regressions', []))
             reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
@@ -301,7 +330,7 @@ class Factory:
             publish_pending(self.store, job, name)
         return commit
 
-    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model):
+    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model, *, images=()):
         identity = {'role': role, 'task': task}
 
         def spawned(pid):
@@ -310,7 +339,16 @@ class Factory:
         try:
             args = (role, prompt, tree, output, deadline, lock_fd, model)
             if type(self.agent) is Codex:
-                result = self.agent.invoke(*args, on_spawn=spawned)
+                if role in ('coordinator', 'worker'):
+                    policy = self.store.job(job)['profile'].get('design', {})
+                    images = [ref['image'] for ref in policy.get('references', [])]
+                if role == 'diagnostician' or (role == 'worker' and self.store.job(job)['feedback']):
+                    previous = next((e for e in reversed(self.store.events(job)) if e['kind'] == 'design'), None)
+                    if previous:
+                        evidence = json.loads(previous['detail'])
+                        if evidence['state'] == 'failed':
+                            images = [*images, *evidence['captures']]
+                result = self.agent.invoke(*args, on_spawn=spawned, images=images)
             else:
                 result = self.agent.invoke(*args)
         except Exception:

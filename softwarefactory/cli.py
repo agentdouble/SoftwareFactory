@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .branches import DEV
 from .dashboard import PORT, serve
+from .design import cli as design_cli
 from .engine import Factory
 from .github import deliver
 from .pr_verification import verify_pull_requests
@@ -22,6 +23,7 @@ def parser():
     root = argparse.ArgumentParser(prog='sfactory', description="Coordination d'agents de développement")
     root.add_argument('--home', help='répertoire de travail persistant')
     commands = root.add_subparsers(dest='command')
+    design_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -89,6 +91,8 @@ def import_orch(factory, args):
 
 
 def dispatch(factory, args):
+    if args.command == 'design':
+        return design_cli.dispatch(factory, args)
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
                          args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)
@@ -129,7 +133,7 @@ def dispatch(factory, args):
         raise FactoryError('--interval doit être positif')
     while True:
         for job in factory.store.list():
-            if job['state'] in ('queued', 'running', 'retry'):
+            if job['state'] in ('queued', 'running', 'retry', 'design_resume'):
                 try:
                     result = factory.run(job['id'])
                     print(json.dumps({'id': job['id'], 'state': result['state']}), flush=True)
@@ -152,7 +156,7 @@ def main():
         result = dispatch(Factory(args.home), args)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
-        if isinstance(result, dict) and result.get('state') == 'failed' and args.command != 'status':
+        if isinstance(result, dict) and result.get('state') in ('failed', 'inconclusive', 'question') and args.command != 'status':
             return 1
         return 0
     except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:

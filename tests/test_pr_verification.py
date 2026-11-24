@@ -97,6 +97,19 @@ class MergeProofTest(unittest.TestCase):
         row, = [p for p in self.factory.status(self.key)['proofs'] if p['stage'] == 'merge-regression']
         self.assertEqual((self.merge, 'compact'), (row['sha'], row['observed']))
 
+    def test_design_question_on_merge_is_reported_without_publishing_success(self):
+        profile = self.store.job(self.key)['profile']
+        profile['design'] = dict(views=[dict(id='screen', path='/', ready='main')])
+        self.store.record(self.key, 'test_config', profile=json.dumps(profile))
+        report = dict(state='question', sha=self.merge, stage='merge', folder='/tmp/design-test',
+                      errors=[], questions=[dict(label='Titre', reason='Décider')], pages=[])
+        with patch('softwarefactory.pr_verification.design_gate.inspect', return_value=report) as inspect:
+            result = self.verify()
+        self.assertEqual(self.merge, inspect.call_args.args[3])
+        self.assertEqual('inconclusive', result['state'])
+        self.assertEqual(['pending', 'error'], [s['state'] for s in self.statuses])
+        self.assertIn('Design sur mobile et ordinateur', self.comments[0]['body'])
+
     def test_stale_base_or_replaced_head_never_receives_success(self):
         self.view.side_effect = [json.dumps(self.info), json.dumps(dict(self.info, baseRefOid=self.head))]
         result = self.verify()

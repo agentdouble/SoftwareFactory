@@ -20,6 +20,10 @@ class Store:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connection() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS design_memory(
+                    project TEXT NOT NULL, repository TEXT NOT NULL, kind TEXT NOT NULL,
+                    key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(project,repository,kind,key)
+                );
                 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, profile TEXT NOT NULL);
                 UPDATE projects SET profile=json_set(profile,'$.branch','dev','$.production_branch','prod')
                     WHERE json_extract(profile,'$.production_branch') IS NULL;

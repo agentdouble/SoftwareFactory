@@ -22,6 +22,8 @@ PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': arra
              'test_files': array(STRING), 'steps': array(STRING), 'expected': STRING,
              'baseline': {'type': ['string', 'null']}})
 RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_files': array(STRING)})
+DESIGN_REVIEW = obj({'copy': array(obj({'id': STRING, 'decision': {'type': 'string', 'enum': [
+    'useful', 'decorative', 'ambiguous']}, 'reason': STRING})), 'visualIssues': array(STRING)})
 DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
 PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
             'proofs': array(PROOF), 'recreated_journeys': array(RECREATED_JOURNEY), 'checks': array(array(STRING))})
@@ -104,16 +106,19 @@ class Agent(Protocol):
 
 
 class Codex:
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
                    '-c', 'model_reasoning_effort="high"',
                    '--sandbox', 'workspace-write' if role == 'worker' else 'read-only',
                    '--color', 'never', '--output-last-message', str(message)]
+        for image in images:
+            command.extend(['--image', str(image)])
         if model:
             command.extend(['--model', model])
-        schema = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS}.get(role)
+        schema = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS,
+                  'design-reviewer': DESIGN_REVIEW}.get(role)
         if schema:
             schema_file = output / 'schema.json'
             schema_file.write_text(json.dumps(schema))

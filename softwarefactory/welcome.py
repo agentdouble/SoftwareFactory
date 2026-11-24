@@ -60,7 +60,9 @@ def welcome(factory):
             return job
 
         try:
-            answered = compose({project: result['profile']['branch']}, answer, question=result['plan']['question'])
+            question = result['plan']['question'] or next(e['detail'] for e in reversed(result['events'])
+                                                          if e['kind'] == 'question')
+            answered = compose({project: result['profile']['branch']}, answer, question=question)
         except EOFError:
             answered = None
         if not answered:

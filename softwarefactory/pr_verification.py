@@ -4,6 +4,7 @@ import subprocess
 import time
 from urllib.parse import urlparse
 
+from .design import gate as design_gate
 from .checks import run_checks
 from .github import gh
 from .github_evidence import commit_status, publish_report
@@ -11,6 +12,10 @@ from .process import git
 from .proofs import ProofFailure, run_proofs
 from .storage import FactoryError
 from .task_prs import origin
+
+
+class DesignUncertain(FactoryError):
+    pass
 
 
 class ClosedPullRequest(FactoryError):
@@ -83,10 +88,19 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     proofs = applicable_proofs(job, pr['name'])
     commit_status(repo, slug, sha, 'pending')
     rows = []
+    design_rows = []
     check_state = 'non exécutés'
     state = 'passed'
     diagnosis = ''
     try:
+        if 'design' in job['profile']:
+            design = design_gate.inspect(store, job, bare, sha, folder / 'design', deadline, lock_fd, 'merge')
+            store.record(key, 'design', json.dumps(design_gate.summary(design), ensure_ascii=False))
+            design_rows.append(dict(id='design', criterion='Design sur mobile et ordinateur', state=design['state']))
+            if design['state'] in ('question', 'inconclusive'):
+                raise DesignUncertain(design_gate.detail(design))
+            if design['state'] != 'passed':
+                raise FactoryError(design_gate.detail(design))
         rows = run_proofs(store, key, bare, folder, 'merge', sha, proofs, deadline, lock_fd,
                           regressions=job['plan'].get('regressions', []))
         checkout = folder / 'integration'
@@ -95,6 +109,9 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
         check_state = 'échec'
         run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd)
         check_state = 'réussis'
+    except DesignUncertain as exc:
+        state = 'inconclusive'
+        diagnosis = str(exc)
     except ProofFailure as exc:
         rows = exc.results
         state = 'inconclusive' if any(r['state'] == 'inconclusive' for r in exc.failures) else 'failed'
@@ -104,7 +121,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
         diagnosis = str(exc)
     if merge_revision(repo, bare, url, slug, pr) != revision:
         raise FactoryError('la cible ou la PR a avancé pendant la vérification')
-    report = publish_report(repo, slug, key, revision, state, rows, check_state)
+    report = publish_report(repo, slug, key, revision, state, design_rows + rows, check_state)
     commit_status(repo, slug, sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)
     result = dict(url=pr['url'], task=pr['name'], state=state, revision=revision, artifacts=str(folder),
                   detail=diagnosis, report=report)

@@ -90,6 +90,41 @@ Par exemple, une demande vérifie que le choix « compact » persiste après red
 
 Si le pilote de test a été déplacé, le coordinateur peut recréer la commande à partir des étapes conservées. Le contrôleur exige la même observation sur la base puis sur le candidat. La revue vérifie que la nouvelle commande exerce toujours le parcours initial. Une recréation validée garde l'identifiant et l'historique du parcours. Les étapes `memory-base`, `memory-recreation`, `regression` et `merge-regression` sont visibles dans `sfactory status ID`.
 
+## Vérification du design web
+
+`sfactory design configure PROJET design.json` enregistre les vues du projet. Les demandes soumises ensuite figent ce profil. Le contrôleur construit le commit dans un checkout dédié, ouvre chaque vue dans Chromium à 390 et 1 440 px, attend le sélecteur visible et capture toute la page. Il mesure les familles réellement utilisées pour les glyphes du texte HTML. Les graisses d’une même famille sont regroupées. Le navigateur utilise les fichiers de ce checkout et les réponses de test déclarées dans `fixtures`. Installer Chromium avec `uv run playwright install chromium` ou disposer de Chrome local.
+
+Exemple pour une boutique dont le build produit `dist/`. Chaque image de référence est accompagnée de ce qu’elle illustre. Les références sont facultatives.
+
+```json
+{
+  "font": "Inter",
+  "build": [["npm", "ci", "--offline"], ["npm", "run", "build"]],
+  "mounts": {"/": "dist"},
+  "views": [{
+    "id": "factures", "path": "/factures/", "ready": "main h1",
+    "forbidden": [{"within": ".page-heading", "text": "Votre espace financier"}]
+  }],
+  "references": [
+    {"kind": "like", "image": "exemples/titre-simple.png", "note": "Le titre porte seul la hiérarchie."},
+    {"kind": "avoid", "image": "exemples/surtitre.png", "note": "Le surtitre répète le titre."}
+  ]
+}
+```
+
+Un site HTML statique peut omettre `build` et `mounts` pour servir la racine du dépôt. Pour une application pré-rendue, `mounts` associe les préfixes d’URL à des dossiers du build et `fixtures` associe les chemins d’API GET à leurs réponses JSON. Utiliser des données de recette. Les commandes de build passent par le sandbox habituel et disposent du cache local pour les installations hors ligne.
+
+Les écarts de police et les textes explicitement interdits déclenchent la boucle de correction. Un reviewer Codex reçoit les captures, les références annotées et les textes visibles avec leur emplacement. Il explique les formulations décoratives et soumet les ambiguïtés à l’utilisateur. `sfactory answer ID garder` ou `sfactory answer ID retirer`, puis `sfactory run ID`, reprend la vérification du même candidat. La décision s’applique à ce texte à cet emplacement dans le projet. Les PR des demandes configurées passent également le contrôle sur leur commit de fusion.
+
+| Commande | Usage |
+| --- | --- |
+| `sfactory design show PROJET` | Retrouver les vues, les références et les décisions enregistrées. |
+| `sfactory design check PROJET --job ID` | Tester le candidat exact d’une demande existante. `--rev REF` teste une révision du dépôt local, par défaut `dev`. |
+| `sfactory design decide PROJET RAPPORT CLÉ garder` | Accepter le texte ou la différence désignée dans le rapport. `retirer` mémorise le refus. Rejouer ensuite le contrôle. |
+| `sfactory design baseline PROJET RAPPORT VUE` | Choisir explicitement les deux captures comme références de cette vue pour les prochaines demandes. |
+
+Chaque rapport JSON relie les captures, les textes examinés et le verdict au SHA. Une capture approuvée permet de comparer les pixels à largeur identique et de montrer l’image des différences. Une modification intentionnelle peut devenir la nouvelle référence par la commande `baseline`. Les exemples annotés guident l’appréciation du reviewer dès le premier passage.
+
 ## Utiliser la bibliothèque
 
 ```python
