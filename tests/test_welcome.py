@@ -61,13 +61,21 @@ class WelcomeTest(unittest.TestCase):
         self.assertIn('Puis-je voir le détail ?', Desk(self.factory, self.repo.resolve()).transcript()[0])
 
     def test_settings_keeps_the_draft_and_does_not_submit_a_command(self):
-        self.run_keys('Mon brouillon\x1b[13;2u/settings\r\x1b[B\r\x13\x03')
+        self.run_keys('Mon brouillon\x1b[13;2u/settings\r\x1b[B\r\r\x13\x03')
         (job,) = self.factory.store.list()
         row = self.factory.store.job(job['id'])
         self.assertEqual(('Mon brouillon', 'claude'), (row['request'], row['profile']['provider']))
         self.run_keys('/settings\r\x1b[A\x03\x03')
         self.assertEqual('claude', providers.current(self.factory.store))
         self.assertEqual(1, len(self.factory.store.list()))
+
+    def test_settings_selects_agy_effort_and_cancels_incomplete_changes(self):
+        self.run_keys('/settings\r\x1b[B\x1b[B\r\x1b[A\rUne demande\r\x03')
+        (job,) = self.factory.store.list()
+        self.assertEqual(('agy', 'medium'), tuple(self.factory.store.job(job['id'])['profile'][k] for k in ('provider','effort')))
+        self.run_keys('/settings\r\x1b[A\r\x1b[B\x03\x03')
+        self.assertEqual('agy', providers.current(self.factory.store))
+        self.assertEqual('high', providers.preferences(self.factory.store)[1]['claude'])
 
     def test_multiline_clarification_and_resume_same_job(self):
         self.run_keys('\x1b[200~Un jeu rapide\n\n.\nsur le web.\x1b[201~\r\x03')

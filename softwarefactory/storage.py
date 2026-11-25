@@ -60,6 +60,9 @@ class Store:
                     UNIQUE(job,task,source)
                 );
             """)
+            db.execute('BEGIN IMMEDIATE')
+            if 'effort' not in {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}:
+                db.execute("ALTER TABLE merge_queue ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'")
 
     @contextmanager
     def connection(self):
@@ -112,11 +115,14 @@ class Store:
                     raise FactoryError('cet identifiant source désigne déjà une demande différente')
                 return existing['job']
             encoded = json.dumps(profile)
+            legacy = encoded
+            if case_key and profile.get('effort') == 'high':
+                legacy = json.dumps({key: value for key, value in profile.items() if key != 'effort'})
             related = db.execute("""
                 SELECT j.id FROM signals s JOIN jobs j ON s.job=j.id
-                WHERE s.project=? AND s.case_key=? AND j.base=? AND j.profile=? AND j.state='queued'
+                WHERE s.project=? AND s.case_key=? AND j.base=? AND j.profile IN (?,?) AND j.state='queued'
                 ORDER BY j.rowid LIMIT 1
-            """, (project, case_key, base, encoded)).fetchone() if case_key else None
+            """, (project, case_key, base, encoded, legacy)).fetchone() if case_key else None
             job = related['id'] if related else uuid.uuid4().hex
             if not related:
                 db.execute('INSERT INTO jobs(id,project,source,request,profile,base) VALUES (?,?,?,?,?,?)',

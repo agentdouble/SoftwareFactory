@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import providers
+from . import agy, providers
 from .agents import Agent, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
@@ -292,8 +292,12 @@ class Factory:
             self._repair(exc, plan, job, workspace, folder, deadline, lock_fd)
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
+        inspection = 'Inspect git diff and actual code.'
+        if profile.get('provider') == 'agy' and self.agent is None:
+            patch, measured = agy.review_evidence(folder / 'reviewer', bare, job['base'], sha, measured)
+            inspection = f'Read the controller-generated git diff at {patch}, the proof logs and the actual code using the file viewer.'
         prompt = (
-            f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
+            f'Review this candidate {sha} against base {job["base"]}. {inspection} '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             'Inspect the frozen proof commands. Reject hardcoded observations, masked setup failures, missing '

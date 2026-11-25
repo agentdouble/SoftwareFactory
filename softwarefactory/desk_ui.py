@@ -46,12 +46,14 @@ class Workspace:
         self.transcript = TextArea(read_only=True, focusable=True, scrollbar=True, wrap_lines=True)
         self.view = None
         self.refresh_now = asyncio.Event()
-        self.provider = providers.current(desk.store)
+        self.provider, self.efforts = providers.preferences(desk.store)
         self.keys = KeyBindings()
         self.keys.add('tab')(focus_next)
         self.keys.add('s-tab')(focus_previous)
         self.keys.add('c-c', eager=True)(lambda e: self.app.exit() if self.page == 'chat' else self.show('chat'))
-        self.keys.add('escape', filter=Condition(lambda: self.page != 'chat'))(lambda e: self.show('chat'))
+        self.keys.add('escape', filter=Condition(lambda: self.page != 'chat'))(
+            lambda e: self.show('settings' if self.page == 'effort' else 'chat')
+        )
         self.keys.add('c-s')(lambda e: self.send() if self.page == 'chat' else self.apply_choice())
         message_keys(self.keys, self.editor, self.send)
         self.keys.add(
@@ -163,11 +165,13 @@ class Workspace:
             target = self.name
         else:
             if page == 'settings':
-                values, current, title = (
-                    list(providers.LABELS.items()),
-                    self.provider,
-                    'Moteur des prochaines demandes',
-                )
+                self.provider, self.efforts = providers.preferences(self.desk.store)
+                values = [(name, f'{label} · {self.efforts[name]}') for name, label in providers.LABELS.items()]
+                current, title = self.provider, 'Moteur des prochaines demandes'
+            elif page == 'effort':
+                name = self.settings_provider
+                values = [(level, level) for level in providers.EFFORTS[name]]
+                current, title = self.efforts[name], f'Effort de raisonnement · {providers.LABELS[name]}'
             elif page == 'projects':
                 values = [(p, p) for p in self.desk.projects]
                 current, title = self.desk.project, 'Projet'
@@ -184,7 +188,7 @@ class Workspace:
                 current, title = selected, 'Pull requests'
             self.choice = RadioList(values or [(None, 'Aucun élément')], default=current, select_on_focus=True)
             target = self.choice
-            controls = [('Choisir', self.apply_choice)]
+            controls = [('Enregistrer' if page == 'effort' else 'Choisir', self.apply_choice)]
             sections = [self.choice]
             if page == 'prs':
                 controls = [
@@ -233,8 +237,13 @@ class Workspace:
     def apply_choice(self):
         value = self.choice.current_value if self.choice else None
         if self.page == 'settings':
-            providers.select(self.desk.store, value)
-            self.provider = value
+            self.settings_provider = value
+            self.show('effort')
+            return
+        elif self.page == 'effort':
+            providers.select(self.desk.store, self.settings_provider, value)
+            self.provider = self.settings_provider
+            self.efforts[self.provider] = value
         elif self.page == 'projects':
             self.desk.choose(value)
         elif self.page == 'project-name':

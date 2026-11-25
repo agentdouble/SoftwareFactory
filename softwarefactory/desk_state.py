@@ -66,7 +66,8 @@ class Desk:
             desk_tasks.launch(self.store, 'run', self.job)
 
     def enqueue(self, prs, mode):
-        merge_queue.enqueue(self.store, self.slug, prs, mode, providers.current(self.store), self.project)
+        provider, efforts = providers.preferences(self.store)
+        merge_queue.enqueue(self.store, self.slug, prs, mode, provider, self.project, effort=efforts[provider])
         self.queue = merge_queue.entries(self.store, self.slug)
         desk_tasks.launch(self.store, 'merge', self.repo, self.slug)
 

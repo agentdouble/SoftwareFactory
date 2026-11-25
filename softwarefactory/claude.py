@@ -2,12 +2,12 @@ import base64
 import json
 from pathlib import Path
 
-from .agents import SCHEMAS
+from .agents import SCHEMAS, CommandAgent
 from .process import execute
 from .storage import FactoryError
 
 
-class Claude:
+class Claude(CommandAgent):
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
@@ -23,7 +23,7 @@ class Claude:
             '--permission-prompts',
             'none',
             '--effort',
-            'high',
+            self.effort,
             '--permission-mode',
             'acceptEdits' if worker else 'dontAsk',
             '--tools',

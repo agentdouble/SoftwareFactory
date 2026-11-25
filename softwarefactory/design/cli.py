@@ -75,7 +75,8 @@ def dispatch(factory, args):
             repo = store.directory(args.job) / 'objects.git'
             sha = source['candidate']
             job['id'] = source['id']
-            profile.update(provider=source['profile'].get('provider', 'codex'), model=source['profile'].get('model'))
+            profile.update(provider=source['profile'].get('provider', 'codex'), model=source['profile'].get('model'),
+                           effort=source['profile'].get('effort', 'high'))
         sha = git(repo, 'rev-parse', '--verify', '--end-of-options', sha + '^{commit}')
         folder = store.home / 'design' / 'runs' / uuid.uuid4().hex
         folder.mkdir(parents=True)

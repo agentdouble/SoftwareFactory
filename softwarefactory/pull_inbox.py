@@ -81,7 +81,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
         git(bare, 'worktree', 'add', '--detach', tree, sha)
         patch = git(bare, 'diff', '--no-ext-diff', '--no-color', base, sha)
         profile = store.profile(item['project']) if item['project'] in store.projects_for_repo(Path(repo)) else {}
-        profile = dict(profile, provider=item['provider'])
+        profile = dict(profile, provider=item['provider'], effort=item['effort'])
         model = profile.get('model') if profile.get('model_provider', 'codex') == item['provider'] else None
         prompt = (
             'Review this proposed merge into dev. Read the integrated checkout and inspect the changes. '

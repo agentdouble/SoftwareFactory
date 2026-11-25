@@ -1,0 +1,76 @@
+import json
+import shutil
+
+from .agents import SCHEMAS, CommandAgent
+from .process import execute, git
+from .storage import FactoryError
+
+
+def review_evidence(output, bare, base, candidate, proofs):
+    folder = (output / 'evidence').resolve()
+    folder.mkdir(parents=True)
+    patch = folder / 'changes.patch'
+    git(bare, 'diff', '--no-ext-diff', '--no-textconv', '--output=' + str(patch), base, candidate)
+    rows = []
+    for index, row in enumerate(proofs):
+        log = folder / f'proof-{index + 1}.log'
+        shutil.copyfile(row['log'], log)
+        rows.append(dict(row, log=str(log)))
+    return patch, rows
+
+
+class Agy(CommandAgent):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
+        output.mkdir(parents=True, exist_ok=True)
+        log = output / 'agent.log'
+        command = ['agy', '--sandbox', '--disable-slash-commands', '--effort', self.effort,
+                   '--input-format', 'stream-json', '--output-format', 'stream-json']
+        deny = ['command(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']
+        if role == 'worker':
+            command.extend(['--mode', 'accept-edits'])
+        else:
+            deny.append('write_file(*)')
+        if images:
+            folder = (output / 'evidence').resolve()
+            folder.mkdir(exist_ok=True)
+            paths = []
+            for i, source in enumerate(images, 1):
+                image = folder / f'{i}.png'
+                shutil.copyfile(source, image)
+                paths.append(str(image))
+            prompt += '\nInspect these images in order using the file viewer:\n' + '\n'.join(paths)
+        evidence = (output / 'evidence').resolve()
+        if evidence.is_dir():
+            command.extend(['--add-dir', str(evidence)])
+            deny.append(f'write_file({evidence})')
+        settings = {'agentMode': '', 'allowNonWorkspaceAccess': False, 'toolPermission': 'request-review',
+                    'permissions': {'deny': deny}}
+        command.extend(['--settings', json.dumps(settings)])
+        if model:
+            command.extend(['--model', model])
+        schema = SCHEMAS.get(role)
+        if schema:
+            command.extend(['--json-schema', json.dumps(schema)])
+        message = {'event': 'user', 'message': {'content': prompt}}
+        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', on_spawn=on_spawn)
+        result = None
+        with log.open() as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get('event') == 'result':
+                    result = event.get('result')
+        if not isinstance(result, dict):
+            raise FactoryError(f'{role}: résultat agy absent · {log}')
+        if result.get('status') != 'SUCCESS':
+            detail = result.get('error') or result.get('status') or 'statut absent'
+            raise FactoryError(f'{role}: agy · {detail} · {log}')
+        answer = result.get('structured_output') if schema else result.get('response')
+        if not isinstance(answer, dict if schema else str) or (not schema and not answer.strip()):
+            denied = ', '.join(str(item.get('action')) for item in result.get('denied_actions', []) if isinstance(item, dict))
+            detail = f' · permission refusée : {denied}' if denied else ''
+            raise FactoryError(f'{role}: réponse agy incomplète{detail} · {log}')
+        (output / 'message.txt').write_text(json.dumps(answer, ensure_ascii=False) if schema else answer)
+        return answer

@@ -109,12 +109,17 @@ class Agent(Protocol):
                lock_fd: int, model: str | None) -> dict | str: ...
 
 
-class Codex:
+class CommandAgent:
+    def __init__(self, effort='high'):
+        self.effort = effort
+
+
+class Codex(CommandAgent):
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
-                   '-c', 'model_reasoning_effort="high"',
+                   '-c', f'model_reasoning_effort={json.dumps(self.effort)}',
                    '--sandbox', 'workspace-write' if role == 'worker' else 'read-only',
                    '--color', 'never', '--output-last-message', str(message)]
         for image in images:

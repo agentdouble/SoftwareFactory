@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError
-from softwarefactory import merge_queue, pull_inbox
+from softwarefactory import merge_queue, providers, pull_inbox
 from softwarefactory.process import git
 
 
@@ -88,8 +88,8 @@ class MergeInboxTest(unittest.TestCase):
         self.pulls[n]['draft'] = False
         self.drafts.append(n)
 
-    def queue(self, n, mode='direct'):
-        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pulls[n])], mode, 'claude', 'shop')
+    def queue(self, n, mode='direct', effort='high'):
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pulls[n])], mode, 'claude', 'shop', effort=effort)
 
     def drain(self, store=None):
         store = store or self.store
@@ -145,12 +145,23 @@ class MergeInboxTest(unittest.TestCase):
 
         self_test = self
         with patch('softwarefactory.pull_inbox.providers.adapter', return_value=Reviewer()) as adapter:
-            self.queue(1, 'agent')
-            self.queue(2, 'agent')
+            self.queue(1, 'agent', 'medium')
+            self.queue(2, 'agent', 'max')
+            providers.select(self.store, 'agy', 'low')
             self.drain()
-            self.assertEqual('claude', adapter.call_args.args[0]['provider'])
+            self.assertEqual([('claude', 'medium'), ('claude', 'max')],
+                             [(call.args[0]['provider'], call.args[0]['effort']) for call in adapter.call_args_list])
         self.assertEqual([['feature-1'], ['feature-1', 'feature-2']], tested)
         self.assertEqual(['merged', 'blocked'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+    def test_migration_keeps_existing_merge_and_its_original_effort(self):
+        self.queue(1, 'agent')
+        with self.store.connection() as db:
+            db.execute('ALTER TABLE merge_queue DROP COLUMN effort')
+        providers.select(self.store, 'claude', 'max')
+        store = Factory(self.store.home).store
+        row, = merge_queue.entries(store, self.slug)
+        self.assertEqual((1, 'queued', 'claude', 'high'), (row['number'], row['state'], row['provider'], row['effort']))
 
     def test_candidate_pr_updates_its_request_only(self):
         self.factory.register('shop', self.repo, [['true']])
