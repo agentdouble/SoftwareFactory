@@ -138,11 +138,15 @@ Chaque rapport JSON relie les captures, les textes examinés et le verdict au SH
 
 ### Captures dans les PR
 
-À la publication d’une PR de tâche ou du candidat, une modification du front web déclenche des captures à 390 et 1 440 px. La description affiche les images des vues concernées et le commit rendu. Sur une PR ouverte, les captures proviennent de sa tête. Après fusion, la commande manuelle utilise le commit effectivement fusionné. Les PNG restent accessibles avec les droits du dépôt GitHub, sur une branche `sfactory-previews/pr-N`. Les liens ciblent le commit des images. Une nouvelle capture actualise la même section de la description et conserve le texte des contributeurs.
+Le coordinateur identifie les tâches qui modifient l’interface et prévoit comment montrer le résultat avec des données de test. À l’ouverture ou à la mise à jour d’une PR de tâche ou du candidat, sfactory rend le commit de la PR et insère ses captures dans la description. Il reconnaît aussi les fichiers web et les vues Swift des anciens plans. Les PNG restent accessibles avec les droits du dépôt GitHub sur la branche `sfactory-previews/pr-N`. Les liens ciblent le commit des images. Une nouvelle publication actualise la même section et conserve le texte des contributeurs.
 
-Pour associer une vue à certains fichiers, ajouter par exemple `"paths": ["src/factures/*", "templates/facture.html"]` dans sa configuration. Un changement visuel partagé qui ne correspond à aucune vue précise déclenche la capture de toutes les vues. Sans profil design, le contrôleur cherche un `index.html` statique à la racine ou dans `web/`, `frontend/` ou `public/`. Pour une application qui nécessite un build ou des données de recette, configurer ses vues et son état visible avec `sfactory design configure`.
+Pour le web, Chromium capture les vues à 390 et 1 440 px. Pour associer une vue à certains fichiers, ajouter par exemple `"paths": ["src/factures/*", "templates/facture.html"]` dans sa configuration. Un changement partagé qui ne correspond à aucune vue précise déclenche la capture de toutes les vues. Sans profil design, le contrôleur cherche un `index.html` statique à la racine ou dans `web/`, `frontend/` ou `public/`.
 
-`sfactory status ID` expose le résultat de publication dans `pr_screenshots`. Si la capture ou l’écriture GitHub échoue, la PR reste ouverte et le diagnostic y figure. Relancer `sfactory run ID` pour les PR de tâche, `sfactory pr ID` pour le candidat, ou la commande `design screenshots` pour une PR précise.
+Sur macOS, pour une app AppKit construite avec SwiftPM, sfactory repère un XCTest qui montre la modification. Dans un checkout temporaire, il capture la fenêtre ou la vue après son remplissage et attend la réussite du test. Il publie uniquement la vue de l’app.
+
+Pour un autre environnement graphique, le coordinateur peut confier au worker un exécutable versionné `.sfactory/capture`. Ce programme reçoit un dossier de sortie vide puis les chemins modifiés. Il lance le parcours de l’interface et écrit une ou plusieurs captures PNG, par exemple `panier.png`. Ce parcours prend en charge les vues concernées par la PR et s’exécute dans le sandbox du projet. Les captures vides sont rejetées.
+
+Si le rendu d’une PR de tâche échoue, sfactory indique que la capture est en attente dans la description et renvoie le diagnostic au worker responsable dans la limite des tentatives de la demande. Une erreur de publication GitHub entraîne un nouvel essai avant la vérification du candidat. `sfactory status ID` expose le détail dans `pr_screenshots`. La commande `sfactory design screenshots PROJET --pr NUMÉRO` permet aussi de rafraîchir une PR à la demande et utilise le commit de fusion si elle a déjà été fusionnée.
 
 ## Utiliser la bibliothèque
 

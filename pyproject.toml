@@ -22,4 +22,4 @@ sfactory = "softwarefactory.cli:main"
 packages = ["softwarefactory", "softwarefactory.design"]
 
 [tool.setuptools.package-data]
-softwarefactory = ["web/*.html", "web/*.css", "web/*.js", "design/*.js"]
+softwarefactory = ["web/*.html", "web/*.css", "web/*.js", "design/*.js", "snapshot.swift"]

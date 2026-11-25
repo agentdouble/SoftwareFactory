@@ -19,7 +19,7 @@ from .project_memory import catalog, freeze_regressions, inspect_base
 from .proofs import ProofFailure, retry_owners, run_proofs, validate_proofs
 from .repair import RepairNeeded, request_repair
 from .storage import FactoryError, Store
-from .task_prs import origin, publish_pending
+from .task_prs import check_task_previews, origin, publish_pending
 from .task_tree import RecoveryError, restore_worker
 from .time_budget import can_resume_timeout, deadline_for, legacy_default
 
@@ -215,6 +215,12 @@ class Factory:
                 'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
                 'Criteria describe observable requested outcomes. Keep incidental setup and tool diagnostics out of them. '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
+                'Mark visual true on tasks that change anything users see. Include a test journey showing the changed '
+                'view with representative data. For a SwiftPM AppKit app, keep its NSView or NSWindow accessible '
+                'in an XCTest at the point the change is visible. For other interfaces without a configured web '
+                'view or static page, assign the executable .sfactory/capture to a task. It receives an empty '
+                'output directory then changed paths, renders the real changed UI with fixtures and writes named '
+                'PNG screenshots there. A project capture hook may be shared by dependent tasks. '
                 'Serialize changes to the same file. Do not edit anything. ' + check_instructions +
                 ' Supply a frozen proof for every exact criterion. Each proof has a lowercase slug id, the exact '
                 'criterion text, its owner task ID (empty for shared/unknown), and a standalone argv command. '
@@ -268,6 +274,7 @@ class Factory:
                     complete.add(task['id'])
         sha = git(workspace, 'rev-parse', 'HEAD')
         self.store.record(key, 'integrated', sha, candidate=sha)
+        check_task_previews(self.store, key)
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
         try:
@@ -340,6 +347,8 @@ class Factory:
             'Implement the assigned task in this checkout. Work only on the listed files. '
             'Inspect existing changes when repairing a failed attempt. The controller commits changes. '
             'Leave edits in this checkout, do not push or launch other agents. '
+            'For a visual task, exercise the real changed screen with representative data in the assigned '
+            'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +
             json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria) + '\n' + context)
         self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model)
@@ -354,7 +363,7 @@ class Factory:
             commit = git(tree, 'commit-tree', tree_id, '-p', wave, '-m', name + ': ' + task['instructions'][:80])
             git(bare, 'update-ref', f'refs/sfactory/outputs/{name}/{commit}', commit)
         self.store.finish_worker(job, name, wave, commit, changed)
-        if changed:
+        if changed or self.store.job(job)['feedback']:
             publish_pending(self.store, job, name)
         return commit
 

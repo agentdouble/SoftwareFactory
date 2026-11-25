@@ -3,7 +3,8 @@ import subprocess
 
 from .github import gh, origin
 from .process import git
-from .pr_previews import automatic as publish_preview
+from .pr_previews import automatic as publish_preview, outcomes as preview_outcomes
+from .repair import RepairNeeded
 from .storage import FactoryError
 from .task_tree import task_tree
 
@@ -161,3 +162,18 @@ def publish_pending(store, job_id, task=None):
     for row in latest.values():
         if row['slug']:
             publish_preview(store, job, bare, origin, row['slug'], row['url'], row['base_sha'], row['head'])
+
+
+def check_task_previews(store, job):
+    latest = {entry['url']: entry for entry in preview_outcomes(store, job)}
+    failures = {}
+    for pr in store.task_prs(job):
+        entry = latest.get(pr['url'], {})
+        if entry.get('state') == 'error' and entry.get('head') == pr['head']:
+            if not entry.get('render_failed'):
+                publish_pending(store, job, pr['task'])
+                entry = next(e for e in reversed(preview_outcomes(store, job)) if e['url'] == pr['url'])
+            if entry.get('render_failed'):
+                failures[pr['task']] = f"{pr['url']} — {entry['detail']}"
+    if failures:
+        raise RepairNeeded(list(failures), 'Corriger le parcours de capture de la PR.\n' + '\n'.join(failures.values()))

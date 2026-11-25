@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError
+from softwarefactory.pr_previews import RenderError
 from softwarefactory.process import git
 
 
@@ -127,12 +128,18 @@ class TaskPRTest(unittest.TestCase):
 
     def test_frontend_task_retries_screenshot_without_reopening_pr_or_worker(self):
         team = WorkerTeam([task('page', ['index.html'])], lambda name, review: {'index.html': '<main>Bonjour</main>'})
+        api = self.enterContext(patch('softwarefactory.pr_previews.api'))
+        def pr(repo, route, payload=None, **kwargs):
+            return dict(base=dict(repo=dict(full_name='owner/app')), head=dict(sha=git(
+                self.remote, 'rev-parse', f'sf-task/{self.job}/page')), state='open', merged=False, body='Demande')
+        api.side_effect = pr
         with patch('softwarefactory.pr_previews.publish', side_effect=FactoryError('capture indisponible')) as preview:
             result = self.start(team)
             self.assertEqual('verified', result['state'], result['feedback'])
             self.assertEqual('error', result['pr_screenshots'][0]['state'])
             head = git(self.remote, 'rev-parse', f'sf-task/{self.job}/page')
             self.assertEqual(head, preview.call_args.kwargs['expected_head'])
+            self.assertTrue(any('Capture en attente' in c.args[2]['body'] for c in api.call_args_list if len(c.args) > 2))
             preview.side_effect = None
             preview.return_value = dict(state='published', sha=head, images=2, assets='fixture')
             result = self.factory.run(self.job)
@@ -141,6 +148,32 @@ class TaskPRTest(unittest.TestCase):
             self.factory.run(self.job)
             self.assertEqual(calls, preview.call_count)
         self.assertEqual((1, 1), (team.reviews, self.created_count))
+
+    def test_broken_visual_journey_returns_to_its_worker_before_verification(self):
+        ui = dict(task('screen', ['screen.py']), visual=True)
+        edits = []
+        def change(name, review):
+            edits.append(name)
+            return {name + '.py': str(edits.count(name))}
+        team = WorkerTeam([ui, task('data', ['data.py'])], change)
+        self.enterContext(patch('softwarefactory.pr_previews.api', return_value={'state': 'closed'}))
+        results = [RenderError('aucune capture PNG'), dict(state='published', images=1)]
+        with patch('softwarefactory.pr_previews.publish', side_effect=results) as preview:
+            result = self.start(team, attempts=2)
+        self.assertTrue(all(call.kwargs['visual'] for call in preview.call_args_list))
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(('published', 2, 1), (result['pr_screenshots'][0]['state'], edits.count('screen'), edits.count('data')))
+        self.assertEqual(2, self.created_count)
+
+    def test_visual_task_with_no_capture_exhausts_attempts_without_becoming_verified(self):
+        team = WorkerTeam([dict(task('screen', ['screen.py']), visual=True)],
+                          lambda name, review: {'screen.py': 'example'})
+        self.enterContext(patch('softwarefactory.pr_previews.api', return_value={'state': 'closed'}))
+        with patch('softwarefactory.pr_previews.publish', side_effect=RenderError('aucune capture PNG')):
+            result = self.start(team)
+        self.assertEqual('failed', result['state'])
+        self.assertIn('aucune capture PNG', result['feedback'])
+        self.assertEqual((0, 1), (team.reviews, self.created_count))
 
     def test_retry_before_integration_replaces_task_diff_on_same_branch(self):
         generation = 0

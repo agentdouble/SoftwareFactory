@@ -1,14 +1,16 @@
 import io
+import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 from softwarefactory import FactoryError
-from softwarefactory import pr_previews, preview_assets
+from softwarefactory import native_previews, pr_previews, preview_assets
 from softwarefactory.process import git
 
 
@@ -54,6 +56,109 @@ class PreviewTest(unittest.TestCase):
 
     def publish(self):
         return pr_previews.publish(self.profile, self.remote, 'test/app', 2)
+
+    def commit_files(self, files):
+        for name, source in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+            if name == native_previews.HOOK:
+                path.chmod(0o755)
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'interface')
+        git(self.repo, 'push', self.remote, 'feature')
+        self.info['base']['sha'] = self.head
+        self.head = self.info['head']['sha'] = git(self.repo, 'rev-parse', 'HEAD')
+        self.files = [[dict(filename=name) for name in files]]
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'AppKit requiert macOS')
+    def test_swiftpm_journey_publishes_the_view_from_the_pr(self):
+        journey = 'Tests/ShopTests/CartJourneyTests.swift'
+        self.commit_files({'Package.swift': """// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Shop", platforms: [.macOS(.v13)], targets: [
+    .target(name: "Shop"), .testTarget(name: "ShopTests", dependencies: ["Shop"])
+])
+""", 'Sources/Shop/CartView.swift': """import AppKit
+public class CartView: NSView {
+    public override func draw(_ dirtyRect: NSRect) {
+        NSColor.red.setFill()
+        NSRect(x: 10, y: 10, width: 40, height: 40).fill()
+    }
+}
+""", journey: """import AppKit
+import XCTest
+import Shop
+final class CartJourneyTests: XCTestCase {
+    @MainActor func testCart() {
+        _ = NSApplication.shared
+        let view = CartView(frame: NSRect(x: 0, y: 0, width: 160, height: 80))
+        XCTAssertEqual(view.bounds.width, 160)
+    }
+}
+"""})
+        plan = dict(file=journey, test='CartJourneyTests/testCart', view='view',
+                    before='XCTAssertEqual(view.bounds.width, 160)', name='cart')
+        self.profile['timeout'] = None
+        with patch('softwarefactory.native_previews.providers.adapter') as adapter:
+            adapter.return_value.invoke.return_value = plan
+            result = self.publish()
+        self.assertEqual('screenshot-locator', adapter.return_value.invoke.call_args.args[0])
+        self.assertEqual((self.head, 1), (result['sha'], result['images']))
+        name = git(self.remote, 'ls-tree', '--name-only', result['assets'])
+        data = subprocess.check_output(['git', '-C', self.remote, 'show', result['assets'] + ':' + name])
+        with Image.open(io.BytesIO(data)) as img:
+            self.assertEqual(img.width, img.height * 2)
+            self.assertEqual(f'cart-{img.width}.png', name)
+            self.assertEqual((255, 255), img.convert('RGBA').getchannel('A').getextrema())
+            colors = img.convert('RGB').getcolors(img.width * img.height)
+            self.assertGreater(sum(n for n, (r, g, b) in colors if r > 220 and g < 60 and b < 60), 1000)
+        self.assertIn(name + '?raw=true', self.info['body'])
+
+    def test_custom_capture_receives_changed_paths_and_must_produce_a_visible_image(self):
+        hook = '#!/bin/sh\nset -eu\ntest "$2" = ".sfactory/capture"\ncp fixture.png "$1/cart.png"\n'
+        img = Image.new('RGB', (100, 60), 'white')
+        img.paste('blue', (10, 10, 20, 20))
+        img.save(self.repo / 'fixture.png')
+        self.commit_files({native_previews.HOOK: hook, 'Sources/Screen.kt': 'package shop'})
+        self.assertEqual('published', self.publish()['state'])
+        self.assertIn('cart-100.png', self.info['body'])
+        self.commit_files({native_previews.HOOK: '#!/bin/sh\nexit 0\n'})
+        with self.assertRaisesRegex(pr_previews.RenderError, 'aucune capture PNG'):
+            self.publish()
+        self.assertEqual(1, len(self.patches))
+
+    def test_swift_backend_and_tests_do_not_trigger_capture_but_deleted_views_do(self):
+        view = 'Sources/Shop/Cart.swift'
+        self.commit_files({view: 'import AppKit\nfinal class Cart: NSView {}',
+                           'Sources/Shop/Ledger.swift': 'import Foundation\nclass Ledger {}',
+                           'ShopTests/ViewTests.swift': 'import AppKit\nclass Fake: NSView {}'})
+        before = self.head
+        self.files = [[dict(filename='Sources/Shop/Ledger.swift'), dict(filename='ShopTests/ViewTests.swift')]]
+        self.assertEqual('skipped', self.publish()['state'])
+        (self.repo / view).unlink()
+        self.commit_files({})
+        self.assertTrue(native_previews.appkit_change(self.remote, (self.head, before), [view]))
+
+    def test_uniform_or_transparent_project_images_are_rejected(self):
+        for color in ((12, 34, 56, 255), (0, 0, 0, 0)):
+            Image.new('RGBA', (60, 80), color).save(self.repo / 'blank.png')
+            with self.assertRaisesRegex(FactoryError, 'capture vide'):
+                native_previews.images(self.repo)
+
+    def test_replayed_job_upgrades_old_previews_once(self):
+        link = 'https://github.com/test/app/pull/2'
+        history = [dict(url=link, base=self.base, head=self.head, state='published')]
+        store = Mock()
+        store.record.side_effect = lambda job, kind, data: history.append(json.loads(data))
+        job = dict(id='job', profile=self.profile)
+        with patch.object(pr_previews, 'outcomes', return_value=history), patch.object(
+                pr_previews, 'publish', return_value=dict(state='published', images=2)) as publish:
+            for _ in range(2):
+                pr_previews.automatic(store, job, self.remote, lambda repo: (self.remote, 'test/app'),
+                                      'test/app', link, self.base, self.head)
+        publish.assert_called_once()
+        self.assertEqual(pr_previews.RENDERER_VERSION, history[-1]['renderer_version'])
 
     def test_static_capture_publishes_real_pngs_and_preserves_human_edits(self):
         with patch('softwarefactory.pr_previews.capture', wraps=pr_previews.capture) as capture:

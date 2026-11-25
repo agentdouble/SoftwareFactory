@@ -17,7 +17,8 @@ def array(items):
 
 
 STRING = {'type': 'string'}
-TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING)})
+TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING),
+            'visual': {'type': 'boolean'}})
 PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
              'test_files': array(STRING), 'steps': array(STRING), 'expected': STRING,
              'baseline': {'type': ['string', 'null']}})
@@ -30,7 +31,8 @@ PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
 REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
 
 
-SCHEMAS = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'design-reviewer': DESIGN_REVIEW,
+SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
+           'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'design-reviewer': DESIGN_REVIEW,
            'merge-reviewer': obj({'approve': {'type': 'boolean'}, 'reason': STRING, 'checks': array(array(STRING))})}
 
 
@@ -48,6 +50,8 @@ def validate_plan(plan, limit, protected):
     for task in tasks:
         if not isinstance(task, dict):
             raise FactoryError('tâche invalide')
+        if 'visual' in task and not isinstance(task['visual'], bool):
+            raise FactoryError('indicateur de modification visuelle invalide')
         name = task.get('id')
         if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,31}', name) or name in dependencies:
             raise FactoryError('identifiant de tâche invalide ou dupliqué')
