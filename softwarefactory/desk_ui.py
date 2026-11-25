@@ -12,6 +12,7 @@ from prompt_toolkit.widgets import Button, Frame, Label, RadioList, TextArea
 
 from . import merge_queue, providers, pull_inbox
 from .activity import activity_line, project_activity
+from .desk_keyboard import message_keys, modified_keys
 from .desk_state import agent_name, agent_text
 from .storage import FactoryError
 
@@ -52,7 +53,7 @@ class Workspace:
         self.keys.add('c-c', eager=True)(lambda e: self.app.exit() if self.page == 'chat' else self.show('chat'))
         self.keys.add('escape', filter=Condition(lambda: self.page != 'chat'))(lambda e: self.show('chat'))
         self.keys.add('c-s')(lambda e: self.send() if self.page == 'chat' else self.apply_choice())
-        self.keys.add('enter', filter=Condition(self.command_line), eager=True)(lambda e: self.send())
+        message_keys(self.keys, self.editor, self.send)
         self.keys.add(
             'enter',
             filter=Condition(
@@ -82,7 +83,7 @@ class Workspace:
                 Label(lambda: self.notice),
                 Label(
                     lambda: (
-                        'Ctrl+S envoyer · /new · /demandes · /projet · /settings · Ctrl+C quitter'
+                        'Entrée envoyer · Maj+Entrée à la ligne · /new · /demandes · /projet · /settings · Ctrl+C quitter'
                         if self.page == 'chat'
                         else 'Tab naviguer · Échap retour'
                     )
@@ -228,14 +229,6 @@ class Workspace:
             f"#{r['number']} · {QUEUE_STATES[r['state']]} · {r['detail'] or r['title']}" for r in self.desk.queue
         ]
         return '\n'.join(lines) or self.desk.pr_error or 'Aucune fusion demandée'
-
-    def command_line(self):
-        return (
-            self.page == 'chat'
-            and self.app.layout.has_focus(self.editor)
-            and self.editor.document.is_cursor_at_the_end
-            and self.editor.document.current_line.startswith('/')
-        )
 
     def apply_choice(self):
         value = self.choice.current_value if self.choice else None
@@ -408,5 +401,6 @@ class Workspace:
             self.app.create_background_task(self.local_updates())
             self.app.create_background_task(self.github_updates())
 
-        self.app.run(pre_run=start)
+        with modified_keys(self.app.output):
+            self.app.run(pre_run=start)
         return 0

@@ -53,7 +53,7 @@ class WelcomeTest(unittest.TestCase):
         return launch
 
     def test_fixed_terminal_registers_then_accepts_multiple_messages(self):
-        launch = self.run_keys('Ajouter un filtre\x13Puis-je voir le détail ?\x13\x03')
+        launch = self.run_keys('Ajouter un filtre\rPuis-je voir le détail ?\r\x03')
         (job,) = self.factory.store.list()
         row = self.factory.store.job(job['id'])
         self.assertEqual(('test', 'Ajouter un filtre'), (row['project'], row['request']))
@@ -61,7 +61,7 @@ class WelcomeTest(unittest.TestCase):
         self.assertIn('Puis-je voir le détail ?', Desk(self.factory, self.repo.resolve()).transcript()[0])
 
     def test_settings_keeps_the_draft_and_does_not_submit_a_command(self):
-        self.run_keys('Mon brouillon\r/settings\r\x1b[B\r\x13\x03')
+        self.run_keys('Mon brouillon\x1b[13;2u/settings\r\x1b[B\r\x13\x03')
         (job,) = self.factory.store.list()
         row = self.factory.store.job(job['id'])
         self.assertEqual(('Mon brouillon', 'claude'), (row['request'], row['profile']['provider']))
@@ -70,12 +70,12 @@ class WelcomeTest(unittest.TestCase):
         self.assertEqual(1, len(self.factory.store.list()))
 
     def test_multiline_clarification_and_resume_same_job(self):
-        self.run_keys('\x1b[200~Un jeu rapide\n\n.\nsur le web.\x1b[201~\x13\x03')
+        self.run_keys('\x1b[200~Un jeu rapide\n\n.\nsur le web.\x1b[201~\r\x03')
         (job,) = self.factory.store.list()
         self.factory.store.record(
             job['id'], 'question', 'Quelle mécanique ?', state='clarify', plan='{"question":"Quelle mécanique ?"}'
         )
-        launch = self.run_keys('Une cible\rau toucher\x13\x03')
+        launch = self.run_keys('Une cible\x1b[27;2;13~au toucher\r\x03')
         self.assertEqual('run', launch.call_args.args[1])
         self.assertEqual(1, len(self.factory.store.list()))
         row = self.factory.store.job(job['id'])
@@ -84,6 +84,18 @@ class WelcomeTest(unittest.TestCase):
             ['Une cible\nau toucher'],
             [e['detail'] for e in self.factory.store.events(job['id']) if e['kind'] == 'answer'],
         )
+
+    def test_shift_enter_edits_at_the_cursor_without_sending(self):
+        for index, newline in enumerate(('\x1b[13;2u', '\x1b[27;2;13~', '\x1b\r', '\n')):
+            with self.subTest(newline=repr(newline)):
+                draft = 'AvantAprès' + '\x1b[D' * len('Après') + newline
+                self.run_keys(draft + '\x03').assert_not_called()
+                launch = self.run_keys(draft + '\r\x03')
+                self.assertEqual(1, launch.call_count)
+                job = self.factory.store.list()[0]['id']
+                self.assertEqual('Avant\nAprès', self.factory.store.job(job)['request'])
+                followups = [e['detail'] for e in self.factory.store.events(job) if e['kind'] == 'chat_user']
+                self.assertEqual(['Avant\nAprès'] * index, followups)
 
     def test_can_select_existing_repo_from_outside_and_leave(self):
         self.factory.register('pilot', self.repo, [['true']])
@@ -105,7 +117,7 @@ class WelcomeTest(unittest.TestCase):
         other = self.root / 'other'
         git(self.root, 'clone', self.repo, other)
         self.factory.register('test', other)
-        self.run_keys('Ajouter un score\x13\r/projet\r\x01\x0bmon-jeu\r\x13\x03')
+        self.run_keys('Ajouter un score\x13\x1b[13;2u/projet\r\x01\x0bmon-jeu\r\x13\x03')
         (job,) = self.factory.store.list()
         self.assertEqual(
             ('mon-jeu', 'Ajouter un score'), (job['project'], self.factory.store.job(job['id'])['request'])
