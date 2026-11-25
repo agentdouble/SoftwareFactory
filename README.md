@@ -1,14 +1,16 @@
 # SoftwareFactory
 
-SoftwareFactory est un framework Python et une CLI pour confier une demande à une équipe d’agents de développement. Un coordinateur Codex inspecte le dépôt, pose une question si nécessaire et produit un plan. Le contrôleur lance les agents et ouvre automatiquement une PR GitHub en brouillon pour chaque tâche qui produit un changement dans son périmètre. Les tests et la revue portent ensuite sur le résultat assemblé.
+SoftwareFactory est un framework Python et une CLI pour confier une demande à une équipe d’agents de développement. Un coordinateur Codex ou Claude Code inspecte le dépôt, pose une question si nécessaire et produit un plan. Le contrôleur lance les agents et ouvre automatiquement une PR GitHub en brouillon pour chaque tâche qui produit un changement dans son périmètre. Les tests et la revue portent ensuite sur le résultat assemblé.
 
 ## Essayer le pilote
 
-Dans le dépôt, lancer `sfactory`. Le formulaire sélectionne le projet et place le curseur dans **Nouvelle demande**. Écrire ou coller le texte, puis cliquer sur **Valider**. Au clavier, `Ctrl+S` envoie la demande et `Entrée` ajoute une ligne. Le suivi des agents s’ouvre dans le même terminal. Si le coordinateur pose une question, le même formulaire permet d’y répondre.
+Dans le dépôt, lancer `sfactory`. Le terminal ouvre un espace fixe avec la conversation du coordinateur et les PR ouvertes sur GitHub. Saisir une demande, puis cliquer sur **Envoyer** ou utiliser `Ctrl+S`. L’accueil reprend une demande en cours du projet ou ouvre une nouvelle conversation. Une réponse à une question de clarification reprend la même demande. Une fois le travail lancé, on peut interroger le coordinateur sur son avancement. `/new` commence une autre demande et `/demandes` retrouve les précédentes. Les agents et les fusions déjà confirmées continuent en arrière-plan après la fermeture du terminal.
 
-Le coordinateur inspecte les tests et choisit comment vérifier la demande. Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide et termine avec le code 0. Les commandes `run` et `submit --run` conservent leur sortie JSON et affichent la progression sur la sortie d’erreur quand celle-ci est un terminal.
+Saisir **`/settings`**, puis Entrée. Choisir **Codex** ou **Claude Code** avec les flèches, puis valider avec Entrée. Le choix est conservé dans `SFACTORY_HOME` pour les prochaines demandes de tous les projets de cette installation. Une demande garde son moteur et son modèle jusqu’à la fin, y compris après reprise. Les demandes historiques utilisent Codex. Le paramètre de projet `--model` est associé au moteur choisi lors de l’inscription.
 
-Sur macOS ou Linux, utiliser Python 3.11+, Git et un Codex CLI authentifié qui prend en charge `exec --output-schema` et `sandbox -P :workspace`. La version testée sur Mac est 0.171.0. Le coordinateur, les workers et le vérificateur utilisent le modèle du projet avec un effort de raisonnement `high`. Le modèle et l’effort effectifs figurent dans le fichier `agent.log` de chaque rôle.
+Sur macOS ou Linux, installer Python 3.11+, Git et authentifier le CLI choisi. Codex utilise `exec --output-schema`. Claude Code utilise le mode restreint, les réponses structurées et un effort de raisonnement élevé. Le coordinateur et les reviewers consultent les fichiers en lecture seule, et les workers Claude disposent des outils d’édition dans leur checkout. Le contrôleur exécute les tests avec le sandbox de Codex s’il est installé. Une installation Claude seule utilise le programme `srt` du paquet npm `@anthropic-ai/sandbox-runtime`. [Référence Claude Code](https://code.claude.com/docs/en/cli-reference) · [Sandbox Runtime](https://github.com/anthropics/sandbox-runtime)
+
+Depuis un autre dossier, indiquer le chemin du dépôt. Dans un script, l’appel sans sous-commande affiche l’aide. Les commandes `run` et `submit --run` conservent leur sortie JSON et affichent la progression sur la sortie d’erreur quand celle-ci est un terminal.
 
 ```sh
 uv tool install --editable .
@@ -21,11 +23,17 @@ Le pilote initialise un petit dépôt Git, constate que son test échoue et soum
 
 ## Voir les agents en direct
 
-Le terminal de `sfactory` affiche en direct le coordinateur, les workers, leur PID, leur durée et le vérificateur. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
+Dans l’espace du coordinateur, `/agents` ouvre les sorties individuelles. Le suivi détaillé avec les PID et les durées reste disponible dans `sfactory watch`. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
 
 Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0.1:8741`. Il présente les durées des agents sur une échelle commune et permet de consulter les tentatives précédentes. Utiliser le même `--home` ou `SFACTORY_HOME` que la demande.
 
 Pour publier les PR de tâche, connecter `origin` au dépôt GitHub et authentifier Git et `gh` avec les droits de publication. Le terminal affiche les liens et les erreurs de publication. `sfactory status ID` les conserve dans `task_prs`. Après avoir rétabli l’accès, `sfactory run ID` reprend les publications en attente, y compris pour une demande terminée. Une correction ultérieure de la même tâche met à jour sa branche et sa PR.
+
+## Examiner et fusionner les PR du projet
+
+`/prs` récupère les PR ouvertes du dépôt courant. **Examiner** affiche sa description et ses fichiers modifiés dans le terminal. Le bouton **GitHub** ouvre la page complète. **Fusionner** et **Confier à l’agent** demandent une confirmation pour la PR sélectionnée et sa révision. Pour un brouillon, la confirmation autorise aussi son passage en prêt pour revue. Les fusions depuis cette interface ciblent `dev`.
+
+Pour une série, saisir par exemple `/merge 12 15` ou `/merge-agent 12 15` dans la conversation. La confirmation affiche toutes les PR et leurs révisions dans l’ordre choisi. Les choix confirmés forment une file persistante par dépôt. Chaque fusion repart de la base courante et utilise la tête confirmée. Les PR suivies par SoftwareFactory passent leurs preuves de fusion quand elles en ont. En mode agent, le moteur choisi examine un checkout isolé du résultat combiné et le contrôleur exécute les commandes de vérification avant de demander la fusion à GitHub. La PR conserve les règles de sa branche. Une tête remplacée, un conflit, un contrôle en échec ou une objection en revue laisse la PR **à revoir**. Les autres PR gardent leur place et sont examinées à leur tour.
 
 ## Brancher un projet
 
@@ -36,7 +44,7 @@ sfactory submit boutique "Conserver le filtre choisi après rechargement" --sour
 
 À l’inscription du projet ou à sa prochaine demande, `sfactory` prépare les branches `dev` et `prod` et crée celles qui manquent sur `origin` s’il est configuré. Pour un dépôt neuf, elles démarrent au commit initial. Chaque nouvelle demande part du commit de `dev` sur `origin`, ou de `dev` local pour un dépôt sans distant. Toutes les PR ciblent directement `dev`. Une PR dépendante inclut les changements de ses prérequis et indique leur ordre de fusion. La promotion de `dev` vers `prod` est une décision humaine. Les demandes déjà enregistrées gardent leur base historique.
 
-Par défaut, le coordinateur choisit les commandes pour chaque demande à partir des scripts, de la CI et des tests du dépôt. Si les tests existants ne couvrent pas le comportement, il prévoit un test ciblé ou une assertion exécutable. Le contrôleur enregistre les commandes du plan et les exécute dans un checkout propre du candidat avec le sandbox local de Codex. Les outils et dépendances doivent y être disponibles.
+Par défaut, le coordinateur choisit les commandes pour chaque demande à partir des scripts, de la CI et des tests du dépôt. Si les tests existants ne couvrent pas le comportement, il prévoit un test ciblé ou une assertion exécutable. Le contrôleur enregistre les commandes du plan et les exécute dans un checkout propre du candidat dans le sandbox local. Les outils et dépendances doivent y être disponibles.
 
 Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'python3 -B tests/acceptance.py'` à `init`. L’option est répétable. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. La configuration et le commit de base sont figés pour chaque demande lors de sa réception.
 
@@ -114,7 +122,7 @@ Exemple pour une boutique dont le build produit `dist/`. Chaque image de référ
 
 Un site HTML statique peut omettre `build` et `mounts` pour servir la racine du dépôt. Pour une application pré-rendue, `mounts` associe les préfixes d’URL à des dossiers du build et `fixtures` associe les chemins d’API GET à leurs réponses JSON. Utiliser des données de recette. Les commandes de build passent par le sandbox habituel et disposent du cache local pour les installations hors ligne.
 
-Les écarts de police et les textes explicitement interdits déclenchent la boucle de correction. Un reviewer Codex reçoit les captures, les références annotées et les textes visibles avec leur emplacement. Il explique les formulations décoratives et soumet les ambiguïtés à l’utilisateur. `sfactory answer ID garder` ou `sfactory answer ID retirer`, puis `sfactory run ID`, reprend la vérification du même candidat. La décision s’applique à ce texte à cet emplacement dans le projet. Les PR des demandes configurées passent également le contrôle sur leur commit de fusion.
+Les écarts de police et les textes explicitement interdits déclenchent la boucle de correction. Le reviewer du moteur de la demande reçoit les captures, les références annotées et les textes visibles avec leur emplacement. Il explique les formulations décoratives et soumet les ambiguïtés à l’utilisateur. `sfactory answer ID garder` ou `sfactory answer ID retirer`, puis `sfactory run ID`, reprend la vérification du même candidat. La décision s’applique à ce texte à cet emplacement dans le projet. Les PR des demandes configurées passent également le contrôle sur leur commit de fusion.
 
 | Commande | Usage |
 | --- | --- |

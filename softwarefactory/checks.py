@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+from tempfile import NamedTemporaryFile
 
 from .process import execute, git
 from .storage import FactoryError
@@ -17,8 +19,18 @@ def validate_checks(checks, *, required=True):
 
 def sandbox_check(checkout, check, log, deadline, lock_fd):
     env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
-    command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *check]
-    execute(command, checkout, log, deadline, lock_fd, env=env)
+    if shutil.which('codex'):
+        command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *check]
+        execute(command, checkout, log, deadline, lock_fd, env=env)
+        return
+    if not shutil.which('srt'):
+        raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
+    policy = dict(network=dict(allowedDomains=[], deniedDomains=[]),
+                  filesystem=dict(denyRead=[], allowWrite=[str(checkout.resolve())], denyWrite=['.git']))
+    with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
+        json.dump(policy, settings)
+        settings.flush()
+        execute(['srt', '--settings', settings.name, '--', *check], checkout, log, deadline, lock_fd, env=env)
 
 
 def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd):

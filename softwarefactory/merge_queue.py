@@ -1,0 +1,62 @@
+import fcntl
+import hashlib
+
+from .storage import FactoryError
+
+
+def directory(store, slug):
+    key = hashlib.sha256(slug.casefold().encode()).hexdigest()
+    return store.home / 'merge-runs' / key
+
+
+def entries(store, slug):
+    with store.connection() as db:
+        return [
+            dict(row)
+            for row in db.execute('SELECT * FROM merge_queue WHERE slug=? ORDER BY seq', (slug.casefold(),))
+        ]
+
+
+def enqueue(store, slug, prs, mode, provider, project):
+    if mode not in ('direct', 'agent') or not prs or any(pr['base'] != 'dev' for pr in prs):
+        raise FactoryError('La fusion depuis SoftwareFactory cible dev.')
+    slug = slug.casefold()
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for pr in prs:
+            row = db.execute(
+                'SELECT * FROM merge_queue WHERE slug=? AND number=?', (slug, pr['number'])
+            ).fetchone()
+            if row and row['state'] != 'blocked':
+                continue
+            values = (slug, pr['number'], pr['title'], pr['head'], mode, provider, project)
+            db.execute(
+                """INSERT INTO merge_queue(slug,number,title,head,mode,provider,project) VALUES(?,?,?,?,?,?,?)
+                          ON CONFLICT(slug,number) DO UPDATE SET head=excluded.head, mode=excluded.mode,
+                          title=excluded.title, provider=excluded.provider, project=excluded.project, state='queued', detail=''""",
+                values,
+            )
+
+
+def drain(store, slug, merge):
+    root = directory(store, slug)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            with store.connection() as db:
+                row = db.execute(
+                    """SELECT * FROM merge_queue WHERE slug=? AND state IN ('queued','working')
+                                    ORDER BY seq LIMIT 1""",
+                    (slug.casefold(),),
+                ).fetchone()
+                if row is None:
+                    return
+                db.execute("UPDATE merge_queue SET state='working' WHERE seq=?", (row['seq'],))
+            try:
+                detail = merge(dict(row), lock.fileno())
+                state = 'merged'
+            except Exception as exc:
+                state, detail = 'blocked', str(exc)
+            with store.connection() as db:
+                db.execute('UPDATE merge_queue SET state=?,detail=? WHERE seq=?', (state, detail, row['seq']))

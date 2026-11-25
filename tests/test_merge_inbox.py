@@ -1,0 +1,212 @@
+import copy
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from softwarefactory import Factory, FactoryError
+from softwarefactory import merge_queue, pull_inbox
+from softwarefactory.process import git
+
+
+class MergeInboxTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.repo = root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'dev')
+        git(self.repo, 'config', 'user.name', 'Test')
+        git(self.repo, 'config', 'user.email', 'test@example.invalid')
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        self.factory = Factory(root / 'store')
+        self.store = self.factory.store
+        self.slug = 'test/shop'
+        self.base = git(self.repo, 'rev-parse', 'dev')
+        self.pulls = {}
+        self.merges = []
+        self.drafts = []
+        self.checks = []
+        for n in (1, 2, 3):
+            git(self.repo, 'switch', '-c', f'pr-{n}', self.base)
+            (self.repo / f'feature-{n}').write_text(str(n))
+            git(self.repo, 'add', '.')
+            git(self.repo, 'commit', '-m', f'feature {n}')
+            head = git(self.repo, 'rev-parse', 'HEAD')
+            git(self.repo, 'update-ref', f'refs/pull/{n}/head', head)
+            self.pulls[n] = dict(
+                number=n,
+                title=f'Feature {n}',
+                head=dict(sha=head),
+                draft=True,
+                state='open',
+                merged=False,
+                html_url=f'https://github.com/{self.slug}/pull/{n}',
+                mergeable=True,
+                base=dict(ref='dev', repo=dict(full_name=self.slug)),
+            )
+        self.enterContext(patch('softwarefactory.pull_inbox.origin', return_value=(str(self.repo), self.slug)))
+        self.enterContext(patch('softwarefactory.pull_inbox.api', side_effect=self.api))
+        self.enterContext(patch('softwarefactory.pull_inbox.gh', side_effect=self.gh))
+
+    def api(self, repo, path, payload=None, *, method=None, pages=False):
+        if pages:
+            return [[copy.deepcopy(self.pulls[1])], [copy.deepcopy(self.pulls[n]) for n in (2, 3)]]
+        if path == f'repos/{self.slug}':
+            return {'allow_merge_commit': True}
+        n = int(path.split('/pulls/')[1].split('/')[0])
+        pr = self.pulls[n]
+        base = git(repo, 'rev-parse', 'dev')
+        if method is None:
+            pr['base']['sha'] = base
+            return copy.deepcopy(pr)
+        self.assertEqual(('PUT', 'merge', pr['head']['sha']), (method, payload['merge_method'], payload['sha']))
+        self.assertFalse(pr['draft'])
+        tree = git(repo, 'merge-tree', '--write-tree', base, payload['sha'])
+        result = git(repo, 'commit-tree', tree, '-p', base, '-p', payload['sha'], '-m', f'merge {n}')
+        git(repo, 'update-ref', 'refs/heads/dev', result, base)
+        self.merges.append((n, base))
+        pr.update(merged=True, state='closed', merge_commit_sha=result)
+        return dict(merged=True, sha=result)
+
+    def gh(self, repo, action, number, *args):
+        n = int(number)
+        if action == 'view':
+            return json.dumps(
+                dict(
+                    reviewDecision='',
+                    statusCheckRollup=self.checks,
+                    headRefOid=self.pulls[n]['head']['sha'],
+                    baseRefOid=git(repo, 'rev-parse', 'dev'),
+                    baseRefName=self.pulls[n]['base']['ref'],
+                )
+            )
+        self.assertEqual('ready', action)
+        self.pulls[n]['draft'] = False
+        self.drafts.append(n)
+
+    def queue(self, n, mode='direct'):
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pulls[n])], mode, 'claude', 'shop')
+
+    def drain(self, store=None):
+        store = store or self.store
+        merge_queue.drain(store, self.slug, lambda item, fd: pull_inbox.merge(store, self.repo, item, fd))
+
+    def test_multiple_merges_use_new_dev_and_preserve_every_file(self):
+        self.assertEqual([1, 2, 3], [p['number'] for p in pull_inbox.list_open(self.repo, self.slug)])
+        self.queue(1)
+        self.queue(2)
+        self.queue(2)
+        self.drain(Factory(self.store.home).store)
+        self.assertEqual([(1, self.base), (2, self.pulls[1]['merge_commit_sha'])], self.merges)
+        self.assertEqual(['feature-1', 'feature-2'], git(self.repo, 'ls-tree', '--name-only', 'dev').splitlines())
+        self.assertEqual(['merged', 'merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertEqual([1, 2], self.drafts)
+
+    def test_conflict_keeps_blocked_pr_and_continues_with_rest(self):
+        self.pulls[1]['mergeable'] = False
+        self.queue(1)
+        self.queue(2)
+        self.drain()
+        self.assertEqual(['blocked', 'merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.pulls[1]['mergeable'] = True
+        self.queue(1)
+        self.drain()
+        self.assertEqual([2, 1], self.drafts)
+        self.assertEqual(['feature-1', 'feature-2'], git(self.repo, 'ls-tree', '--name-only', 'dev').splitlines())
+
+    def test_changed_head_failing_checks_and_retarget_never_merge(self):
+        self.queue(1)
+        self.queue(2)
+        self.queue(3)
+        self.pulls[1]['head']['sha'] = self.base
+        self.pulls[2]['base']['ref'] = 'prod'
+        self.checks = [dict(name='test', status='COMPLETED', conclusion='FAILURE')]
+        self.drain()
+        self.assertEqual(['blocked'] * 3, [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertEqual([], self.merges)
+        self.assertEqual([], self.drafts)
+
+    def test_agent_tests_real_integration_before_merge_and_rejects_another(self):
+        tested = []
+
+        class Reviewer:
+            def invoke(self, role, prompt, tree, out, deadline, fd, model):
+                self_test.assertEqual('merge-reviewer', role)
+                tested.append(sorted(p.name for p in tree.glob('feature-*')))
+                return dict(
+                    approve=len(tested) == 1,
+                    reason='Revue de la version intégrée',
+                    checks=[['python3', '-c', "from pathlib import Path; assert Path('feature-1').exists()"]],
+                )
+
+        self_test = self
+        with patch('softwarefactory.pull_inbox.providers.adapter', return_value=Reviewer()) as adapter:
+            self.queue(1, 'agent')
+            self.queue(2, 'agent')
+            self.drain()
+            self.assertEqual('claude', adapter.call_args.args[0]['provider'])
+        self.assertEqual([['feature-1'], ['feature-1', 'feature-2']], tested)
+        self.assertEqual(['merged', 'blocked'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+    def test_candidate_pr_updates_its_request_only(self):
+        self.factory.register('shop', self.repo, [['true']])
+        first = self.factory.submit('shop', 'Un candidat', 'first')
+        another = self.factory.submit('shop', 'Une autre demande', 'second')
+        head = self.pulls[1]['head']['sha']
+        self.store.record(first, 'pr_opened', self.pulls[1]['html_url'], state='pr_opened', candidate=head)
+        self.store.record(another, 'verified', state='verified', candidate=head)
+        self.queue(1)
+        self.drain()
+        self.assertEqual('merged', self.store.job(first)['state'])
+        self.assertEqual('verified', self.store.job(another)['state'])
+
+    def test_reopening_after_github_merged_recovers_without_second_mutation(self):
+        self.queue(1)
+        self.drain()
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='working'")
+        self.drain()
+        self.assertEqual(1, len(self.merges))
+        self.assertEqual('merged', merge_queue.entries(self.store, self.slug)[0]['state'])
+
+    def test_lost_github_response_is_reconciled_and_next_merge_is_preserved(self):
+        self.queue(1)
+        self.queue(2)
+
+        def lose_reply(repo, path, payload=None, **kwargs):
+            result = self.api(repo, path, payload, **kwargs)
+            if kwargs.get('method') == 'PUT' and '/pulls/1/' in path:
+                raise FactoryError('réponse perdue')
+            return result
+
+        with patch('softwarefactory.pull_inbox.api', side_effect=lose_reply):
+            self.drain()
+        self.assertEqual([1, 2], [number for number, base in self.merges])
+        self.assertEqual(['merged', 'merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+    def test_failed_agent_checks_leave_head_and_dev_intact(self):
+        class Reviewer:
+            def invoke(self, *args):
+                return dict(approve=True, reason='Avis favorable', checks=[['false']])
+
+        self.queue(2, 'agent')
+        with patch('softwarefactory.pull_inbox.providers.adapter', return_value=Reviewer()):
+            self.drain()
+        self.assertEqual([], self.merges)
+        self.assertEqual(self.base, git(self.repo, 'rev-parse', 'dev'))
+        self.assertEqual('blocked', merge_queue.entries(self.store, self.slug)[0]['state'])
+
+    def test_parallel_consumers_claim_each_merge_once(self):
+        self.queue(1)
+        self.queue(2)
+        threads = [threading.Thread(target=self.drain) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual([1, 2], [n for n, base in self.merges])

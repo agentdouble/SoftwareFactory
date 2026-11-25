@@ -30,6 +30,10 @@ PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
 REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
 
 
+SCHEMAS = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'design-reviewer': DESIGN_REVIEW,
+           'merge-reviewer': obj({'approve': {'type': 'boolean'}, 'reason': STRING, 'checks': array(array(STRING))})}
+
+
 def validate_plan(plan, limit, protected):
     if not isinstance(plan, dict) or not isinstance(plan.get('question'), str):
         raise FactoryError('plan invalide')
@@ -117,8 +121,7 @@ class Codex:
             command.extend(['--image', str(image)])
         if model:
             command.extend(['--model', model])
-        schema = {'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS,
-                  'design-reviewer': DESIGN_REVIEW}.get(role)
+        schema = SCHEMAS.get(role)
         if schema:
             schema_file = output / 'schema.json'
             schema_file.write_text(json.dumps(schema))

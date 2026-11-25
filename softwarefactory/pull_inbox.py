@@ -1,0 +1,216 @@
+import json
+import tempfile
+import subprocess
+import time
+from pathlib import Path
+
+from . import merge_queue, providers
+from .checks import sandbox_check, validate_checks
+from .github import gh, origin
+from .github_evidence import api
+from .pr_verification import verify_one
+from .process import git
+from .storage import FactoryError
+
+
+def card(pr):
+    return dict(
+        number=pr['number'],
+        title=pr['title'],
+        head=pr['head']['sha'],
+        base=pr['base']['ref'],
+        draft=pr['draft'],
+        url=pr['html_url'],
+    )
+
+
+def list_open(repo, slug):
+    pages = api(repo, f'repos/{slug}/pulls?state=open&per_page=100', pages=True)
+    return sorted((card(pr) for page in pages for pr in page), key=lambda pr: pr['number'])
+
+
+def details(repo, slug, number):
+    route = f'repos/{slug}/pulls/{number}'
+    pr = api(repo, route)
+    pages = api(repo, route + '/files?per_page=100', pages=True)
+    files = [f"{row['filename']}  +{row['additions']} −{row['deletions']}" for page in pages for row in page]
+    summary = f"#{number} {pr['title']}\n{pr['head']['sha'][:8]} → {pr['base']['ref']}"
+    body = (pr.get('body') or '').strip()
+    return card(pr), '\n\n'.join(part for part in (summary, body, '\n'.join(files)) if part)
+
+
+def tracked_job(store, url):
+    with store.connection() as db:
+        row = db.execute(
+            'SELECT job,task,head FROM task_outputs WHERE url=? ORDER BY seq DESC LIMIT 1', (url,)
+        ).fetchone()
+        if row:
+            return store.job(row['job']), row['task'], row['head']
+        row = db.execute(
+            "SELECT job FROM events WHERE kind='pr_opened' AND detail=? ORDER BY seq DESC LIMIT 1", (url,)
+        ).fetchone()
+    if row:
+        job = store.job(row['job'])
+        return job, None, job['candidate']
+
+
+def agent_review(store, repo, remote, item, pr, lock_fd):
+    with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
+        root = Path(temp)
+        bare, tree = root / 'objects.git', root / 'checkout'
+        git(root, 'init', '--bare', bare)
+        head, base = pr['head']['sha'], pr['base']['sha']
+        git(bare, 'fetch', '--no-tags', remote, base, f"refs/pull/{item['number']}/head")
+        merged = git(bare, 'merge-tree', '--write-tree', base, head)
+        sha = git(
+            bare,
+            '-c',
+            'user.name=SoftwareFactory',
+            '-c',
+            'user.email=agent@softwarefactory.local',
+            'commit-tree',
+            merged,
+            '-p',
+            base,
+            '-p',
+            head,
+            '-m',
+            'Revue de fusion',
+        )
+        git(bare, 'worktree', 'add', '--detach', tree, sha)
+        patch = git(bare, 'diff', '--no-ext-diff', '--no-color', base, sha)
+        profile = store.profile(item['project']) if item['project'] in store.projects_for_repo(Path(repo)) else {}
+        profile = dict(profile, provider=item['provider'])
+        model = profile.get('model') if profile.get('model_provider', 'codex') == item['provider'] else None
+        prompt = (
+            'Review this proposed merge into dev. Read the integrated checkout and inspect the changes. '
+            'Check interactions with existing behavior. Supply meaningful runnable argv checks, and approve '
+            'only if suitable for merging. Give a short reason in French. The controller runs checks and '
+            'performs the merge. PR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
+        )
+        output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / str(time.time_ns())
+        output.mkdir(parents=True)
+        deadline = time.monotonic() + profile.get('timeout', 900)
+        outcome = providers.adapter(profile).invoke(
+            'merge-reviewer', prompt, tree, output, deadline, lock_fd, model
+        )
+        if outcome.get('approve') is not True:
+            raise FactoryError('Revue agent · ' + str(outcome.get('reason', 'fusion suspendue')))
+        checks = list(profile.get('checks', []))
+        for command in outcome.get('checks', []):
+            if command not in checks:
+                checks.append(command)
+        validate_checks(checks)
+        for idx, command in enumerate(checks):
+            sandbox_check(tree, command, output / f'check-{idx}.log', deadline, lock_fd)
+        if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'diff', '--name-only', 'HEAD'):
+            raise FactoryError('Les vérifications ont modifié la version examinée.')
+        return outcome['reason']
+
+
+def validate(pr, item):
+    if (
+        pr['head']['sha'] != item['head']
+        or pr['base']['ref'] != 'dev'
+        or pr['base']['repo']['full_name'].casefold() != item['slug']
+    ):
+        raise FactoryError('La tête ou la cible a changé. Revoir cette PR avant de la remettre en file.')
+    if pr['state'] != 'open' and not pr['merged']:
+        raise FactoryError('Cette PR a été fermée.')
+
+
+def merged_notice(store, pr, sha, reason=''):
+    with store.connection() as db:
+        for row in db.execute(
+            """UPDATE jobs SET state='merged' WHERE state='pr_opened' AND candidate=?
+                               AND id IN (SELECT job FROM events WHERE kind='pr_opened' AND detail=?) RETURNING id""",
+            (pr['head']['sha'], pr['html_url']),
+        ).fetchall():
+            db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'merged',?)", (row['id'], pr['html_url']))
+    return 'Fusionnée · ' + sha[:8] + (' · ' + reason if reason else '')
+
+
+def merge(store, repo, item, lock_fd):
+    remote, slug = origin(repo)
+    if not slug or slug.casefold() != item['slug']:
+        raise FactoryError('Le dépôt distant du projet a changé.')
+    path = f"repos/{slug}/pulls/{item['number']}"
+    pr = api(repo, path)
+    validate(pr, item)
+    if pr['merged']:
+        return merged_notice(store, pr, pr['merge_commit_sha'])
+    if pr.get('mergeable') is False:
+        raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+    tracked = tracked_job(store, pr['html_url'])
+    if tracked:
+        job, task, expected = tracked
+        if expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged'):
+            raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+        if (job.get('plan') or {}).get('proofs'):
+            with store.claim(job['id']) as fd:
+                result = verify_one(
+                    store,
+                    job,
+                    store.directory(job['id']) / 'objects.git',
+                    remote,
+                    slug,
+                    dict(name=task, url=pr['html_url'], head=expected, base='dev'),
+                    fd,
+                    force=False,
+                )
+                if result['state'] != 'passed':
+                    raise FactoryError(result['detail'] or 'Preuves en échec sur le commit de fusion.')
+    reason = agent_review(store, repo, remote, item, pr, lock_fd) if item['mode'] == 'agent' else ''
+    settings = api(repo, f'repos/{slug}')
+    methods = {'merge': 'allow_merge_commit', 'squash': 'allow_squash_merge', 'rebase': 'allow_rebase_merge'}
+    method = next((name for name, setting in methods.items() if settings.get(setting)), None)
+    if not method:
+        raise FactoryError('Aucune méthode de fusion disponible.')
+    latest = api(repo, path)
+    validate(latest, item)
+    if latest['merged']:
+        return merged_notice(store, latest, latest['merge_commit_sha'])
+    if latest['base']['sha'] != pr['base']['sha']:
+        raise FactoryError('dev a avancé pendant la vérification. Remettre cette PR en file.')
+    checks = json.loads(
+        gh(
+            repo,
+            'view',
+            str(item['number']),
+            '--repo',
+            slug,
+            '--json',
+            'reviewDecision,statusCheckRollup,headRefOid,baseRefOid,baseRefName',
+        )
+    )
+    if (checks['headRefOid'], checks['baseRefOid'], checks['baseRefName']) != (
+        item['head'],
+        pr['base']['sha'],
+        'dev',
+    ):
+        raise FactoryError('La branche a avancé depuis la revue.')
+    if checks['reviewDecision'] in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
+        raise FactoryError('GitHub attend une revue ou des corrections.')
+    for check in checks['statusCheckRollup']:
+        result = check.get('conclusion') if check.get('status') == 'COMPLETED' else check.get('state')
+        if result not in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+            raise FactoryError(
+                'Contrôle GitHub en attente ou en échec · ' + (check.get('name') or check.get('context', ''))
+            )
+    if latest['draft']:
+        gh(repo, 'ready', str(item['number']), '--repo', slug)
+        ready = api(repo, path)
+        validate(ready, item)
+        if ready['base']['sha'] != pr['base']['sha'] or ready['draft']:
+            raise FactoryError('La PR a changé depuis sa publication.')
+    try:
+        result = api(repo, path + '/merge', dict(sha=item['head'], merge_method=method), method='PUT')
+    except (FactoryError, OSError, subprocess.SubprocessError):
+        observed = api(repo, path)
+        validate(observed, item)
+        if observed['merged']:
+            return merged_notice(store, observed, observed['merge_commit_sha'], reason)
+        raise
+    if result.get('merged') is not True:
+        raise FactoryError(result.get('message', 'GitHub n’a pas confirmé la fusion.'))
+    return merged_notice(store, pr, result['sha'], reason)

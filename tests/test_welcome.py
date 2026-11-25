@@ -1,9 +1,8 @@
-import io
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir, contextmanager, redirect_stdout
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,8 +10,10 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from softwarefactory import Factory, FactoryError
-from softwarefactory.compose import compose
+from softwarefactory import Factory
+from softwarefactory import providers, merge_queue
+from softwarefactory.desk_ui import Workspace
+from softwarefactory.desk_state import Desk
 from softwarefactory.cli import main
 from softwarefactory.process import git
 from softwarefactory.welcome import welcome
@@ -34,99 +35,133 @@ class WelcomeTest(unittest.TestCase):
         self.repo = self.root / 'test'
         self.repo.mkdir()
         git(self.repo, 'init', '-b', 'main')
-        git(self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
-            'commit', '--allow-empty', '-m', 'base')
+        git(
+            self.repo,
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.invalid',
+            'commit',
+            '--allow-empty',
+            '-m',
+            'base',
+        )
 
-    def test_interactive_launch_registers_then_runs_from_current_repo(self):
-        result = {'state': 'verified', 'candidate': 'abc'}
-        with chdir(self.repo), terminal_input('Ajouter un filtre\t\r'), \
-                patch.object(self.factory, 'run', return_value=result) as run, redirect_stdout(io.StringIO()) as out:
+    def run_keys(self, keys):
+        with chdir(self.repo), terminal_input(keys), patch('softwarefactory.desk_tasks.launch') as launch:
             self.assertEqual(0, welcome(self.factory))
-        job = self.factory.store.job(run.call_args.args[0])
-        self.assertEqual(('test', 'Ajouter un filtre'), (job['project'], job['request']))
-        self.assertEqual([], job['profile']['checks'])
-        self.assertIn('Commit vérifié : abc', out.getvalue())
+        return launch
 
-    def test_paste_and_inline_answer_resume_the_same_job(self):
-        messages = iter(['\x1b[200~Un jeu rapide\n\n.\nsur le web.\x1b[201~\x13', 'Une cible\rau toucher\x13'])
+    def test_fixed_terminal_registers_then_accepts_multiple_messages(self):
+        launch = self.run_keys('Ajouter un filtre\x13Puis-je voir le détail ?\x13\x03')
+        (job,) = self.factory.store.list()
+        row = self.factory.store.job(job['id'])
+        self.assertEqual(('test', 'Ajouter un filtre'), (row['project'], row['request']))
+        self.assertEqual(['run', 'chat'], [call.args[1] for call in launch.call_args_list])
+        self.assertIn('Puis-je voir le détail ?', Desk(self.factory, self.repo.resolve()).transcript()[0])
 
-        def fill(profiles, accept, **opts):
-            with terminal_input(next(messages)):
-                return compose(profiles, accept, **opts)
+    def test_settings_keeps_the_draft_and_does_not_submit_a_command(self):
+        self.run_keys('Mon brouillon\r/settings\r\x1b[B\r\x13\x03')
+        (job,) = self.factory.store.list()
+        row = self.factory.store.job(job['id'])
+        self.assertEqual(('Mon brouillon', 'claude'), (row['request'], row['profile']['provider']))
+        self.run_keys('/settings\r\x1b[A\x03\x03')
+        self.assertEqual('claude', providers.current(self.factory.store))
+        self.assertEqual(1, len(self.factory.store.list()))
 
-        self.factory.register('game', self.repo)
-
-        def run(job):
-            row = self.factory.store.job(job)
-            self.assertEqual('Un jeu rapide\n\n.\nsur le web.', row['request'])
-            if any(e['kind'] == 'answer' for e in self.factory.store.events(job)):
-                return {'state': 'verified', 'candidate': 'abc'}
-            self.factory.store.record(job, 'question', 'Quelle mécanique ?', state='clarify')
-            return dict(row, state='clarify', plan={'question': 'Quelle mécanique ?'})
-
-        with chdir(self.repo), patch('softwarefactory.compose.compose', side_effect=fill) as form, \
-                patch.object(self.factory, 'run', side_effect=run), redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(0, welcome(self.factory))
-        job, = self.factory.store.list()
-        answers = [e['detail'] for e in self.factory.store.events(job['id']) if e['kind'] == 'answer']
-        self.assertEqual(['Une cible\nau toucher'], answers)
-        self.assertEqual('Quelle mécanique ?', form.call_args.kwargs['question'])
-        self.assertIn('Commit vérifié : abc', out.getvalue())
+    def test_multiline_clarification_and_resume_same_job(self):
+        self.run_keys('\x1b[200~Un jeu rapide\n\n.\nsur le web.\x1b[201~\x13\x03')
+        (job,) = self.factory.store.list()
+        self.factory.store.record(
+            job['id'], 'question', 'Quelle mécanique ?', state='clarify', plan='{"question":"Quelle mécanique ?"}'
+        )
+        launch = self.run_keys('Une cible\rau toucher\x13\x03')
+        self.assertEqual('run', launch.call_args.args[1])
+        self.assertEqual(1, len(self.factory.store.list()))
+        row = self.factory.store.job(job['id'])
+        self.assertEqual('Un jeu rapide\n\n.\nsur le web.', row['request'])
+        self.assertEqual(
+            ['Une cible\nau toucher'],
+            [e['detail'] for e in self.factory.store.events(job['id']) if e['kind'] == 'answer'],
+        )
 
     def test_can_select_existing_repo_from_outside_and_leave(self):
         self.factory.register('pilot', self.repo, [['true']])
-        with chdir(self.root), patch('builtins.input', return_value=str(self.repo)), terminal_input('\x03'), \
-                redirect_stdout(io.StringIO()):
+        with chdir(self.root), patch('builtins.input', return_value=str(self.repo)), terminal_input('\x03'):
             self.assertEqual(0, welcome(self.factory))
         self.assertEqual([], self.factory.store.list())
 
-    def test_empty_submit_keeps_the_form_open_and_cancel_leaves_no_new_project(self):
-        with chdir(self.repo), terminal_input('\x13\x03'):
-            self.assertEqual(0, welcome(self.factory))
-        self.assertEqual([], self.factory.store.list())
+    def test_empty_submit_and_cancel_leave_no_new_project(self):
+        self.run_keys('\x13\x03')
         self.assertEqual([], self.factory.store.projects_for_repo(self.repo))
 
-    def test_interactive_registration_preserves_existing_name(self):
-        self.factory.register('other', self.repo, [['true']])
-        with self.assertRaisesRegex(FactoryError, 'déjà utilisé'):
-            self.factory.register('other', self.repo, [['false']], replace=False)
-        self.assertEqual([['true']], self.factory.store.profile('other')['checks'])
-
-    def test_can_correct_project_name_without_losing_request(self):
-        other = self.root / 'other-repo'
-        git(self.root, 'clone', self.repo, other)
-        self.factory.register('test', other)
-        result = {'state': 'verified', 'candidate': 'abc'}
-        keys = 'Ajouter un score\x13\x01\x0bmon-jeu\x13'
-        with chdir(self.repo), terminal_input(keys), patch.object(self.factory, 'run', return_value=result), \
-                redirect_stdout(io.StringIO()):
-            self.assertEqual(0, welcome(self.factory))
-        job, = self.factory.store.list()
-        self.assertEqual(('mon-jeu', 'Ajouter un score'), (job['project'], self.factory.store.job(job['id'])['request']))
-        self.assertEqual(str(other.resolve()), self.factory.store.profile('test')['repo'])
-
-    def test_can_choose_among_profiles_in_the_form(self):
+    def test_select_project_and_start_second_job(self):
         self.factory.register('app', self.repo)
         self.factory.register('game', self.repo)
-        keys = 'Changer le score\x1b[Z\x1b[B\x13'
-        with chdir(self.repo), terminal_input(keys), redirect_stdout(io.StringIO()), \
-                patch.object(self.factory, 'run', return_value={'state': 'verified', 'candidate': 'abc'}):
-            self.assertEqual(0, welcome(self.factory))
-        job, = self.factory.store.list()
-        self.assertEqual('game', job['project'])
+        self.run_keys('/projet\r\x1b[B\rChanger le score\x13/new\rAjouter un joueur\x13\x03')
+        self.assertEqual(['game', 'game'], [r['project'] for r in self.factory.store.list()])
+
+    def test_preserve_existing_name_and_draft_on_registration_error(self):
+        other = self.root / 'other'
+        git(self.root, 'clone', self.repo, other)
+        self.factory.register('test', other)
+        self.run_keys('Ajouter un score\x13\r/projet\r\x01\x0bmon-jeu\r\x13\x03')
+        (job,) = self.factory.store.list()
+        self.assertEqual(
+            ('mon-jeu', 'Ajouter un score'), (job['project'], self.factory.store.job(job['id'])['request'])
+        )
+        self.assertEqual(str(other.resolve()), self.factory.store.profile('test')['repo'])
+
+    def test_reopening_after_completion_starts_a_new_request(self):
+        self.run_keys('Première demande\x13\x03')
+        (job,) = self.factory.store.list()
+        self.factory.store.record(job['id'], 'verified', 'abc', state='verified')
+        self.run_keys('Deuxième demande\x13\x03')
+        self.assertEqual(2, len(self.factory.store.list()))
+
+    def test_batch_confirmation_pins_each_pr_and_cancel_has_no_effect(self):
+        desk = Desk(self.factory, self.repo.resolve())
+        desk.slug = 'test/demo'
+        desk.prs = [
+            dict(number=n, title=f'Change {n}', base='dev', draft=True, head=str(n) * 40, url='') for n in (2, 3)
+        ]
+        with (
+            patch('softwarefactory.desk_tasks.launch') as launch,
+            patch('softwarefactory.pull_inbox.list_open', return_value=desk.prs),
+        ):
+            with terminal_input('/merge-agent 2 3\r\x03\x03'):
+                Workspace(desk).run()
+            self.assertEqual([], merge_queue.entries(desk.store, desk.slug))
+            with terminal_input('/merge-agent 3 2\r\r\x03\x03'):
+                Workspace(desk).run()
+            rows = merge_queue.entries(desk.store, desk.slug)
+            self.assertEqual(
+                [(3, '3' * 40, 'agent'), (2, '2' * 40, 'agent')],
+                [(r['number'], r['head'], r['mode']) for r in rows],
+            )
+            launch.assert_called_once_with(desk.store, 'merge', desk.repo, desk.slug)
 
     def test_non_interactive_no_arguments_prints_help_without_store(self):
         home = self.root / 'unused'
-        proc = subprocess.run([sys.executable, '-m', 'softwarefactory', '--home', str(home)],
-                              input='', text=True, capture_output=True, timeout=5)
+        proc = subprocess.run(
+            [sys.executable, '-m', 'softwarefactory', '--home', str(home)],
+            input='',
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertIn('submit', proc.stdout)
         self.assertEqual('', proc.stderr)
         self.assertFalse(home.exists())
 
     def test_main_opens_welcome_when_both_streams_are_terminals(self):
-        with patch('sys.argv', ['sfactory']), patch('sys.stdin.isatty', return_value=True), \
-                patch('sys.stdout.isatty', return_value=True), patch('softwarefactory.cli.Factory', return_value=self.factory), \
-                patch('softwarefactory.cli.welcome', return_value=0) as opened:
+        with (
+            patch('sys.argv', ['sfactory']),
+            patch('sys.stdin.isatty', return_value=True),
+            patch('sys.stdout.isatty', return_value=True),
+            patch('softwarefactory.cli.Factory', return_value=self.factory),
+            patch('softwarefactory.cli.welcome', return_value=0) as opened,
+        ):
             self.assertEqual(0, main())
         opened.assert_called_once_with(self.factory)

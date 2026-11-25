@@ -24,6 +24,12 @@ class Store:
                     project TEXT NOT NULL, repository TEXT NOT NULL, kind TEXT NOT NULL,
                     key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(project,repository,kind,key)
                 );
+                CREATE TABLE IF NOT EXISTS merge_queue(
+                    seq INTEGER PRIMARY KEY, slug TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL,
+                    head TEXT NOT NULL, mode TEXT NOT NULL, provider TEXT NOT NULL, project TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued', detail TEXT NOT NULL DEFAULT '', UNIQUE(slug,number)
+                );
+                CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, profile TEXT NOT NULL);
                 UPDATE projects SET profile=json_set(profile,'$.branch','dev','$.production_branch','prod')
                     WHERE json_extract(profile,'$.production_branch') IS NULL;

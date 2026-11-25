@@ -3,6 +3,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .. import providers
 from ..process import git
 from ..pr_previews import publish as publish_preview
 from ..project_memory import repository
@@ -41,7 +42,7 @@ def commands(parent):
 
 def dispatch(factory, args):
     store = factory.store
-    profile = store.profile(args.project)
+    profile = providers.profile_for(store, store.profile(args.project))
     remote, profile['github_origin'] = origin(profile['repo'])
     if args.design_action == 'configure':
         policy = configure(store, args.project, profile, args.file)
@@ -74,6 +75,7 @@ def dispatch(factory, args):
             repo = store.directory(args.job) / 'objects.git'
             sha = source['candidate']
             job['id'] = source['id']
+            profile.update(provider=source['profile'].get('provider', 'codex'), model=source['profile'].get('model'))
         sha = git(repo, 'rev-parse', '--verify', '--end-of-options', sha + '^{commit}')
         folder = store.home / 'design' / 'runs' / uuid.uuid4().hex
         folder.mkdir(parents=True)

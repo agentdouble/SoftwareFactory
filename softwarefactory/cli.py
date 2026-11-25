@@ -34,7 +34,7 @@ def parser():
     init.add_argument('--attempts', type=int, default=2)
     init.add_argument('--timeout', type=int, default=900, help='budget en secondes')
     init.add_argument('--max-tasks', type=int, default=6)
-    init.add_argument('--model', help='modèle Codex à utiliser')
+    init.add_argument('--model', help='modèle du moteur sélectionné dans /settings')
     submit = commands.add_parser('submit', help='enregistrer une demande ou la traiter immédiatement')
     submit.add_argument('project')
     submit.add_argument('request')

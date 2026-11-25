@@ -1,0 +1,104 @@
+import fcntl
+import json
+import subprocess
+import sys
+import time
+import tempfile
+from pathlib import Path
+
+from . import merge_queue, providers, pull_inbox
+from .engine import Factory
+from .process import git
+
+
+def launch(store, action, *args):
+    command = [sys.executable, '-m', 'softwarefactory.desk_tasks', str(store.home), action, *map(str, args)]
+    return subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def discuss(store, key):
+    root = store.directory(key)
+    with (root / 'conversation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        events = store.events(key)
+        answered = {json.loads(e['detail'])['reply_to'] for e in events if e['kind'] == 'chat_reply'}
+        for event in events:
+            if event['kind'] != 'chat_user' or event['seq'] in answered:
+                continue
+            job = store.job(key)
+            profile = job['profile']
+            context = dict(
+                request=job['request'],
+                state=job['state'],
+                plan=job['plan'],
+                feedback=job['feedback'],
+                prs=store.task_prs(key),
+            )
+            history = [
+                e['detail'] if e['kind'] == 'chat_user' else json.loads(e['detail'])['text']
+                for e in store.events(key)
+                if e['kind'] in ('chat_user', 'chat_reply')
+                and (
+                    e['seq'] < event['seq']
+                    or (e['kind'] == 'chat_reply' and json.loads(e['detail'])['reply_to'] < event['seq'])
+                )
+            ]
+            prompt = (
+                'Tu es le coordinateur SoftwareFactory. Réponds en français à la question de suivi sur cette demande. '
+                'Consulte le dépôt si utile. Le contrôleur applique les modifications par une nouvelle demande '
+                'et traite séparément les confirmations de fusion. Ne prétends jamais les avoir exécutées.\n'
+                + json.dumps(context, ensure_ascii=False)
+                + '\n'
+                + '\n'.join(history[-12:])
+                + '\n'
+                + event['detail']
+            )
+            try:
+                bare = root / 'objects.git'
+                source = bare if bare.exists() else job['profile']['repo']
+                sha = job['candidate'] or job['base']
+                with tempfile.TemporaryDirectory(prefix='sfactory-chat-') as tmp:
+                    tree = Path(tmp)
+                    git(tree, 'init', '--quiet')
+                    git(tree, 'fetch', '--no-tags', source, sha)
+                    git(tree, 'checkout', '--detach', sha)
+                    response = providers.adapter(profile).invoke(
+                        'conversation',
+                        prompt,
+                        tree,
+                        root / f"chat-{event['seq']}",
+                        time.monotonic() + profile['timeout'],
+                        lock.fileno(),
+                        profile.get('model'),
+                    )
+            except Exception as exc:
+                response = f'Réponse indisponible · {exc}'
+            store.record(
+                key, 'chat_reply', json.dumps(dict(reply_to=event['seq'], text=response), ensure_ascii=False)
+            )
+
+
+def main(home, action, *args):
+    factory = Factory(home)
+    if action == 'run':
+        from .storage import Busy
+
+        try:
+            factory.run(args[0])
+        except Busy:
+            pass
+    elif action == 'chat':
+        discuss(factory.store, args[0])
+    elif action == 'merge':
+        repo, slug = args
+        merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])
