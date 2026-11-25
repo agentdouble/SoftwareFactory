@@ -23,7 +23,7 @@ Le pilote initialise un petit dépôt Git, constate que son test échoue et soum
 
 ## Voir les agents en direct
 
-Dans l’espace du coordinateur, `/agents` ouvre les sorties individuelles. Le suivi détaillé avec les PID et les durées reste disponible dans `sfactory watch`. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
+Une ligne animée sous les onglets indique l’activité du projet, par exemple le plan du coordinateur, les tâches des agents ou les tests en cours. Si plusieurs tâches dépassent la largeur du terminal, elles s’affichent à tour de rôle. La ligne disparaît au repos. `/agents` ouvre les sorties individuelles. Le suivi détaillé avec les PID et les durées reste disponible dans `sfactory watch`. Pour suivre une demande depuis un autre terminal, lancer `sfactory watch ID`. Sans identifiant, `sfactory watch` suit la demande active jusqu’à Ctrl+C.
 
 Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0.1:8741`. Il présente les durées des agents sur une échelle commune et permet de consulter les tentatives précédentes. Utiliser le même `--home` ou `SFACTORY_HOME` que la demande.
 

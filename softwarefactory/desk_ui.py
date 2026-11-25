@@ -1,15 +1,17 @@
 import asyncio
+import time
 import webbrowser
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.focus import focus_next, focus_previous
-from prompt_toolkit.layout import Dimension, DynamicContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout import ConditionalContainer, Dimension, DynamicContainer, HSplit, Layout, VSplit, Window
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import Button, Frame, Label, RadioList, TextArea
 
 from . import merge_queue, providers, pull_inbox
+from .activity import activity_line, project_activity
 from .desk_state import agent_name, agent_text
 from .storage import FactoryError
 
@@ -34,6 +36,7 @@ class Workspace:
         self.page = 'chat'
         self.notice = ''
         self.state = ''
+        self.activity = []
         self.pending = None
         self.known_logs = []
         self.choice = None
@@ -70,6 +73,10 @@ class Workspace:
                         ('Agents', lambda: self.show('agents')),
                         ('Réglages', lambda: self.show('settings')),
                     ]
+                ),
+                ConditionalContainer(
+                    Label(self.activity_text, wrap_lines=False, style='ansicyan'),
+                    Condition(lambda: bool(self.activity)),
                 ),
                 DynamicContainer(lambda: self.view),
                 Label(lambda: self.notice),
@@ -346,6 +353,9 @@ class Workspace:
         except (FactoryError, OSError, ValueError) as exc:
             self.notice = str(exc)
 
+    def activity_text(self):
+        return activity_line(self.activity, self.app.output.get_size().columns, time.monotonic())
+
     def update(self):
         text, self.state = self.desk.transcript()
         if self.transcript.text != text:
@@ -356,6 +366,7 @@ class Workspace:
             if queue != self.desk.queue:
                 self.desk.queue = queue
                 self.refresh_now.set()
+        self.activity = project_activity(self.desk)
         if self.page == 'prs' and self.queue_view.text != self.queue_text():
             self.queue_view.text = self.queue_text()
         if self.page == 'agents' and self.known_logs != self.desk.agent_files():
@@ -387,8 +398,10 @@ class Workspace:
     async def local_updates(self):
         while True:
             self.update()
-            self.app.invalidate()
-            await asyncio.sleep(1)
+            frames = 6 if self.activity else 1
+            for _ in range(frames):
+                self.app.invalidate()
+                await asyncio.sleep(1 / frames)
 
     def run(self):
         def start():

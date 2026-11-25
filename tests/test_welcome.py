@@ -141,6 +141,38 @@ class WelcomeTest(unittest.TestCase):
             )
             launch.assert_called_once_with(desk.store, 'merge', desk.repo, desk.slug)
 
+    def test_activity_animates_in_the_workspace_then_hides_without_losing_the_draft(self):
+        self.factory.register('test', self.repo)
+        store = self.factory.store
+        job = self.factory.submit('test', 'Changer le panier', 'demo')
+        frames = set()
+        disappeared = []
+        with store.claim(job), create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            store.record(job, 'running', '1', state='running')
+            store.record(job, 'worker_started', 'panier')
+            workspace = Workspace(Desk(self.factory, self.repo.resolve()))
+            workspace.editor.text = 'Brouillon'
+
+            def inspect(app):
+                if app.is_done:
+                    return
+                screen = app.renderer.last_rendered_screen
+                line = ''.join(screen.data_buffer[2][x].char for x in range(app.output.get_size().columns))
+                if 'Agent · panier' in line:
+                    frames.add(line[0])
+                    if len(frames) == 2:
+                        store.record(job, 'verified', 'abc', state='verified')
+                elif len(frames) >= 2:
+                    disappeared.append(True)
+                    app.exit()
+
+            workspace.app.after_render += inspect
+            workspace.app.pre_run_callables.append(lambda: workspace.app.loop.call_later(4, workspace.app.exit))
+            workspace.run()
+            self.assertTrue(disappeared)
+            self.assertTrue(workspace.app.layout.has_focus(workspace.editor))
+            self.assertEqual('Brouillon', workspace.editor.text)
+
     def test_non_interactive_no_arguments_prints_help_without_store(self):
         home = self.root / 'unused'
         proc = subprocess.run(
