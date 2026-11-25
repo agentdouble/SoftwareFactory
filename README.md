@@ -56,7 +56,7 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `memory PROJET` | Liste les parcours vérifiés du projet, leurs étapes, leur commande et la première et la dernière preuve. |
 | `status` ou `status ID` | Retourne la file ou le dossier détaillé en JSON. |
 | `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
-| `run ID` | Exécute la demande ou reprend après une interruption dans le budget restant. |
+| `run ID` | Exécute la demande ou reprend après une interruption. |
 | `import-orch PROJET TÂCHE --plan /chemin/orchestre.yaml` | Importe le titre, la demande et les critères d’une tâche existante dans un projet déjà enregistré. L’identifiant Orchestre sert de clé de rejeu. |
 | `verify-pr ID [--task TÂCHE]` | Rejoue les vérifications sur la version de fusion que GitHub prépare actuellement. Retourne un code d’échec si une PR est en échec ou si la vérification reste sans conclusion. |
 | `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
@@ -68,9 +68,11 @@ Pickagent peut appeler `import-orch` puis `run` avec l’identifiant retourné o
 
 Le coordinateur choisit une tâche pour un changement simple et découpe les demandes plus larges. Par défaut, il peut planifier jusqu’à six tâches et le contrôleur lance jusqu’à deux workers en parallèle. `--max-tasks` et `--parallel` ajustent ces limites à l’inscription du projet. Le plan contient les critères d’acceptation, les fichiers et les dépendances. Le contrôleur rejette les cycles, les chemins protégés et deux tâches indépendantes qui revendiquent le même fichier. Chaque worker dispose de son propre worktree et reçoit les changements de ses prérequis.
 
-Le contrôleur compare les fichiers réellement modifiés au périmètre annoncé et construit les commits dans un dépôt de travail isolé. Il lance les checks sur leur résultat combiné. Un agent de revue en lecture seule inspecte ensuite le candidat dans un autre checkout et rend un résultat motivé pour chaque critère. Un échec déclenche une tentative avec le diagnostic et le dernier candidat intégré, dans la limite du budget.
+Le contrôleur compare les fichiers réellement modifiés au périmètre annoncé et construit les commits dans un dépôt de travail isolé. Il lance les checks sur leur résultat combiné. Un agent de revue en lecture seule inspecte ensuite le candidat dans un autre checkout et rend un résultat motivé pour chaque critère. Un échec déclenche une tentative avec le diagnostic et le dernier candidat intégré, dans la limite des tentatives configurées.
 
-SQLite conserve les demandes et les événements. Un verrou par demande empêche deux contrôleurs de lancer la même exécution. Les sous-processus gérés conservent le verrou pendant leur vie. En cas d’arrêt brutal, la reprise conserve les traces et ouvre une nouvelle tentative à partir du dernier candidat enregistré, dans la limite des essais disponibles. Le temps écoulé depuis le départ d’une tentative interrompue est décompté à la reprise.
+SQLite conserve les demandes et les événements. Un verrou par demande empêche deux contrôleurs de lancer la même exécution. Les sous-processus gérés conservent le verrou pendant leur vie. En cas d’arrêt brutal, la reprise conserve les traces et ouvre une nouvelle tentative à partir du dernier candidat enregistré, dans la limite des essais disponibles. La durée des demandes est illimitée par défaut. Pour fixer une échéance commune à toutes les tentatives, passer `--timeout SECONDES` à `sfactory init`. Les anciens profils à 900 secondes passent en durée illimitée. Les autres durées personnalisées sont conservées.
+
+Une demande arrêtée par l’ancien délai peut reprendre avec `sfactory run ID` ou, dans le terminal, en la sélectionnant avec `/demandes` puis `/reprendre`. Le contrôleur reprend la tentative interrompue, récupère les modifications des workers dans de nouveaux worktrees et rejoue les vérifications.
 
 Les worktrees, sorties d’agents, logs des checks et rapports `review.json` restent disponibles sous `~/.local/state/softwarefactory/runs/<id>/`. Le rapport de revue relie le verdict au SHA. `SFACTORY_HOME` ou l’option globale `--home` change le répertoire d’état. Utiliser ce runtime pour des dépôts de confiance sur la machine de développement. Une fusion ou un déploiement relève du circuit GitHub du projet.
 
@@ -154,7 +156,7 @@ result = factory.run(job)
 print(result["state"], result["candidate"], result["artifacts"])
 ```
 
-Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`. Pour un projet en vérification automatique, son champ `checks` contient au moins une liste d’arguments, par exemple `[["python3", "-m", "unittest", "discover", "-s", "tests"]]`. Le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
+Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone (`None` si la durée est illimitée), le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`. Pour un projet en vérification automatique, son champ `checks` contient au moins une liste d’arguments, par exemple `[["python3", "-m", "unittest", "discover", "-s", "tests"]]`. Le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
 
 ## Vérifier le framework
 

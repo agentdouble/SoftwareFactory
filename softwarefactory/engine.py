@@ -20,6 +20,8 @@ from .proofs import ProofFailure, retry_owners, run_proofs, validate_proofs
 from .repair import RepairNeeded, request_repair
 from .storage import FactoryError, Store
 from .task_prs import origin, publish_pending
+from .task_tree import RecoveryError, restore_worker
+from .time_budget import can_resume_timeout, deadline_for, legacy_default
 
 
 class Factory:
@@ -28,7 +30,7 @@ class Factory:
         self.agent = agent
 
     def register(self, project, repo, checks=(), branch=None, parallel=2, attempts=2,
-                 timeout=900, max_tasks=6, protected=(), model=None, *, replace=True):
+                 timeout=None, max_tasks=6, protected=(), model=None, *, replace=True):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
@@ -37,7 +39,7 @@ class Factory:
         if branch not in (None, DEV):
             raise FactoryError(f'les PR de SoftwareFactory ciblent la branche {DEV}')
         validate_checks(checks, required=False)
-        if min(parallel, attempts, timeout, max_tasks) < 1:
+        if min(parallel, attempts, max_tasks) < 1 or (timeout is not None and timeout < 1):
             raise FactoryError('les budgets doivent être positifs')
         if not replace:
             self.store.check_available(project)
@@ -45,6 +47,8 @@ class Factory:
         profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
                        attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected), model=model,
                        model_provider=providers.current(self.store))
+        if timeout is not None:
+            profile['timeout_explicit'] = True
         self.store.register(project, dict(profile, proof_version=1, github_origin=origin(root)[1]), replace=replace)
 
     def submit(self, project, request, source, case_key=None):
@@ -71,6 +75,8 @@ class Factory:
 
     def status(self, job):
         data = self.store.job(job)
+        if legacy_default(data['profile']):
+            data['profile']['timeout'] = None
         data['events'] = self.store.events(job)
         latest = {}
         for event in data['events']:
@@ -106,7 +112,8 @@ class Factory:
         with self.store.claim(job) as lock_fd:
             publish_pending(self.store, job)
             data = self.store.job(job)
-            if data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
+            resume = can_resume_timeout(data)
+            if not resume and data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
                 verify_pull_requests(self.store, data, lock_fd)
                 return self.status(job)
             profile = data['profile']
@@ -120,13 +127,20 @@ class Factory:
                                   state='retry', elapsed=data['elapsed'] + age, feedback='Tentative interrompue. Examiner le candidat disponible.')
             while True:
                 data = self.store.job(job)
-                remaining = profile['timeout'] - data['elapsed']
-                attempt = data['attempt'] if data['state'] == 'design_resume' else data['attempt'] + 1
-                if attempt > profile['attempts'] or remaining <= 0:
+                started = time.monotonic()
+                deadline = deadline_for(profile, started=started, elapsed=data['elapsed'])
+                attempt = data['attempt'] if resume or data['state'] == 'design_resume' else data['attempt'] + 1
+                if attempt > profile['attempts'] or (deadline is not None and deadline <= started):
                     self.store.record(job, 'failed', data['feedback'] or 'budget épuisé', state='failed')
                     return self.status(job)
-                started = time.monotonic()
-                deadline = started + remaining
+                previous = max(root.glob(f'attempt-{attempt}-*'), default=None) if resume else None
+                if resume:
+                    if previous is None:
+                        reason = 'Répertoire de la tentative interrompue introuvable.'
+                        self.store.record(job, 'failed', reason, state='failed', feedback=reason)
+                        return self.status(job)
+                    self.store.record(job, 'timeout_resumed', str(attempt))
+                    resume = False
                 self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
                 attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
                 try:
@@ -135,7 +149,9 @@ class Factory:
                     git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
                     git(bare, 'config', 'user.name', 'SoftwareFactory')
                     git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
-                    self._attempt(dict(data, attempt=attempt), bare, attempt_dir, lock_fd, deadline)
+                    self._attempt(dict(data, attempt=attempt), bare, attempt_dir, lock_fd, deadline, previous)
+                except RecoveryError as exc:
+                    self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except RepairNeeded as exc:
                     if exc.tasks:
                         self.store.record(job, 'repair', json.dumps({'tasks': exc.tasks}), state='retry', feedback=str(exc))
@@ -156,7 +172,7 @@ class Factory:
                     verify_pull_requests(self.store, updated, lock_fd)
                     return self.status(job)
 
-    def _attempt(self, job, bare, folder, lock_fd, deadline):
+    def _attempt(self, job, bare, folder, lock_fd, deadline, previous):
         key = job['id']
         profile = job['profile']
         base = job['candidate'] or job['base']
@@ -237,14 +253,14 @@ class Factory:
         run_proofs(self.store, key, bare, folder, 'baseline', job['base'], proofs, deadline, lock_fd)
         selected = retry_owners(self.store.events(key)) if job['candidate'] else None
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
-        if job['state'] == 'design_resume':
+        if job['state'] == 'design_resume' or (previous and job['candidate'] and (previous / 'verify').is_dir()):
             complete = {t['id'] for t in plan['tasks']}
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
             with ThreadPoolExecutor(max_workers=profile['parallel']) as pool:
                 work = [(t, pool.submit(self._worker, key, t, plan['criteria'], context, bare, folder, wave,
-                                        lock_fd, deadline, profile['model'])) for t in ready]
+                                        lock_fd, deadline, profile['model'], previous)) for t in ready]
                 for task, future in work:
                     commit = future.result()
                     if commit != wave:
@@ -309,10 +325,12 @@ class Factory:
 
         request_repair(error, plan, diagnose)
 
-    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model):
+    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model, previous):
         name = task['id']
         tree = folder / ('tree-' + name)
         git(bare, 'worktree', 'add', '--detach', tree, wave)
+        if previous and (previous / tree.name).is_dir():
+            restore_worker(previous / tree.name, tree, bare)
         self.store.record(job, 'worker_started', name)
         prompt = (
             'Implement the assigned task in this checkout. Work only on the listed files. '

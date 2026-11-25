@@ -105,7 +105,7 @@ def verdict(review, criteria):
 
 
 class Agent(Protocol):
-    def invoke(self, role: str, prompt: str, cwd: Path, output: Path, deadline: float,
+    def invoke(self, role: str, prompt: str, cwd: Path, output: Path, deadline: float | None,
                lock_fd: int, model: str | None) -> dict | str: ...
 
 

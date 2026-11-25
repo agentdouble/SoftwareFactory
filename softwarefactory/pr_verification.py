@@ -9,6 +9,7 @@ from .checks import run_checks
 from .github import gh
 from .github_evidence import commit_status, publish_report
 from .process import git
+from .time_budget import deadline_for
 from .proofs import ProofFailure, run_proofs
 from .storage import FactoryError
 from .task_prs import origin
@@ -84,7 +85,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     folder = store.directory(key) / f"pr-{revision['number']}-{time.time_ns()}"
     folder.mkdir()
     sha = revision['merge']
-    deadline = time.monotonic() + job['profile']['timeout']
+    deadline = deadline_for(job['profile'])
     proofs = applicable_proofs(job, pr['name'])
     commit_status(repo, slug, sha, 'pending')
     rows = []

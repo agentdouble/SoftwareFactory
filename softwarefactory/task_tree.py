@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .process import git
+from .storage import FactoryError
 
 
 def task_tree(store, job, bare, row):
@@ -27,3 +28,30 @@ def task_tree(store, job, bare, row):
         git(bare, 'read-tree', job['base'], env=env)
         git(bare, '--literal-pathspecs', 'reset', '-q', row['source'], '--', *sorted(files), env=env)
         return git(bare, 'write-tree', env=env)
+
+
+class RecoveryError(FactoryError):
+    pass
+
+
+def restore_worker(previous, checkout, bare):
+    try:
+        common = git(previous, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        top = git(previous, 'rev-parse', '--show-toplevel')
+        if Path(common).resolve() != bare.resolve() or Path(top).resolve() != previous.resolve():
+            raise FactoryError('checkout étranger à la demande')
+        with TemporaryDirectory() as tmp:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / 'index'))
+            git(previous, 'read-tree', 'HEAD', env=env)
+            git(previous, 'add', '-A', env=env)
+            snapshot = git(previous, 'write-tree', env=env)
+        original = git(previous, 'rev-parse', 'HEAD')
+        target = git(checkout, 'rev-parse', 'HEAD')
+        if target == original:
+            git(checkout, 'read-tree', '--reset', '-u', snapshot)
+        else:
+            changes = git(bare, 'commit-tree', snapshot, '-p', original, '-m', 'Reprise du worker')
+            merged = git(bare, 'merge-tree', '--write-tree', '--merge-base=' + original, target, changes)
+            git(checkout, 'read-tree', '--reset', '-u', merged)
+    except FactoryError as exc:
+        raise RecoveryError(f'Reprise impossible depuis {previous} : {exc}') from exc

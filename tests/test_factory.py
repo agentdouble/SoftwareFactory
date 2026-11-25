@@ -12,6 +12,10 @@ from softwarefactory.github import deliver
 
 from softwarefactory import Factory, FactoryError
 from softwarefactory.agents import validate_plan
+from softwarefactory.cli import parser
+from softwarefactory.desk_state import Desk
+from softwarefactory.task_tree import RecoveryError, restore_worker
+from softwarefactory.time_budget import can_resume_timeout
 from softwarefactory.process import git
 from softwarefactory.storage import Busy
 
@@ -72,6 +76,91 @@ class FactoryTest(unittest.TestCase):
 
     def submit(self):
         return self.factory.submit('app', 'Do both', 'ticket-1')
+
+    def test_new_and_legacy_default_jobs_can_verify_after_fifteen_minutes(self):
+        self.assertIsNone(parser().parse_args(['init', 'app']).timeout)
+        for source, legacy in [('new', False), ('legacy', True)]:
+            with self.subTest(source):
+                job = self.factory.submit('app', 'Do both', source)
+                profile = self.factory.store.job(job)['profile']
+                self.assertIsNone(profile['timeout'])
+                if legacy:
+                    profile['timeout'] = 900
+                self.factory.store.record(job, 'duration', elapsed=901, profile=json.dumps(profile))
+                with patch.object(self.agents, 'invoke', wraps=self.agents.invoke) as invoke:
+                    data = self.factory.run(job)
+                self.assertEqual('verified', data['state'], data['feedback'])
+                self.assertIsNone(data['profile']['timeout'])
+                self.assertTrue(all(call.args[4] is None for call in invoke.call_args_list))
+
+    def test_explicit_timeout_is_enforced_including_nine_hundred_seconds(self):
+        for limit in (45, 900):
+            with self.subTest(limit):
+                self.factory.register('app', self.repo, timeout=limit)
+                job = self.factory.submit('app', 'Do both', str(limit))
+                self.factory.store.record(job, 'duration', elapsed=limit)
+                result = self.factory.run(job)
+                self.assertEqual(('failed', 0), (result['state'], result['attempt']))
+                self.assertFalse(can_resume_timeout(self.factory.store.job(job)))
+        self.assertFalse(self.agents.prompts)
+
+    def test_resume_legacy_timeout_reuses_partial_files_and_verifies(self):
+        job = self.submit()
+        original = self.agents.invoke
+
+        def interrupted(role, prompt, cwd, output, deadline, fd, model):
+            if role == 'worker':
+                (cwd / (output.name.removeprefix('worker-') + '.txt')).write_text('partial')
+                raise FactoryError('temps maximal atteint (agent.log)')
+            return original(role, prompt, cwd, output, deadline, fd, model)
+
+        with patch.object(self.agents, 'invoke', side_effect=interrupted):
+            self.assertEqual('failed', self.factory.run(job)['state'])
+        old = self.factory.store.job(job)
+        self.factory.store.record(job, 'duration', elapsed=900.01, profile=json.dumps(dict(old['profile'], timeout=900)))
+        desk = Desk(self.factory, self.repo)
+        desk.job = job
+        with patch('softwarefactory.desk_tasks.launch') as launch:
+            desk.resume()
+            launch.assert_called_once_with(self.factory.store, 'run', job)
+
+        def continued(role, prompt, cwd, output, deadline, fd, model):
+            self.assertIsNone(deadline)
+            if role == 'worker':
+                self.assertEqual('partial', (cwd / (output.name.removeprefix('worker-') + '.txt')).read_text())
+            return original(role, prompt, cwd, output, deadline, fd, model)
+
+        with patch.object(self.agents, 'invoke', side_effect=continued):
+            result = self.factory.run(job)
+        self.assertEqual(('verified', 1), (result['state'], result['attempt']), result['feedback'])
+        self.assertEqual(1, sum(e['kind'] == 'coordinator_started' for e in result['events']))
+        self.assertEqual(1, sum(e['kind'] == 'timeout_resumed' for e in self.factory.run(job)['events']))
+        for name in ('one', 'two'):
+            files = self.factory.store.directory(job).glob(f'attempt-*/tree-{name}/{name}.txt')
+            self.assertCountEqual(['partial', 'done'], [f.read_text() for f in files])
+
+    def test_restored_changes_preserve_concurrent_work_and_report_conflicts(self):
+        bare = self.root / 'objects.git'
+        git(self.root, 'clone', '--bare', self.repo, bare)
+        git(bare, 'config', 'user.name', 'Test')
+        git(bare, 'config', 'user.email', 'test@example.invalid')
+        previous = self.root / 'previous'
+        checkout = self.root / 'checkout'
+        for tree in (previous, checkout):
+            git(bare, 'worktree', 'add', '--detach', tree, 'HEAD')
+        (previous / 'partial.txt').write_bytes(b'partial\x00data')
+        (checkout / 'other.txt').write_text('another task')
+        git(checkout, 'add', '-A')
+        git(checkout, 'commit', '-m', 'concurrent task')
+        restore_worker(previous, checkout, bare)
+        self.assertEqual(b'partial\x00data', (checkout / 'partial.txt').read_bytes())
+        self.assertEqual('another task', (checkout / 'other.txt').read_text())
+        (checkout / 'partial.txt').write_text('other edit')
+        git(checkout, 'commit', '-am', 'competing edit')
+        with self.assertRaises(RecoveryError):
+            restore_worker(previous, checkout, bare)
+        self.assertEqual('other edit', (checkout / 'partial.txt').read_text())
+        self.assertEqual(b'partial\x00data', (previous / 'partial.txt').read_bytes())
 
     def test_parallel_integration_and_pinned_approval(self):
         job = self.submit()

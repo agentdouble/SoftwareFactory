@@ -1,10 +1,10 @@
 import json
-import time
 import uuid
 from pathlib import Path
 
 from .. import providers
 from ..process import git
+from ..time_budget import deadline_for
 from ..pr_previews import publish as publish_preview
 from ..project_memory import repository
 from ..storage import FactoryError
@@ -83,7 +83,7 @@ def dispatch(factory, args):
         git(folder, 'init', '--bare', bare)
         git(bare, 'fetch', '--no-tags', repo, sha)
         with (folder / 'lock').open('a') as lock:
-            report = inspect(store, job, bare, sha, folder / 'design', time.monotonic() + profile['timeout'],
+            report = inspect(store, job, bare, sha, folder / 'design', deadline_for(profile),
                              lock.fileno(), 'manual')
         return summary(report)
     path = args.report.resolve()

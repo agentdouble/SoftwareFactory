@@ -10,6 +10,7 @@ from .github import gh, origin
 from .github_evidence import api
 from .pr_verification import verify_one
 from .process import git
+from .time_budget import deadline_for
 from .storage import FactoryError
 
 
@@ -90,7 +91,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
         )
         output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / str(time.time_ns())
         output.mkdir(parents=True)
-        deadline = time.monotonic() + profile.get('timeout', 900)
+        deadline = deadline_for(profile)
         outcome = providers.adapter(profile).invoke(
             'merge-reviewer', prompt, tree, output, deadline, lock_fd, model
         )

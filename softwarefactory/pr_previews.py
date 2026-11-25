@@ -2,7 +2,6 @@ import json
 import re
 import subprocess
 import tempfile
-import time
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -10,6 +9,7 @@ from . import preview_assets
 from .design.browser import capture
 from .github_evidence import api
 from .process import git
+from .time_budget import deadline_for
 from .storage import FactoryError
 
 
@@ -92,7 +92,7 @@ def publish(profile, url, slug, number, *, expected_head=None, paths=None):
         policy = dict(policy, views=views) if views else fallback_policy(bare, sha)
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
         with (folder / 'lock').open('a') as lock:
-            pages = capture(checkout, policy, folder, sha, time.monotonic() + profile['timeout'], lock.fileno(),
+            pages = capture(checkout, policy, folder, sha, deadline_for(profile), lock.fileno(),
                             screenshots_only=True)
         assets = preview_assets.publish(bare, url, number, pages)
         latest = api(repo, route)

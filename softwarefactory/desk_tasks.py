@@ -2,13 +2,13 @@ import fcntl
 import json
 import subprocess
 import sys
-import time
 import tempfile
 from pathlib import Path
 
 from . import merge_queue, providers, pull_inbox
 from .engine import Factory
 from .process import git
+from .time_budget import deadline_for
 
 
 def launch(store, action, *args):
@@ -73,7 +73,7 @@ def discuss(store, key):
                         prompt,
                         tree,
                         root / f"chat-{event['seq']}",
-                        time.monotonic() + profile['timeout'],
+                        deadline_for(profile),
                         lock.fileno(),
                         profile.get('model'),
                     )

@@ -7,6 +7,7 @@ from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
 from .terminal import STATES
+from .time_budget import can_resume_timeout
 
 
 class Desk:
@@ -58,12 +59,8 @@ class Desk:
         desk_tasks.launch(self.store, 'run', self.job)
 
     def resume(self):
-        if not self.job or self.store.job(self.job)['state'] not in (
-            'queued',
-            'running',
-            'retry',
-            'design_resume',
-        ):
+        job = self.store.job(self.job) if self.job else None
+        if not job or (job['state'] not in ('queued', 'running', 'retry', 'design_resume') and not can_resume_timeout(job)):
             raise FactoryError('Aucune exécution à reprendre.')
         if not controller_present(self.store.home, self.job):
             desk_tasks.launch(self.store, 'run', self.job)

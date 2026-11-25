@@ -108,7 +108,7 @@ def render_pages(checkout, policy, folder, sha, deadline, *, screenshots_only=Fa
             browser = playwright.chromium.launch(channel='chrome')
         for view in policy['views']:
             for width in WIDTHS:
-                remaining = int(1000 * (deadline - time.monotonic()))
+                remaining = 20000 if deadline is None else int(1000 * (deadline - time.monotonic()))
                 if remaining <= 0:
                     raise FactoryError('budget de capture design épuisé')
                 context = browser.new_context(viewport=dict(width=width, height=HEIGHT), device_scale_factor=1,

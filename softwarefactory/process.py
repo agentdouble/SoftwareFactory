@@ -15,8 +15,8 @@ def git(cwd, *args, env=None, input_text=None):
 
 
 def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, on_spawn=None):
-    timeout = deadline - time.monotonic()
-    if timeout <= 0:
+    timeout = deadline - time.monotonic() if deadline is not None else None
+    if timeout is not None and timeout <= 0:
         raise FactoryError('temps maximal atteint')
     with logfile.open('wb') as log:
         process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=log,

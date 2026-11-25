@@ -32,7 +32,7 @@ def parser():
     init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
     init.add_argument('--parallel', type=int, default=2)
     init.add_argument('--attempts', type=int, default=2)
-    init.add_argument('--timeout', type=int, default=900, help='budget en secondes')
+    init.add_argument('--timeout', type=int, help='limite de durée en secondes (par défaut, durée illimitée)')
     init.add_argument('--max-tasks', type=int, default=6)
     init.add_argument('--model', help='modèle du moteur sélectionné dans /settings')
     submit = commands.add_parser('submit', help='enregistrer une demande ou la traiter immédiatement')
