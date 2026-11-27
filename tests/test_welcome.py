@@ -246,7 +246,7 @@ class WelcomeTest(unittest.TestCase):
         workspace.editor.buffer.cursor_position = 1
         self.assertTrue(workspace._slash_visible())
         self.assertEqual([cmd for cmd, _, _ in workspace._slash_matches()], [
-            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent'
+            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent', '/qa', '/bug'
         ])
 
         # Filtering with '/p' narrows to /projet and Tab completes it
@@ -325,6 +325,19 @@ class WelcomeTest(unittest.TestCase):
         row = self.factory.store.job(job)
         self.assertEqual(('retry', 'Corrige le titre'), (row['state'], row['feedback']))
         launch.assert_called_once_with(self.factory.store, 'run', job)
+
+    def test_qa_and_bug_slash_commands_launch_background_tasks(self):
+        desk = Desk(self.factory, self.repo.resolve())
+        with patch('softwarefactory.desk_tasks.launch') as launch, terminal_input('/qa\r\x03'):
+            Workspace(desk).run()
+        launch.assert_called_once_with(self.factory.store, 'qa', 'test')
+
+        with patch('softwarefactory.desk_tasks.launch') as launch, terminal_input('/bug Filtre cassé au reload\r\x03'):
+            Workspace(desk).run()
+        launch.assert_called_once_with(self.factory.store, 'run', desk.job)
+        row = self.factory.store.job(desk.job)
+        self.assertIn('Filtre cassé au reload', row['request'])
+        self.assertIn('baseline', row['request'])
 
     def test_non_interactive_no_arguments_prints_help_without_store(self):
         home = self.root / 'unused'

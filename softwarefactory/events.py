@@ -36,4 +36,17 @@ def event_message(event):
     if kind == 'task_pr':
         pr = json.loads(detail)
         return f"PR · {pr['task']} · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
+    if kind == 'web_health':
+        row = json.loads(detail)
+        count = len(row.get('errors', []))
+        suffix = f' · {count} erreur(s)' if count else ''
+        return f"Santé web · {row['state']}{suffix}"
+    if kind == 'bug_hunt':
+        row = json.loads(detail)
+        count = len(row.get('blocking', []))
+        suffix = f' · {count} bug(s) bloquant(s)' if count else ''
+        return f"Chasse aux bugs · {row['state']}{suffix}"
+    if kind == 'review_findings':
+        row = json.loads(detail)
+        return f"Revue · {len(row.get('findings', []))} bug(s) signalé(s)"
     return None

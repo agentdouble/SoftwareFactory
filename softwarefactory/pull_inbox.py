@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from . import merge_queue, providers
+from .agents import BLOCKING_SEVERITIES, validate_findings
 from .checks import sandbox_check, validate_checks
 from .github import gh, origin
 from .github_evidence import api
@@ -87,10 +88,13 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
         profile = dict(profile, provider=item['provider'], effort=item['effort'], model=model)
         profile.pop('roles', None)
         prompt = (
-            'Review this proposed merge into dev. Read the integrated checkout and inspect the changes. '
-            'Check interactions with existing behavior. Supply meaningful runnable argv checks, and approve '
-            'only if suitable for merging. Give a short reason in French. The controller runs checks and '
-            'performs the merge. PR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
+            'Review this proposed merge into dev as an adversarial bug hunter. Read the integrated checkout and '
+            'inspect the changes. Check interactions with existing behavior, edge cases, unhandled errors, '
+            'security risks, regressions introduced after dev advanced, and missing durable tests. '
+            'Report any defects found in findings (use [] if none); set approve false if any critical/high bug '
+            'or unverified behavior remains. Supply meaningful runnable argv checks, and approve only if suitable '
+            'for merging. Give a short reason in French. The controller runs checks and performs the merge. '
+            'PR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
         )
         output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / str(time.time_ns())
         output.mkdir(parents=True)
@@ -98,6 +102,11 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
         outcome = providers.adapter(profile).invoke(
             'merge-reviewer', prompt, tree, output, deadline, lock_fd, model
         )
+        findings = validate_findings(outcome.get('findings'))
+        blockers = [f for f in findings if f['severity'] in BLOCKING_SEVERITIES]
+        if blockers:
+            summary = ' / '.join(f"[{f['severity']}/{f['category']}] {f['title']}" for f in blockers)
+            raise FactoryError('Revue agent · bugs bloquants détectés · ' + summary)
         if outcome.get('approve') is not True:
             raise FactoryError('Revue agent · ' + str(outcome.get('reason', 'fusion suspendue')))
         checks = list(profile.get('checks', []))
@@ -106,7 +115,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
                 checks.append(command)
         validate_checks(checks)
         for idx, command in enumerate(checks):
-            sandbox_check(tree, command, output / f'check-{idx}.log', deadline, lock_fd)
+            sandbox_check(tree, command, output / f'check-{idx}.log', deadline, lock_fd, repo=repo)
         if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'diff', '--name-only', 'HEAD'):
             raise FactoryError('Les vérifications ont modifié la version examinée.')
         return outcome['reason']

@@ -13,6 +13,8 @@ ROLES = {
     'coordinator': 'Coordinateur · prépare le plan',
     'reviewer': 'Vérificateur · relit le candidat',
     'design-reviewer': 'Revue design · examine les captures',
+    'bug-hunter': 'Chasseur de bugs · tente de casser le candidat',
+    'qa-auditor': 'Audit QA · explore le projet',
     'diagnostician': 'Diagnostic · analyse l’échec',
 }
 PHASES = {
@@ -69,6 +71,12 @@ def project_activity(desk):
     for row in desk.queue:
         if row['state'] == 'working' and lock_held(merge_queue.directory(store, desk.slug) / 'lock'):
             actions.append(f"Fusion · PR #{row['number']}")
+    qa_root = store.home / 'qa'
+    if qa_root.is_dir():
+        for qa_lock in qa_root.glob('qa-*/lock'):
+            if lock_held(qa_lock):
+                actions.append(ROLES['qa-auditor'])
+                break
     return [printable(action) for action in actions]
 
 

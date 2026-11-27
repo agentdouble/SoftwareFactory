@@ -2,7 +2,7 @@ import json
 import re
 import uuid
 
-from . import desk_tasks, merge_queue, providers
+from . import bugs, desk_tasks, merge_queue, providers, qa
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -55,6 +55,33 @@ class Desk:
         self.job = self.factory.submit(self.project, text, 'manual:' + uuid.uuid4().hex)
         desk_tasks.launch(self.store, 'run', self.job)
 
+    def ensure_registered(self):
+        if self.project not in self.store.projects_for_repo(self.repo):
+            self.factory.register(self.project, self.repo, replace=False)
+            self.projects = self.store.projects_for_repo(self.repo)
+
+    def report_bug(self, description):
+        text = description.strip()
+        if not text:
+            raise FactoryError('Décrire le bug après /bug, par exemple /bug Le filtre se réinitialise au reload.')
+        self.ensure_registered()
+        result = bugs.report_bug(self.factory, self.project, text, observed=text, escaped=True, submit_job=True)
+        self.job = result['job_id']
+        desk_tasks.launch(self.store, 'run', self.job)
+        return result['bug']
+
+    def start_qa(self):
+        self.ensure_registered()
+        desk_tasks.launch(self.store, 'qa', self.project)
+
+    def qa_summary(self):
+        runs = qa.list_runs(self.store, self.project)
+        stats = bugs.metrics(self.store, self.project)
+        rate = stats['bugs']['detection_rate']
+        rate_str = f'{rate}%' if rate is not None else 'n/a'
+        latest = f" · dernier QA: {runs[0]['state']} ({runs[0]['summary'][:60]})" if runs else ''
+        return f"QA lancé sur {self.project} · détection bugs: {rate_str} · parcours mémoire: {stats['project_memory_journeys']}{latest}"
+
     def resume(self, feedback=''):
         job = self.store.job(self.job) if self.job else None
         if not job:
@@ -99,6 +126,21 @@ class Desk:
                 lines.append('Coordinateur · ' + '\n'.join(job['plan'].get('criteria', [])))
             elif kind == 'resumed':
                 lines.append('Reprise · ' + detail)
+            elif kind == 'web_health':
+                row = json.loads(detail)
+                if row.get('state') == 'failed':
+                    lines.append('Santé web · ' + ' / '.join(row.get('errors', [])[:3]))
+            elif kind == 'bug_hunt':
+                row = json.loads(detail)
+                if row.get('blocking'):
+                    titles = ', '.join(f['title'] for f in row['blocking'][:3])
+                    lines.append(f"Chasse aux bugs · {len(row['blocking'])} bloquant(s) : {titles}")
+            elif kind == 'review_findings':
+                row = json.loads(detail)
+                items = row.get('findings', [])
+                if items:
+                    titles = ', '.join(f"[{f['severity']}] {f['title']}" for f in items[:3])
+                    lines.append(f"Bugs détectés en revue · {titles}")
             elif kind == 'verified':
                 lines.append('Candidat vérifié · ' + detail[:8])
         if job['state'] == 'failed' and job['feedback']:
@@ -107,10 +149,14 @@ class Desk:
 
     def agent_files(self):
         logs = list(merge_queue.directory(self.store, self.slug).glob('pr-*/*/agent.log')) if self.slug else []
+        qa_root = self.store.home / 'qa'
+        if qa_root.is_dir():
+            logs.extend(qa_root.glob('qa-*/agent/agent.log'))
         if self.job:
             root = self.store.directory(self.job)
             for pattern in (
                 'attempt-*/*/agent.log',
+                'attempt-*/bug-hunt/agent/agent.log',
                 'attempt-*/design/review-*/agent.log',
                 'pr-*/design/review-*/agent.log',
                 'chat-*/agent.log',
@@ -123,6 +169,10 @@ def agent_name(log):
     name, parent = log.parent.name, log.parent.parent.name
     if parent.startswith('pr-'):
         return 'Fusion · PR #' + parent[3:]
+    if parent.startswith('qa-'):
+        return 'Audit QA · ' + parent
+    if parent == 'bug-hunt':
+        return 'Chasse aux bugs'
     if name.startswith('chat-'):
         return 'Conversation · ' + name[5:]
     attempt = next((p.name.split('-')[1] for p in log.parents if p.name.startswith('attempt-')), '')

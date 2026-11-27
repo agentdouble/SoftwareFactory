@@ -1,0 +1,218 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from softwarefactory import Factory, web_health
+from softwarefactory.design.policy import configure
+from softwarefactory.process import git
+
+
+class WebHealthTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'dev')
+        git(self.repo, 'config', 'user.name', 'Test')
+        git(self.repo, 'config', 'user.email', 'test@example.invalid')
+        (self.repo / 'index.html').write_text('<!doctype html><main><h1>Accueil</h1></main>\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+    def _run_health(self, html_files, *, explore=False, policy=None):
+        for name, content in html_files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'change')
+        sha = git(self.repo, 'rev-parse', 'HEAD')
+        bare = self.root / f'bare-{sha[:8]}.git'
+        git(self.root, 'clone', '--bare', self.repo, bare)
+        checkout = self.root / f'checkout-{sha[:8]}'
+        git(bare, 'worktree', 'add', '--detach', checkout, sha)
+        self.addCleanup(lambda: git(bare, 'worktree', 'remove', '--force', checkout))
+        profile = {'repo': str(self.repo)}
+        if policy:
+            profile['design'] = policy
+        folder = self.root / f'health-{sha[:8]}'
+        with (self.root / 'lock').open('a') as lock:
+            return web_health.inspect_checkout(profile, bare, checkout, sha, folder, None, lock.fileno(), explore=explore)
+
+    def test_catches_uncaught_js_exception_and_console_error(self):
+        report = self._run_health({
+            'index.html': (
+                '<!doctype html><main><h1>App</h1></main>'
+                '<script>console.error("API cassée"); missingFunctionCall();</script>'
+            ),
+        })
+        self.assertEqual('failed', report['state'])
+        joined = '\n'.join(report['errors'])
+        self.assertIn('exception JS non gérée', joined)
+        self.assertIn('console.error', joined)
+        self.assertIn('API cassée', joined)
+
+    def test_catches_http_500_broken_image_and_mobile_overflow(self):
+        report = self._run_health({
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.wide{width:900px;height:40px;background:#000}</style>'
+                '<main><h1>Boutique</h1><div id="banner" class="wide">Trop large</div>'
+                '<img src="/missing-logo.png" alt="logo" width="40" height="40"></main>'
+                '<script>fetch("/api/items").catch(()=>{});</script>'
+            ),
+        }, policy={
+            'mounts': {'/': '.'},
+            'fixtures': {'/api/items': {'status': 500, 'json': {'error': 'boom'}}},
+            'views': [{'id': 'home', 'path': '/', 'ready': 'h1'}],
+        })
+        self.assertEqual('failed', report['state'])
+        joined = '\n'.join(report['errors'])
+        self.assertIn('HTTP 500', joined)
+        self.assertIn('image cassée', joined)
+        self.assertIn('débordement horizontal', joined)
+        self.assertIn('390 px', joined)
+
+    def test_catches_failed_app_origin_request_cleanly(self):
+        report = self._run_health({
+            'index.html': (
+                '<!doctype html><main><h1>App</h1></main>'
+                '<script>fetch("/api/unconfigured", {method:"POST"}).catch(()=>{});</script>'
+            ),
+        })
+        self.assertEqual('failed', report['state'])
+        self.assertIn('requête échouée', '\n'.join(report['errors']))
+        self.assertIn('POST /api/unconfigured', '\n'.join(report['errors']))
+
+    def test_interactive_actions_and_post_fixtures_verify_real_flows(self):
+        html = (
+            '<!doctype html><main><h1>Tâches</h1>'
+            '<input id="title"><button id="save">Enregistrer</button><p id="status">Prêt</p></main>'
+            '<script>document.getElementById("save").addEventListener("click", async () => {'
+            'const res = await fetch("/api/tasks", {method:"POST", body:document.getElementById("title").value});'
+            'const data = await res.json();'
+            'document.getElementById("status").textContent = data.saved;'
+            '});</script>'
+        )
+        ok_policy = {
+            'mounts': {'/': '.'},
+            'fixtures': {'POST /api/tasks': {'saved': 'Sauvegardé'}},
+            'views': [{
+                'id': 'tasks', 'path': '/', 'ready': 'h1',
+                'actions': [
+                    {'fill': ['#title', 'Acheter du lait']},
+                    {'click': '#save'},
+                    {'assert_text': ['#status', 'Sauvegardé']},
+                ],
+            }],
+        }
+        report = self._run_health({'index.html': html}, policy=ok_policy)
+        self.assertEqual('passed', report['state'], report['errors'])
+
+        bad_policy = json.loads(json.dumps(ok_policy))
+        bad_policy['views'][0]['actions'][-1] = {'assert_text': ['#status', 'Autre']}
+        failed = self._run_health({'index.html': html + '<!-- v2 -->'}, policy=bad_policy)
+        self.assertEqual('failed', failed['state'])
+        self.assertIn('texte attendu', '\n'.join(failed['errors']))
+
+    def test_explore_mode_discovers_crashing_linked_subpage(self):
+        report = self._run_health({
+            'index.html': '<!doctype html><main><h1>Accueil</h1><a href="/broken.html">Détails</a></main>',
+            'broken.html': '<!doctype html><main><h1>Détails</h1></main><script>boomUndefined();</script>',
+        }, explore=True)
+        self.assertEqual('failed', report['state'])
+        self.assertIn('boomUndefined', '\n'.join(report['errors']))
+
+    def test_automatic_web_health_blocks_and_repairs_frontend_crash_without_design_config(self):
+        class FrontendTeam:
+            def __init__(self):
+                self.writes = 0
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                if role == 'coordinator':
+                    return dict(
+                        question='',
+                        criteria=['La page affiche Panier'],
+                        tasks=[dict(id='ui', instructions='Mettre Panier', files=['index.html'], depends_on=[], visual=True)],
+                        proofs=[dict(
+                            id='panier',
+                            criterion='La page affiche Panier',
+                            owner='ui',
+                            command=[sys.executable, '-c',
+                                     "from pathlib import Path; print('SFACTORY_OBSERVED', 'Panier' in Path('index.html').read_text())"],
+                            test_files=[],
+                            steps=['Lire index.html'],
+                            expected='True',
+                            baseline=None,
+                        )],
+                        recreated_journeys=[],
+                        checks=[['true']],
+                    )
+                if role == 'worker':
+                    self.writes += 1
+                    if self.writes == 1:
+                        (cwd / 'index.html').write_text(
+                            '<!doctype html><main><h1>Panier</h1></main><script>crashOnMount();</script>'
+                        )
+                    else:
+                        (cwd / 'index.html').write_text('<!doctype html><main><h1>Panier</h1></main>')
+                    return 'ok'
+                if role == 'diagnostician':
+                    return dict(tasks=['ui'], reason='Corriger l’exception JS au chargement')
+                return dict(results=[dict(criterion='La page affiche Panier', passed=True, evidence='ok')], findings=[])
+
+        team = FrontendTeam()
+        factory = Factory(self.root / 'state', team)
+        factory.register('shop', self.repo, attempts=2)
+        result = factory.run(factory.submit('shop', 'Afficher le panier', 'web-1'))
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, team.writes)
+        self.assertEqual(['failed', 'passed'], [r['state'] for r in result['web_health']])
+
+    def test_design_gate_also_catches_js_runtime_bug_even_with_valid_font(self):
+        class DesignCrashTeam:
+            def __init__(self):
+                self.writes = 0
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                if role == 'coordinator':
+                    return dict(
+                        question='',
+                        criteria=['Affiche Factures'],
+                        tasks=[dict(id='ui', instructions='Factures', files=['index.html'], depends_on=[])],
+                        proofs=[dict(
+                            id='f', criterion='Affiche Factures', owner='ui', baseline=None, expected='True',
+                            command=[sys.executable, '-c', "from pathlib import Path; print('SFACTORY_OBSERVED', 'Factures' in Path('index.html').read_text())"],
+                            test_files=[], steps=['Vérifier Factures'],
+                        )],
+                        recreated_journeys=[], checks=[['true']],
+                    )
+                if role == 'worker':
+                    self.writes += 1
+                    script = '<script>throw new Error("crash design")</script>' if self.writes == 1 else ''
+                    (cwd / 'index.html').write_text(f'<style>body{{font-family:sans-serif}}</style><main><h1>Factures</h1></main>{script}')
+                    return 'ok'
+                if role == 'design-reviewer':
+                    data = json.loads(prompt.split('\n')[-1])['texts']
+                    return dict(copy=[dict(id=k, decision='useful', reason='utile') for k in data], visualIssues=[])
+                if role == 'diagnostician':
+                    return dict(tasks=['ui'], reason='Corriger crash JS')
+                return dict(results=[dict(criterion='Affiche Factures', passed=True, evidence='ok')], findings=[])
+
+        team = DesignCrashTeam()
+        factory = Factory(self.root / 'state-design', team)
+        factory.register('boutique', self.repo, attempts=2)
+        spec = self.root / 'design.json'
+        spec.write_text(json.dumps({'views': [{'id': 'factures', 'path': '/', 'ready': 'h1'}]}))
+        configure(factory.store, 'boutique', factory.store.profile('boutique'), spec)
+        result = factory.run(factory.submit('boutique', 'Factures', 'd-1'))
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, team.writes)
+        self.assertIn('crash design', '\n'.join(result['design'][0]['errors']))
+
+
+if __name__ == '__main__':
+    unittest.main()

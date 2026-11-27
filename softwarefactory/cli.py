@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import kanban_cli, providers
+from . import bug_cli, kanban_cli, providers, qa_cli
 from .branches import DEV
 from .dashboard import PORT, serve
 from .design import cli as design_cli
@@ -26,6 +26,8 @@ def parser():
     commands = root.add_subparsers(dest='command')
     design_cli.commands(commands)
     kanban_cli.commands(commands)
+    bug_cli.commands(commands)
+    qa_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -37,6 +39,8 @@ def parser():
     init.add_argument('--timeout', type=int, help='limite de durée en secondes (par défaut, durée illimitée)')
     init.add_argument('--max-tasks', type=int, default=6)
     init.add_argument('--model', help='modèle du moteur sélectionné dans /settings')
+    init.add_argument('--bug-hunt', action='store_true', help='activer une passe dédiée de chasse aux bugs avec reproduction sandbox')
+    init.add_argument('--no-web-health', action='store_true', help='désactiver le contrôle runtime Chromium automatique')
     submit = commands.add_parser('submit', help='enregistrer une demande ou la traiter immédiatement')
     submit.add_argument('project')
     submit.add_argument('request')
@@ -112,9 +116,14 @@ def dispatch(factory, args):
         return design_cli.dispatch(factory, args)
     if args.command == 'kanban':
         return kanban_cli.dispatch(factory, args)
+    if args.command in ('bug', 'metrics'):
+        return bug_cli.dispatch(factory, args)
+    if args.command == 'qa':
+        return qa_cli.dispatch(factory, args)
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
-                         args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)
+                         args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model,
+                         bug_hunt=args.bug_hunt, web_health=not args.no_web_health)
         return {'project': args.project}
     if args.command == 'submit':
         job = factory.submit(args.project, args.request, args.source or 'manual:' + uuid.uuid4().hex, args.case)
@@ -202,7 +211,8 @@ def main():
         result = dispatch(Factory(args.home), args)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
-        if isinstance(result, dict) and result.get('state') in ('failed', 'inconclusive', 'question') and args.command != 'status':
+        read_only = args.command == 'status' or (args.command == 'qa' and getattr(args, 'qa_command', None) == 'show')
+        if isinstance(result, dict) and result.get('state') in ('failed', 'inconclusive', 'question') and not read_only:
             return 1
         return 0
     except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:

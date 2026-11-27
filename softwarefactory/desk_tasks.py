@@ -102,6 +102,10 @@ def main(home, action, *args):
     elif action == 'merge':
         repo, slug = args
         merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+    elif action == 'qa':
+        from . import qa
+
+        qa.run_audit(factory, args[0], create_jobs=False)
 
 
 if __name__ == '__main__':

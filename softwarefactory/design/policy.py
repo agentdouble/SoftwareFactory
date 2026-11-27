@@ -57,6 +57,16 @@ def local_url(value):
         raise FactoryError('chemin de vue local requis')
 
 
+def fixture_key(value):
+    if not isinstance(value, str) or not value.strip():
+        raise FactoryError('chemin de fixture local requis')
+    parts = value.split(' ', 1)
+    if len(parts) == 2 and parts[0].upper() in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE'):
+        local_url(parts[1])
+        return
+    local_url(value)
+
+
 def configure(store, project, profile, file):
     config = json.loads(file.read_text())
     if not isinstance(config, dict):
@@ -77,6 +87,13 @@ def configure(store, project, profile, file):
         if 'paths' in view and (not isinstance(view['paths'], list) or not view['paths']
                                 or not all(isinstance(p, str) and p.strip() for p in view['paths'])):
             raise FactoryError('liste de chemins de front invalide')
+        if 'actions' in view:
+            actions = view['actions']
+            valid_keys = {'click', 'fill', 'press', 'reload', 'wait', 'assert_text', 'assert_url'}
+            if not isinstance(actions, list) or any(
+                not isinstance(a, dict) or not set(a).intersection(valid_keys) for a in actions
+            ):
+                raise FactoryError('actions interactives de vue invalides')
         for rule in view.get('forbidden', []):
             if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str) and rule[k].strip()
                                                      for k in ('text', 'within')):
@@ -91,7 +108,7 @@ def configure(store, project, profile, file):
     if not isinstance(config.get('fixtures', {}), dict) or not isinstance(config.get('references', []), list):
         raise FactoryError('fixtures ou références invalides')
     for path in config.get('fixtures', {}):
-        local_url(path)
+        fixture_key(path)
     validate_checks(config.get('build', []), required=False)
     if 'font' in config and (not isinstance(config['font'], str) or not config['font'].strip()):
         raise FactoryError('nom de famille typographique invalide')

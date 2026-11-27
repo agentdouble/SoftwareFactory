@@ -21,7 +21,7 @@ def inspect(store, job, bare, sha, folder, deadline, lock_fd, stage, reviewer=No
     checkout = folder / 'checkout'
     try:
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
-        report['pages'] = capture(checkout, policy, folder, sha, deadline, lock_fd)
+        report['pages'] = capture(checkout, policy, folder, sha, deadline, lock_fd, repo=job['profile'].get('repo'))
         families = {font.casefold() for page in report['pages'] for font in page['fonts']}
         if len(families) > 1:
             report['errors'].append('Familles rendues dans les vues du projet: ' + ', '.join(sorted(families)))

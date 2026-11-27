@@ -33,6 +33,8 @@ ROLE_GROUPS = {
     'merge-reviewer': 'reviewer',
     'diagnostician': 'reviewer',
     'screenshot-locator': 'reviewer',
+    'bug-hunter': 'reviewer',
+    'qa-auditor': 'reviewer',
 }
 CLAUDE_MODELS = (
     ('opus', 'Opus'),

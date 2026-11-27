@@ -17,6 +17,12 @@ def array(items):
 
 
 STRING = {'type': 'string'}
+SEVERITIES = ('critical', 'high', 'medium', 'low')
+BLOCKING_SEVERITIES = frozenset({'critical', 'high'})
+CATEGORIES = (
+    'logic', 'edge-case', 'regression', 'error-handling',
+    'concurrency', 'security', 'ui-runtime', 'missing-test', 'contract',
+)
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING),
             'visual': {'type': 'boolean'}})
 PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
@@ -26,14 +32,41 @@ RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_file
 DESIGN_REVIEW = obj({'copy': array(obj({'id': STRING, 'decision': {'type': 'string', 'enum': [
     'useful', 'decorative', 'ambiguous']}, 'reason': STRING})), 'visualIssues': array(STRING)})
 DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
+FINDING = obj({
+    'severity': {'type': 'string', 'enum': list(SEVERITIES)},
+    'category': {'type': 'string', 'enum': list(CATEGORIES)},
+    'file': STRING,
+    'title': STRING,
+    'detail': STRING,
+    'reproduction': STRING,
+})
+BUG_FINDING = obj({
+    'severity': {'type': 'string', 'enum': list(SEVERITIES)},
+    'category': {'type': 'string', 'enum': list(CATEGORIES)},
+    'file': STRING,
+    'title': STRING,
+    'detail': STRING,
+    'reproduction': STRING,
+    'repro_command': array(STRING),
+})
 PLAN = obj({'question': STRING, 'criteria': array(STRING), 'tasks': array(TASK),
             'proofs': array(PROOF), 'recreated_journeys': array(RECREATED_JOURNEY), 'checks': array(array(STRING))})
-REVIEW = obj({'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING}))})
+REVIEW = obj({
+    'results': array(obj({'criterion': STRING, 'passed': {'type': 'boolean'}, 'evidence': STRING})),
+    'findings': array(FINDING),
+})
+BUG_HUNT = obj({'summary': STRING, 'findings': array(BUG_FINDING)})
+MERGE_REVIEW = obj({
+    'approve': {'type': 'boolean'},
+    'reason': STRING,
+    'checks': array(array(STRING)),
+    'findings': array(FINDING),
+})
 
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
            'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'design-reviewer': DESIGN_REVIEW,
-           'merge-reviewer': obj({'approve': {'type': 'boolean'}, 'reason': STRING, 'checks': array(array(STRING))})}
+           'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW}
 
 
 def validate_plan(plan, limit, protected):
@@ -90,6 +123,44 @@ def validate_plan(plan, limit, protected):
             done.add(name)
 
 
+def validate_findings(raw, *, allow_probe=False):
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise FactoryError('liste de bugs détectés invalide')
+    findings = []
+    for row in raw:
+        if not isinstance(row, dict):
+            raise FactoryError('signalement de bug invalide')
+        severity = row.get('severity')
+        category = row.get('category')
+        title = row.get('title')
+        detail = row.get('detail')
+        file_path = row.get('file', '')
+        reproduction = row.get('reproduction', '')
+        if severity not in SEVERITIES or category not in CATEGORIES:
+            raise FactoryError('sévérité ou catégorie de bug invalide')
+        if not isinstance(title, str) or not title.strip() or not isinstance(detail, str) or not detail.strip():
+            raise FactoryError('titre et détail requis pour chaque bug signalé')
+        if not isinstance(file_path, str) or not isinstance(reproduction, str):
+            raise FactoryError('fichier ou reproduction invalide pour un bug signalé')
+        item = dict(
+            severity=severity,
+            category=category,
+            file=file_path.strip(),
+            title=title.strip(),
+            detail=detail.strip(),
+            reproduction=reproduction.strip(),
+        )
+        if allow_probe:
+            probe = row.get('repro_command', [])
+            if not isinstance(probe, list) or not all(isinstance(a, str) and a and '\0' not in a for a in probe):
+                raise FactoryError('commande de reproduction de bug invalide')
+            item['repro_command'] = list(probe)
+        findings.append(item)
+    return findings
+
+
 def verdict(review, criteria):
     rows = review.get('results') if isinstance(review, dict) else None
     if not isinstance(rows, list) or len(rows) != len(criteria):
@@ -104,8 +175,17 @@ def verdict(review, criteria):
         seen.add(row['criterion'])
         if not row['passed']:
             failures.append(row['evidence'])
+    findings = validate_findings(review.get('findings'))
+    for finding in findings:
+        if finding['severity'] in BLOCKING_SEVERITIES:
+            loc = f" ({finding['file']})" if finding['file'] else ''
+            repro = f" · repro: {finding['reproduction']}" if finding['reproduction'] else ''
+            failures.append(
+                f"[{finding['severity']}/{finding['category']}] {finding['title']}{loc}: {finding['detail']}{repro}"
+            )
     if failures:
         raise FactoryError('revue en échec: ' + ' / '.join(failures))
+    return findings
 
 
 class Agent(Protocol):

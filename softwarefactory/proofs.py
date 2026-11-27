@@ -89,8 +89,9 @@ def measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd):
                observed=None, state='inconclusive', detail='', log=str(log), pins={})
     try:
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
+        job_data = store.job(job)
         if proof.get('test_files'):
-            base = store.job(job)['base']
+            base = job_data['base']
             for path in proof['test_files']:
                 if stage in ('memory-base', 'regression', 'merge-regression'):
                     pinned = proof['pins'].get(path, '')
@@ -100,7 +101,7 @@ def measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd):
                 if not pinned.startswith(('100644 blob ', '100755 blob ')) or actual != pinned:
                     raise FactoryError(f'fichier de test absent, modifié ou non régulier: {path}')
                 row['pins'][path] = actual
-        sandbox_check(checkout, proof['command'], log, deadline, lock_fd)
+        sandbox_check(checkout, proof['command'], log, deadline, lock_fd, repo=job_data['profile'].get('repo'))
         if git(checkout, 'rev-parse', 'HEAD') != sha or git(checkout, 'diff', '--name-only', 'HEAD'):
             raise FactoryError('la preuve a modifié le candidat')
         row['observed'] = observation(log)

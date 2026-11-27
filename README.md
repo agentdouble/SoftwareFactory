@@ -64,6 +64,26 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `kanban install [--file CHEMIN] [--max-parallel N]` | Active la synchro bidirectionnelle avec le Kanban intégré de Mimpli et installe le LaunchAgent macOS (`WatchPaths`). |
 | `kanban status` / `kanban sync` / `kanban watch` | Consulte l’état du pont Kanban, exécute un passage ou surveille `kanban.json` au premier plan. |
 | `kanban uninstall` | Retire le LaunchAgent et désactive la synchro (`--keep-sync` conserve la synchro `sf → Kanban`). |
+| `qa run PROJET [--rev REF] [--static-only] [--create-jobs] [--create-kanban] [--create-issues]` | Lance un audit QA proactif sur `dev` (checks, mémoire de régression, santé web + exploration interactive, agent `qa-auditor` avec exécution sandbox des reproductions). |
+| `qa list [PROJET]` / `qa show RUN_ID` | Consulte l’historique et le rapport détaillé des campagnes QA. |
+| `qa policy PROJET [--bug-hunt on\|off] [--web-health on\|off]` | Active ou désactive la passe dédiée `bug-hunter` et la santé runtime web sur un projet. |
+| `bug report PROJET TITRE [--observed …] [--expected …] [--repro CMD] [--guardrail …] [--run]` | Enregistre un bug (échappé par défaut), vérifie sa reproduction sur `dev`, mémorise le garde-fou et ouvre la demande de correction (baseline rouge→vert + test durable). |
+| `bug list [PROJET] [--status open\|fixing\|fixed\|wontfix\|all]` | Liste les bugs suivis (attrapés par SF et échappés). |
+| `bug resolve BUG_ID [--guardrail …]` | Clôt un bug et associe un garde-fou réinjecté dans les demandes futures. |
+| `metrics [PROJET]` / `bug metrics [PROJET]` | Mesure le taux de détection de bugs (SF vs humain), le taux d’`inconclusive`, les régressions et les parcours mémoire. |
+
+## Culture du test et détection de bugs
+
+SoftwareFactory combine cinq couches complémentaires pour détecter les bugs avant et après fusion :
+
+1. **Environnement sandbox unifié (`sandbox_env.py`)** : chaque `check` et chaque preuve isolée dispose de caches locaux inscriptibles (`CLANG_MODULE_CACHE_PATH`, `SWIFTPM_MODULECACHE_OVERRIDE`, `SWIFT_PACKAGE_CACHE_PATH`, `XDG_CACHE_HOME`), normalise `swift test/build/run` avec `--disable-sandbox` dans le sandbox, et relie en lecture seule `node_modules` depuis le dépôt enregistré uniquement quand le lockfile correspond octet par octet (nettoyé avant le contrôle d’intégrité Git).
+2. **Santé runtime web automatique (`web_health.py` & `design/browser.py`)** : dès qu’un candidat touche au frontend (y compris sans `sf design configure`), Chromium vérifie à 390 et 1 440 px l’absence d’exception JS (`pageerror`), de `console.error`, d’erreur HTTP 4xx/5xx, de requête échouée, d’image cassée, de page vide et de débordement horizontal. Les vues configurées supportent également les fixtures multi-méthodes (`POST /api/...`) et les séquences d’`actions` interactives (`fill`, `click`, `reload`, `assert_text`, `assert_url`).
+3. **Revue adversariale, chasse aux bugs exécutable et tests durables (`bug_hunt.py`)** :
+   - Le coordinateur et les workers sont guidés pour ajouter des tests automatisés pérennes dans la suite du dépôt, couvrir les cas limites, respecter les garde-fous passés (`project_bugs`) et fournir une `baseline` rouge→vert pour tout correctif.
+   - Le `reviewer` et le `merge-reviewer` retournent des `findings` structurés hors critères (`critical`/`high` bloque la validation ou la fusion).
+   - Avec `--bug-hunt` (à l’`init` ou via `sf qa policy PROJET --bug-hunt on`), un rôle dédié `bug-hunter` chasse des défauts supplémentaires et fournit des `repro_command` exécutées en sandbox par le contrôleur : seuls les bugs confirmés (ou `critical`/`high` non exécutables) déclenchent la réparation ; les sondes non reproductibles sont écartées comme `unconfirmed`.
+4. **QA proactive autonome (`sf qa run` / `/qa` dans le terminal)** : audite `dev` (ou `--rev`) sans attendre de demande humaine — rejoue les checks et toute la mémoire de régression, explore l’interface web (liens et contrôles non destructifs), lance `qa-auditor` avec confirmation sandbox, déduplique les bugs et peut créer automatiquement des demandes SF, cartes Kanban Mimpli ou issues GitHub.
+5. **Registre de bugs, garde-fous et métriques (`sf bug` / `/bug` / `sf metrics`)** : chaque bug signalé manuellement alimente le taux d’échappement et les garde-fous réinjectés dans les prochaines demandes ; chaque défaut bloqué par SF (preuve, régression, santé web, revue, bug-hunter, QA) est comptabilisé automatiquement.
 
 ## Brancher au Kanban intégré de Mimpli
 

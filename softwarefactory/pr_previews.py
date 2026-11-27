@@ -12,6 +12,7 @@ from .checks import sandbox_check
 from .design.browser import capture
 from .github_evidence import api
 from .process import git
+from .sandbox_env import LOCKFILES, NODE_DIRS as AUTO_WEB_DIRS, local_node_modules
 from .time_budget import deadline_for
 from .storage import FactoryError
 
@@ -66,16 +67,7 @@ def revision(info, slug, head=None):
     return info['head']['sha']
 
 
-AUTO_WEB_DIRS = ('', 'frontend', 'web', 'client', 'app')
 AUTO_OUT_DIRS = ('dist', 'build', 'out', '.output/public')
-LOCKFILES = (
-    ('package-lock.json', 'npm'),
-    ('npm-shrinkwrap.json', 'npm'),
-    ('pnpm-lock.yaml', 'pnpm'),
-    ('yarn.lock', 'yarn'),
-    ('bun.lock', 'bun'),
-    ('bun.lockb', 'bun'),
-)
 
 
 def _web_commands(manager, install_dir, app_dir):
@@ -129,36 +121,7 @@ def detect_web_build(checkout):
 
 
 def _local_node_modules(profile, checkout, install_dir, lockfile):
-    repo = profile.get('repo')
-    if not repo or not lockfile:
-        return None
-    repo_path = Path(repo).resolve()
-    candidates = [repo_path]
-    try:
-        common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
-        if not common.is_absolute():
-            common = (repo_path / common).resolve()
-        else:
-            common = common.resolve()
-        if common.name == '.git' and common.parent not in candidates:
-            candidates.append(common.parent)
-    except FactoryError:
-        pass
-    target_lock = (checkout / install_dir / lockfile) if install_dir else (checkout / lockfile)
-    try:
-        expected = target_lock.read_bytes()
-    except OSError:
-        return None
-    for base in candidates:
-        source_dir = (base / install_dir) if install_dir else base
-        source_lock = source_dir / lockfile
-        modules = source_dir / 'node_modules'
-        try:
-            if modules.is_dir() and source_lock.is_file() and source_lock.read_bytes() == expected:
-                return modules
-        except OSError:
-            continue
-    return None
+    return local_node_modules(profile.get('repo'), checkout, install_dir, lockfile)
 
 
 def auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd):
@@ -230,7 +193,8 @@ def render(profile, paths, bare, checkout, folder, sha, native, views, web_chang
             policy = profile.get('design')
             web_policy = (dict(policy, views=views or policy['views']) if policy
                           else auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock.fileno()))
-            pages.extend(capture(checkout, web_policy, folder, sha, deadline, lock.fileno(), screenshots_only=True))
+            pages.extend(capture(checkout, web_policy, folder, sha, deadline, lock.fileno(),
+                                 screenshots_only=True, repo=profile.get('repo')))
     return pages
 
 

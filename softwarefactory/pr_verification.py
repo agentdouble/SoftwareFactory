@@ -4,6 +4,7 @@ import subprocess
 import time
 from urllib.parse import urlparse
 
+from . import web_health
 from .design import gate as design_gate
 from .checks import run_checks
 from .github import gh
@@ -102,13 +103,21 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
                 raise DesignUncertain(design_gate.detail(design))
             if design['state'] != 'passed':
                 raise FactoryError(design_gate.detail(design))
+        else:
+            health = web_health.inspect_candidate(
+                store, job, bare, sha, folder / 'web-health', deadline, lock_fd, stage='merge'
+            )
+            if health and health['state'] != 'skipped':
+                design_rows.append(dict(id='web-health', criterion='Santé runtime web (390/1440 px)', state=health['state']))
+                if health['state'] != 'passed':
+                    raise FactoryError(web_health.detail(health))
         rows = run_proofs(store, key, bare, folder, 'merge', sha, proofs, deadline, lock_fd,
                           regressions=job['plan'].get('regressions', []))
         checkout = folder / 'integration'
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
         checks = job['profile']['checks'] or job['plan']['checks']
         check_state = 'échec'
-        run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd)
+        run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=repo)
         check_state = 'réussis'
     except DesignUncertain as exc:
         state = 'inconclusive'

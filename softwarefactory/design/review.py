@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from ..web_health import runtime_issues
 from .policy import view_key
 
 
@@ -36,6 +37,8 @@ def evaluate_view(view, pages, policy, decisions, review):
                 evidence[key]['widths'].append(page['width'])
     if len({tuple(f.casefold() for f in p['fonts']) for p in pages}) > 1:
         errors.append('Les familles de texte diffèrent entre les largeurs: ' + str([p['fonts'] for p in pages]))
+    rt_errors, _ = runtime_issues(pages)
+    errors.extend(rt_errors)
     if errors:
         return errors, questions, {}
     approved = {key for ref in (view.get('baseline') or {}).values() for key in ref.get('copy', [])}

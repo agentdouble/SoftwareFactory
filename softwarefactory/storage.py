@@ -65,6 +65,43 @@ class Store:
                 CREATE TABLE IF NOT EXISTS kanban_errors(
                     ticket_id TEXT PRIMARY KEY, project_path TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS bugs(
+                    id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    observed TEXT NOT NULL DEFAULT '',
+                    expected TEXT NOT NULL DEFAULT '',
+                    file TEXT NOT NULL DEFAULT '',
+                    reproduction TEXT NOT NULL DEFAULT '',
+                    repro_command TEXT,
+                    escaped INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    job_id TEXT NOT NULL DEFAULT '',
+                    qa_run_id TEXT NOT NULL DEFAULT '',
+                    sha TEXT NOT NULL DEFAULT '',
+                    guardrail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS bugs_project ON bugs(project, status);
+                CREATE INDEX IF NOT EXISTS bugs_fingerprint ON bugs(project, repository, fingerprint);
+                CREATE TABLE IF NOT EXISTS qa_runs(
+                    id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    rev TEXT NOT NULL,
+                    sha TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    report_path TEXT NOT NULL,
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                );
+                CREATE INDEX IF NOT EXISTS qa_runs_project ON qa_runs(project, created_at);
             """)
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}

@@ -49,6 +49,8 @@ SLASH_COMMANDS = (
     ('/new', 'Démarrer une nouvelle demande', False),
     ('/reprendre', 'Reprendre la demande en cours ou en échec', False),
     ('/merge-agent', 'Revue agent puis fusion sur dev (ex: /merge-agent 2 3)', True),
+    ('/qa', 'Lancer un audit QA proactif sur le projet', False),
+    ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
 
 
@@ -191,8 +193,10 @@ class Workspace:
             return
         cmd, _description, takes_args = matches[min(self.slash_index, len(matches) - 1)]
         self._replace_command_line(cmd + (' ' if takes_args else ''))
-        if takes_args:
+        if cmd == '/merge-agent':
             self._show_merge_hint()
+        elif cmd == '/bug':
+            self.notice = 'Décrire le bug puis Entrée, par exemple /bug Le filtre disparaît au rechargement'
 
     def _format_merge_hint(self):
         eligible = [pr for pr in self.desk.prs if pr.get('base') == 'dev']
@@ -229,7 +233,10 @@ class Workspace:
         cmd, _description, takes_args = matches[min(self.slash_index, len(matches) - 1)]
         if takes_args:
             self._replace_command_line(cmd + ' ')
-            self._show_merge_hint()
+            if cmd == '/merge-agent':
+                self._show_merge_hint()
+            elif cmd == '/bug':
+                self.notice = 'Décrire le bug puis Entrée, par exemple /bug Le filtre disparaît au rechargement'
             return
         draft, _, _ = self.editor.text.rpartition('\n')
         try:
@@ -526,18 +533,25 @@ class Workspace:
             '/projet': 'projects' if self.desk.projects else 'project-name',
             '/new': 'chat',
             '/reprendre': 'chat',
+            '/qa': 'chat',
         }
         if command not in commands:
-            self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…'])
+            self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/bug <description>'])
             return
+        notice = ''
         if command == '/new':
             self.desk.job = None
         elif command == '/reprendre':
             self.desk.resume()
+        elif command == '/qa':
+            self.desk.start_qa()
+            notice = self.desk.qa_summary()
         self.editor.text = draft
         self.editor.buffer.cursor_position = len(draft)
         self.update()
         self.show(commands[command])
+        if notice:
+            self.notice = notice
 
     def send(self):
         if self._slash_visible():
@@ -564,6 +578,14 @@ class Workspace:
                 if self.page == 'confirm':
                     self.editor.text = draft
                     self.editor.buffer.cursor_position = len(draft)
+            elif command.split()[:1] == ['/bug']:
+                description = command.strip()[len('/bug'):].strip()
+                bug = self.desk.report_bug(description)
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = f"Bug {bug['id']} enregistré · correction lancée"
             elif command.split()[:1] == ['/reprendre']:
                 note = command.strip()[len('/reprendre'):].strip()
                 self.desk.resume(note)

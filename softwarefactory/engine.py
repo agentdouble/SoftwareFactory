@@ -7,8 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, providers
-from .agents import Agent, validate_plan, verdict
+from . import agy, bug_hunt, bugs, providers, web_health
+from .agents import Agent, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
@@ -30,7 +30,8 @@ class Factory:
         self.agent = agent
 
     def register(self, project, repo, checks=(), branch=None, parallel=2, attempts=2,
-                 timeout=None, max_tasks=6, protected=(), model=None, *, replace=True):
+                 timeout=None, max_tasks=6, protected=(), model=None, *, replace=True,
+                 bug_hunt=False, web_health=True):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
@@ -46,7 +47,8 @@ class Factory:
         development_base(root)
         profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
                        attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected),
-                       model=providers.normalize_model(model), model_provider=providers.current(self.store))
+                       model=providers.normalize_model(model), model_provider=providers.current(self.store),
+                       bug_hunt=bool(bug_hunt), web_health=bool(web_health))
         if timeout is not None:
             profile['timeout_explicit'] = True
         self.store.register(project, dict(profile, proof_version=1, github_origin=origin(root)[1]), replace=replace)
@@ -86,6 +88,9 @@ class Factory:
         data['pr_verifications'] = list(latest.values())
         data['proofs'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'proof']
         data['design'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'design']
+        data['web_health'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'web_health']
+        data['bug_hunt'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'bug_hunt']
+        data['review_findings'] = [json.loads(e['detail']) for e in data['events'] if e['kind'] == 'review_findings']
         latest_previews = {r['url']: r for r in (json.loads(e['detail']) for e in data['events']
                                                   if e['kind'] == 'pr_screenshots')}
         data['pr_screenshots'] = list(latest_previews.values())
@@ -212,8 +217,10 @@ class Factory:
         plan = job['plan']
         memory = (inspect_base(self.store, job, bare, folder, deadline, lock_fd)
                   if plan is None else plan.get('regressions', []))
+        guardrails = bugs.project_guardrails(self.store, job['project'], profile)
         context = json.dumps({
             'project_memory': memory,
+            'project_bugs': guardrails,
             'design': {k: profile['design'].get(k) for k in ('font', 'references', 'views')} if 'design' in profile else None,
             'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
                                                          if event['kind'] in ('question', 'answer')],
@@ -230,11 +237,13 @@ class Factory:
                 check_instructions = (
                     'You own test selection. Inspect manifests, CI, scripts and tests to find the local commands '
                     'that exercise the requested behavior. Return them in checks as executable/argument arrays '
-                    'to run from the candidate repo root without implicit shell expansion. If suitable tests are missing, '
-                    'plan a focused regression test with its file and a command that executes it, or supply a direct '
-                    'behavioral assertion. A check must fail when the behavior is broken. Never ask for a test command.')
+                    'to run from the candidate repo root without implicit shell expansion. Always plan permanent '
+                    'automated tests in the repository native test suite (assign test files to tasks and run them '
+                    'in checks) so regressions are caught even outside SoftwareFactory. A check must fail when the '
+                    'behavior is broken. Never ask for a test command.')
             prompt = (
-                'Act as a software delivery coordinator. Inspect the repository first. '
+                'Act as a software delivery coordinator with a strong testing and bug-detection culture. '
+                'Inspect the repository first. '
                 'This checkout is the assigned repository at the pinned base commit. The controller owns '
                 'branch setup, task branches and draft PRs to the target branch in the context. '
                 'Production promotion is a separate human decision. Never ask which repository or branch '
@@ -244,7 +253,10 @@ class Factory:
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
                 'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
-                'Criteria describe observable requested outcomes. Keep incidental setup and tool diagnostics out of them. '
+                'Criteria describe observable requested outcomes AND critical edge cases or error paths '
+                '(empty/invalid inputs, boundary states, reload/persistence, error handling). '
+                'Keep incidental setup and tool diagnostics out of them. '
+                'Honor every past escaped bug and guardrail in project_bugs. '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
                 'Mark visual true on tasks that change anything users see. Include a test journey showing the changed '
                 'view with representative data. For a SwiftPM AppKit app, keep its NSView or NSWindow accessible '
@@ -261,8 +273,9 @@ class Factory:
                 'constant as evidence. Keep the probe in the plan, e.g. python3 -B -c with inline source. '
                 'List every existing test script or fixture used by the proof in test_files so its version stays '
                 'pinned. Use [] for a self-contained inline test. Do not assign these files to workers. '
-                'Use a single-line expected value. For a bug fix also supply baseline as the exact observable '
-                'broken value on the original commit. Both fields contain only the value AFTER SFACTORY_OBSERVED, '
+                'Use a single-line expected value. For any bug fix or defect report you MUST supply baseline as the '
+                'exact observable broken value on the original commit (red-to-green reproduction) AND plan a '
+                'permanent regression test in the repository. Both fields contain only the value AFTER SFACTORY_OBSERVED, '
                 'for example expected Salut and baseline Bonjour. For a new feature or invariant use null. Probes must run '
                 'unchanged in fresh checkouts, without files generated by workers on the baseline. '
                 'Include steps describing the real actions in order for each new proof. Consult project_memory to '
@@ -308,6 +321,8 @@ class Factory:
         check_task_previews(self.store, key)
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
+        web_report = None
+        hunt_report = None
         try:
             if 'design' in profile:
                 def review_design(prompt, images, tree, out):
@@ -323,9 +338,44 @@ class Factory:
                     return
                 if result['state'] != 'passed':
                     raise FactoryError(design_gate.detail(result))
-            measured = run_proofs(self.store, key, bare, folder, 'candidate', sha, proofs, deadline, lock_fd,
-                                  regressions=plan.get('regressions', []))
-            reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
+            else:
+                web_report = web_health.inspect_candidate(
+                    self.store, job, bare, sha, folder / 'web-health', deadline, lock_fd, stage='candidate'
+                )
+                if web_report and web_report['state'] == 'failed':
+                    bugs.record_caught_findings(self.store, job, sha, 'web_health', web_report['findings'])
+                    raise FactoryError(web_health.detail(web_report))
+            try:
+                measured = run_proofs(self.store, key, bare, folder, 'candidate', sha, proofs, deadline, lock_fd,
+                                      regressions=plan.get('regressions', []))
+            except ProofFailure as exc:
+                failed_rows = [r for r in exc.failures if r['state'] == 'failed']
+                if failed_rows:
+                    bugs.record_caught_findings(self.store, job, sha, 'proof', [
+                        dict(
+                            severity='high',
+                            category='regression' if r['stage'] == 'regression' else 'logic',
+                            file=r.get('owner') or 'candidate',
+                            title=f"Preuve en échec : {r['id']}",
+                            detail=f"attendu {r['expected']!r}, observé {r['observed']!r}",
+                            reproduction=r['criterion'],
+                            repro_command=r['command'],
+                        )
+                        for r in failed_rows
+                    ])
+                raise
+            reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd,
+                                 repo=profile.get('repo'))
+            if profile.get('bug_hunt'):
+                def invoke_hunter(role, prompt_text, tree, out):
+                    return self._invoke(key, role, '', prompt_text, tree, out, deadline, lock_fd, profile['model'])
+                hunt_report = bug_hunt.hunt_candidate(
+                    self.store, job, bare, sha, folder / 'bug-hunt', deadline, lock_fd, invoke_hunter,
+                    web_report=web_report, guardrails=guardrails,
+                )
+                if hunt_report['state'] != 'passed':
+                    bugs.record_caught_findings(self.store, job, sha, 'bug_hunt', hunt_report['blocking'])
+                    raise FactoryError(bug_hunt.detail(hunt_report))
         except FactoryError as exc:
             self._repair(exc, plan, job, workspace, folder, deadline, lock_fd)
         review_tree = folder / 'review'
@@ -334,6 +384,11 @@ class Factory:
         if providers.for_role(profile, 'reviewer')['provider'] == 'agy' and self.agent is None:
             patch, measured = agy.review_evidence(folder / 'reviewer', bare, job['base'], sha, measured)
             inspection = f'Read the controller-generated git diff at {patch}, the proof logs and the actual code using the file viewer.'
+        extra_evidence = []
+        if web_report:
+            extra_evidence.append({'web_health': {k: web_report.get(k) for k in ('state', 'errors')}})
+        if hunt_report:
+            extra_evidence.append({'bug_hunt': {k: hunt_report.get(k) for k in ('state', 'summary', 'findings')}})
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. {inspection} '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
@@ -344,16 +399,33 @@ class Factory:
             'For recreated journeys compare the new commands to the original steps and expected observations '
             'in project_memory. Reject any weakening of a historical scenario in your verdict. '
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
-            'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
-            + json.dumps(reports + measured) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+            'when they leave the requested behavior unverified. '
+            'ALSO act as an adversarial bug hunter: actively hunt real bugs OUTSIDE the stated criteria '
+            '(logic errors, edge cases, null/empty/boundary states, unhandled or swallowed errors, race conditions, '
+            'broken API or state contracts, security flaws, UI runtime defects, regressions against project_bugs '
+            'guardrails, or missing durable regression tests in the repository). Report every concrete bug in '
+            'findings with severity, category, file, title, detail and reproduction (use [] if none). '
+            'Any critical or high finding blocks verification even when criteria pass. '
+            'Do not change files. Executed checks and output: '
+            + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
+        if isinstance(review, dict) and isinstance(review.get('findings'), list) and review['findings']:
+            try:
+                parsed_findings = validate_findings(review['findings'])
+            except FactoryError:
+                parsed_findings = []
+            if parsed_findings:
+                self.store.record(key, 'review_findings',
+                                  json.dumps(dict(sha=sha, findings=parsed_findings), ensure_ascii=False))
+                bugs.record_caught_findings(self.store, job, sha, 'review', parsed_findings)
         try:
             verdict(review, plan['criteria'])
         except FactoryError as exc:
             self._repair(exc, plan, job, review_tree, folder, deadline, lock_fd)
         self.store.record(key, 'verified', sha, state='verified', feedback='')
+        bugs.resolve_bugs_for_job(self.store, key, sha)
 
     def _repair(self, error, plan, job, checkout, folder, deadline, lock_fd):
         if not plan.get('proofs'):
@@ -378,6 +450,9 @@ class Factory:
             'Implement the assigned task in this checkout. Work only on the listed files. '
             'Inspect existing changes when repairing a failed attempt. The controller commits changes. '
             'Leave edits in this checkout, do not push or launch other agents. '
+            'Prioritize correctness and bug prevention: handle edge cases and invalid inputs cleanly, '
+            'never swallow errors silently, add or update durable automated tests in any assigned test files, '
+            'and honor all guardrails in project_bugs. '
             'For a visual task, exercise the real changed screen with representative data in the assigned '
             'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +
@@ -414,11 +489,12 @@ class Factory:
                     policy = profile.get('design', {})
                     images = [ref['image'] for ref in policy.get('references', [])]
                 if role == 'diagnostician' or (role == 'worker' and self.store.job(job)['feedback']):
-                    previous = next((e for e in reversed(self.store.events(job)) if e['kind'] == 'design'), None)
-                    if previous:
-                        evidence = json.loads(previous['detail'])
-                        if evidence['state'] == 'failed':
-                            images = [*images, *evidence['captures']]
+                    for kind in ('design', 'web_health'):
+                        previous = next((e for e in reversed(self.store.events(job)) if e['kind'] == kind), None)
+                        if previous:
+                            evidence = json.loads(previous['detail'])
+                            if evidence.get('state') == 'failed':
+                                images = [*images, *(p for p in evidence.get('captures', []) if Path(p).is_file())]
                 result = agent.invoke(*args, on_spawn=spawned, images=images)
             else:
                 result = agent.invoke(*args)
