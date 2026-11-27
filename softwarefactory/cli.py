@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import providers
 from .branches import DEV
 from .dashboard import PORT, serve
 from .design import cli as design_cli
@@ -70,6 +71,17 @@ def parser():
     work = commands.add_parser('work', help='consommer les demandes persistées')
     work.add_argument('--once', action='store_true')
     work.add_argument('--interval', type=float, default=3)
+    settings_cmd = commands.add_parser('settings', help='consulter ou régler le moteur, le modèle et l’effort par rôle')
+    settings_cmd.add_argument('--role', choices=[*providers.ROLES, 'all'],
+                              help='rôle à configurer : coordinator, worker, reviewer ou all')
+    settings_cmd.add_argument('--provider', choices=list(providers.ADAPTERS),
+                              help='moteur à utiliser : codex, claude ou agy')
+    settings_cmd.add_argument('--effort', help='niveau d’effort de raisonnement')
+    model_group = settings_cmd.add_mutually_exclusive_group()
+    model_group.add_argument('--model', help='modèle spécifique à utiliser')
+    model_group.add_argument('--default-model', action='store_true', help='revenir au modèle par défaut du moteur')
+    settings_cmd.add_argument('--list-models', nargs='?', const='all', choices=[*providers.ADAPTERS, 'all'],
+                              help='lister les modèles détectés pour un moteur ou tous')
     return root
 
 
@@ -129,6 +141,28 @@ def dispatch(factory, args):
         if args.web or args.no_open or args.port is not None:
             return serve(factory.store, args.job, PORT if args.port is None else args.port, sys.stdout.isatty() and not args.no_open)
         return follow(factory.store, args.job)
+    if args.command == 'settings':
+        updating = any((args.provider is not None, args.effort is not None, args.model is not None, args.default_model))
+        if args.list_models is not None:
+            if updating or args.role is not None:
+                raise FactoryError('--list-models ne se combine pas avec une modification de réglage')
+            targets = list(providers.ADAPTERS) if args.list_models == 'all' else [args.list_models]
+            return {
+                'models': {
+                    name: [{'id': model_id, 'label': label} for model_id, label in providers.available_models(name)]
+                    for name in targets
+                }
+            }
+        if updating:
+            role = None if args.role in (None, 'all') else args.role
+            model = None if args.default_model else (providers._UNSET if args.model is None else args.model)
+            if role is None:
+                provider = args.provider or providers.current(factory.store)
+                providers.select(factory.store, provider, args.effort, model, role=None)
+            else:
+                provider = args.provider or providers.role_config(factory.store, role)['provider']
+                providers.select(factory.store, provider, args.effort, model, role=role)
+        return {'roles': providers.role_preferences(factory.store)}
     if args.interval <= 0:
         raise FactoryError('--interval doit être positif')
     while True:

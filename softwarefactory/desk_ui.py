@@ -29,6 +29,14 @@ STYLE = Style.from_dict(
 
 
 QUEUE_STATES = {'queued': 'en file', 'working': 'en cours', 'blocked': 'à revoir', 'merged': 'fusionnée'}
+DEFAULT_MODEL = ''
+CUSTOM_MODEL = '__custom__'
+SETTINGS_BACK = {
+    'settings-provider': 'settings',
+    'settings-model': 'settings-provider',
+    'settings-model-input': 'settings-model',
+    'settings-effort': 'settings-model',
+}
 
 
 class Workspace:
@@ -46,13 +54,19 @@ class Workspace:
         self.transcript = TextArea(read_only=True, focusable=True, scrollbar=True, wrap_lines=True)
         self.view = None
         self.refresh_now = asyncio.Event()
-        self.provider, self.efforts = providers.preferences(desk.store)
+        self.model_cache = {}
+        self.loading_models = set()
+        self.settings_role = 'coordinator'
+        self.settings_provider = 'codex'
+        self.settings_model = None
+        self.model_input = None
+        self._reload_preferences()
         self.keys = KeyBindings()
         self.keys.add('tab')(focus_next)
         self.keys.add('s-tab')(focus_previous)
         self.keys.add('c-c', eager=True)(lambda e: self.app.exit() if self.page == 'chat' else self.show('chat'))
         self.keys.add('escape', filter=Condition(lambda: self.page != 'chat'))(
-            lambda e: self.show('settings' if self.page == 'effort' else 'chat')
+            lambda e: self.show(SETTINGS_BACK.get(self.page, 'chat'))
         )
         self.keys.add('c-s')(lambda e: self.send() if self.page == 'chat' else self.apply_choice())
         message_keys(self.keys, self.editor, self.send)
@@ -66,7 +80,7 @@ class Workspace:
         body = HSplit(
             [
                 Label(
-                    lambda: f'SoftwareFactory  /  {desk.project}  ·  {providers.LABELS[self.provider]}',
+                    lambda: f'SoftwareFactory  /  {desk.project}  ·  {providers.header_summary(self.roles)}',
                     style='class:brand',
                 ),
                 self.buttons(
@@ -105,6 +119,60 @@ class Workspace:
         return VSplit(
             [Button(text, handler=callback, width=len(text) + 4) for text, callback in actions] + [Window()]
         )
+
+    def _reload_preferences(self):
+        self.provider, self.efforts = providers.preferences(self.desk.store)
+        self.provider_models = providers.provider_models(self.desk.store)
+        self.roles = providers.role_preferences(self.desk.store)
+
+    def _role_title(self):
+        return 'Tous les rôles' if self.settings_role == 'all' else providers.ROLE_LABELS[self.settings_role]
+
+    def _target_role_config(self, provider):
+        key = 'coordinator' if self.settings_role == 'all' else self.settings_role
+        cfg = self.roles[key]
+        if cfg['provider'] == provider:
+            return cfg['effort'], cfg['model']
+        return self.efforts[provider], self.provider_models[provider]
+
+    def _model_values(self, provider, current_model):
+        values = [(DEFAULT_MODEL, 'Modèle par défaut'), (CUSTOM_MODEL, 'Modèle personnalisé…')]
+        discovered = self.model_cache.get(provider)
+        if discovered is None:
+            if provider == 'agy':
+                discovered = []
+            else:
+                discovered = providers.available_models(provider)
+                self.model_cache[provider] = discovered
+        seen = {DEFAULT_MODEL, CUSTOM_MODEL}
+        if current_model and all(model_id != current_model for model_id, _ in discovered):
+            values.append((current_model, f'{current_model} (actuel)'))
+            seen.add(current_model)
+        for model_id, label in discovered:
+            if model_id not in seen:
+                text = f'{label} · {model_id}' if label != model_id else model_id
+                values.append((model_id, text))
+                seen.add(model_id)
+        return values
+
+    def _accept_model_input(self, _buffer):
+        self.apply_choice()
+        return True
+
+    async def load_models(self, provider):
+        self.loading_models.add(provider)
+        try:
+            models = await asyncio.to_thread(providers.available_models, provider)
+        except Exception:
+            models = []
+        finally:
+            self.loading_models.discard(provider)
+        self.model_cache[provider] = models
+        if self.page == 'settings-model' and self.settings_provider == provider:
+            selected = self.choice.current_value if self.choice else DEFAULT_MODEL
+            self.show('settings-model', selected=selected)
+            self.notice = ''
+            self.app.invalidate()
 
     def show(self, page, focus=True, selected=None):
         self.page, self.choice, self.notice = page, None, ''
@@ -163,15 +231,65 @@ class Workspace:
                 HSplit([self.name, self.buttons([('Valider', self.apply_choice)]), Window()]), title='Projet'
             )
             target = self.name
+        elif page == 'settings-model-input':
+            _, current_model = self._target_role_config(self.settings_provider)
+            self.model_input = TextArea(
+                text=current_model or '', multiline=False, accept_handler=self._accept_model_input
+            )
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label('Identifiant exact du modèle (vide = modèle par défaut)'),
+                        self.model_input,
+                        self.buttons([('Valider', self.apply_choice)]),
+                        Window(),
+                    ]
+                ),
+                title=f'Modèle personnalisé · {self._role_title()} · {providers.LABELS[self.settings_provider]}',
+            )
+            target = self.model_input
         else:
             if page == 'settings':
-                self.provider, self.efforts = providers.preferences(self.desk.store)
-                values = [(name, f'{label} · {self.efforts[name]}') for name, label in providers.LABELS.items()]
-                current, title = self.provider, 'Moteur des prochaines demandes'
-            elif page == 'effort':
+                self._reload_preferences()
+                values = [
+                    (role, f'{providers.ROLE_LABELS[role]} · {providers.format_config(self.roles[role])}')
+                    for role in providers.ROLES
+                ]
+                values.append(('all', 'Tous les rôles · appliquer un réglage commun'))
+                current = selected if selected is not None else self.settings_role
+                title = 'Réglages des agents'
+            elif page == 'settings-provider':
+                self._reload_preferences()
+                cfg = self.roles['coordinator' if self.settings_role == 'all' else self.settings_role]
+                values = []
+                for name, label in providers.LABELS.items():
+                    effort, model = self._target_role_config(name)
+                    suffix = f' · {model}' if model else ''
+                    values.append((name, f'{label} · {effort}{suffix}'))
+                current, title = cfg['provider'], f'Moteur · {self._role_title()}'
+            elif page == 'settings-model':
                 name = self.settings_provider
+                _, current_model = self._target_role_config(name)
+                values = self._model_values(name, current_model)
+                valid = {item[0] for item in values}
+                if selected is not None and selected in valid:
+                    current = selected
+                elif current_model and current_model in valid:
+                    current = current_model
+                else:
+                    current = DEFAULT_MODEL
+                title = f'Modèle · {self._role_title()} · {providers.LABELS[name]}'
+                if name == 'agy' and name not in self.model_cache:
+                    self.notice = 'Chargement des modèles Antigravity…'
+                    if name not in self.loading_models and getattr(self, 'app', None) and self.app.is_running:
+                        self.app.create_background_task(self.load_models(name))
+            elif page == 'settings-effort':
+                name = self.settings_provider
+                current_effort, _ = self._target_role_config(name)
                 values = [(level, level) for level in providers.EFFORTS[name]]
-                current, title = self.efforts[name], f'Effort de raisonnement · {providers.LABELS[name]}'
+                model_label = self.settings_model or 'défaut'
+                current = current_effort
+                title = f'Effort · {self._role_title()} · {providers.LABELS[name]} · {model_label}'
             elif page == 'projects':
                 values = [(p, p) for p in self.desk.projects]
                 current, title = self.desk.project, 'Projet'
@@ -188,7 +306,12 @@ class Workspace:
                 current, title = selected, 'Pull requests'
             self.choice = RadioList(values or [(None, 'Aucun élément')], default=current, select_on_focus=True)
             target = self.choice
-            controls = [('Enregistrer' if page == 'effort' else 'Choisir', self.apply_choice)]
+            if page == 'settings':
+                controls = [('Configurer', self.apply_choice), ('Retour', lambda: self.show('chat'))]
+            elif page == 'settings-effort':
+                controls = [('Enregistrer', self.apply_choice)]
+            else:
+                controls = [('Choisir', self.apply_choice)]
             sections = [self.choice]
             if page == 'prs':
                 controls = [
@@ -237,13 +360,40 @@ class Workspace:
     def apply_choice(self):
         value = self.choice.current_value if self.choice else None
         if self.page == 'settings':
-            self.settings_provider = value
-            self.show('effort')
+            self.settings_role = value
+            self.show('settings-provider')
             return
-        elif self.page == 'effort':
-            providers.select(self.desk.store, self.settings_provider, value)
-            self.provider = self.settings_provider
-            self.efforts[self.provider] = value
+        elif self.page == 'settings-provider':
+            self.settings_provider = value
+            self.show('settings-model')
+            return
+        elif self.page == 'settings-model':
+            if value == CUSTOM_MODEL:
+                self.show('settings-model-input')
+                return
+            self.settings_model = None if value == DEFAULT_MODEL else value
+            self.show('settings-effort')
+            return
+        elif self.page == 'settings-model-input':
+            try:
+                self.settings_model = providers.normalize_model(self.model_input.text)
+            except FactoryError as exc:
+                self.notice = str(exc)
+                return
+            self.show('settings-effort')
+            return
+        elif self.page == 'settings-effort':
+            role = None if self.settings_role == 'all' else self.settings_role
+            providers.select(self.desk.store, self.settings_provider, value, self.settings_model, role=role)
+            self._reload_preferences()
+            summary = providers.format_config(
+                {'provider': self.settings_provider, 'effort': value, 'model': self.settings_model}
+            )
+            saved_notice = f'Enregistré · {self._role_title()} · {summary}'
+            self.update()
+            self.show('settings', selected=self.settings_role)
+            self.notice = saved_notice
+            return
         elif self.page == 'projects':
             self.desk.choose(value)
         elif self.page == 'project-name':

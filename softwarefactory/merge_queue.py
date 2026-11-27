@@ -17,7 +17,7 @@ def entries(store, slug):
         ]
 
 
-def enqueue(store, slug, prs, mode, provider, project, *, effort='high'):
+def enqueue(store, slug, prs, mode, provider, project, *, effort='high', model=None):
     if mode not in ('direct', 'agent') or not prs or any(pr['base'] != 'dev' for pr in prs):
         raise FactoryError('La fusion depuis SoftwareFactory cible dev.')
     slug = slug.casefold()
@@ -29,11 +29,12 @@ def enqueue(store, slug, prs, mode, provider, project, *, effort='high'):
             ).fetchone()
             if row and row['state'] != 'blocked':
                 continue
-            values = (slug, pr['number'], pr['title'], pr['head'], mode, provider, project, effort)
+            values = (slug, pr['number'], pr['title'], pr['head'], mode, provider, project, effort, model or '')
             db.execute(
-                """INSERT INTO merge_queue(slug,number,title,head,mode,provider,project,effort) VALUES(?,?,?,?,?,?,?,?)
+                """INSERT INTO merge_queue(slug,number,title,head,mode,provider,project,effort,model) VALUES(?,?,?,?,?,?,?,?,?)
                           ON CONFLICT(slug,number) DO UPDATE SET head=excluded.head, mode=excluded.mode,
-                          title=excluded.title, provider=excluded.provider, effort=excluded.effort, project=excluded.project, state='queued', detail=''""",
+                          title=excluded.title, provider=excluded.provider, effort=excluded.effort,
+                          model=excluded.model, project=excluded.project, state='queued', detail=''""",
                 values,
             )
 

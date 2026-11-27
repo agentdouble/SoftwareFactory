@@ -45,8 +45,8 @@ class Factory:
             self.store.check_available(project)
         development_base(root)
         profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
-                       attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected), model=model,
-                       model_provider=providers.current(self.store))
+                       attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected),
+                       model=providers.normalize_model(model), model_provider=providers.current(self.store))
         if timeout is not None:
             profile['timeout_explicit'] = True
         self.store.register(project, dict(profile, proof_version=1, github_origin=origin(root)[1]), replace=replace)
@@ -300,7 +300,7 @@ class Factory:
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
         inspection = 'Inspect git diff and actual code.'
-        if profile.get('provider') == 'agy' and self.agent is None:
+        if providers.for_role(profile, 'reviewer')['provider'] == 'agy' and self.agent is None:
             patch, measured = agy.review_evidence(folder / 'reviewer', bare, job['base'], sha, measured)
             inspection = f'Read the controller-generated git diff at {patch}, the proof logs and the actual code using the file viewer.'
         prompt = (
@@ -374,9 +374,10 @@ class Factory:
             self.store.record(job, 'agent_spawned', json.dumps({**identity, 'pid': pid}))
 
         try:
-            args = (role, prompt, tree, output, deadline, lock_fd, model)
             profile = self.store.job(job)['profile']
-            agent = self.agent if self.agent is not None else providers.adapter(profile)
+            config = providers.for_role(profile, role)
+            args = (role, prompt, tree, output, deadline, lock_fd, config['model'])
+            agent = self.agent if self.agent is not None else providers.adapter(profile, role)
             if type(agent) in providers.ADAPTERS.values():
                 if role in ('coordinator', 'worker'):
                     policy = profile.get('design', {})

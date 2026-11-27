@@ -61,8 +61,11 @@ class Store:
                 );
             """)
             db.execute('BEGIN IMMEDIATE')
-            if 'effort' not in {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}:
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}
+            if 'effort' not in columns:
                 db.execute("ALTER TABLE merge_queue ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'")
+            if 'model' not in columns:
+                db.execute("ALTER TABLE merge_queue ADD COLUMN model TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def connection(self):
@@ -115,14 +118,31 @@ class Store:
                     raise FactoryError('cet identifiant source désigne déjà une demande différente')
                 return existing['job']
             encoded = json.dumps(profile)
-            legacy = encoded
-            if case_key and profile.get('effort') == 'high':
-                legacy = json.dumps({key: value for key, value in profile.items() if key != 'effort'})
-            related = db.execute("""
+            candidates = [encoded]
+            if case_key:
+                roles = profile.get('roles')
+                uniform = isinstance(roles, dict) and all(
+                    roles.get(role) == {
+                        'provider': profile.get('provider', 'codex'),
+                        'effort': profile.get('effort', 'high'),
+                        'model': profile.get('model'),
+                    }
+                    for role in ('coordinator', 'worker', 'reviewer')
+                )
+                if uniform:
+                    candidates.append(json.dumps({key: value for key, value in profile.items() if key != 'roles'}))
+                if profile.get('effort') == 'high':
+                    candidates.append(json.dumps({key: value for key, value in profile.items() if key != 'effort'}))
+                    if uniform:
+                        candidates.append(
+                            json.dumps({key: value for key, value in profile.items() if key not in ('effort', 'roles')})
+                        )
+            placeholders = ','.join('?' for _ in candidates)
+            related = db.execute(f"""
                 SELECT j.id FROM signals s JOIN jobs j ON s.job=j.id
-                WHERE s.project=? AND s.case_key=? AND j.base=? AND j.profile IN (?,?) AND j.state='queued'
+                WHERE s.project=? AND s.case_key=? AND j.base=? AND j.profile IN ({placeholders}) AND j.state='queued'
                 ORDER BY j.rowid LIMIT 1
-            """, (project, case_key, base, encoded, legacy)).fetchone() if case_key else None
+            """, (project, case_key, base, *candidates)).fetchone() if case_key else None
             job = related['id'] if related else uuid.uuid4().hex
             if not related:
                 db.execute('INSERT INTO jobs(id,project,source,request,profile,base) VALUES (?,?,?,?,?,?)',

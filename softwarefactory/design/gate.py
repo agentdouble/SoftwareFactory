@@ -3,7 +3,7 @@ from pathlib import Path
 
 from playwright.sync_api import Error as BrowserError
 
-from ..providers import adapter
+from ..providers import adapter, for_role
 from ..project_memory import repository
 from ..process import git
 from ..storage import FactoryError
@@ -31,8 +31,10 @@ def inspect(store, job, bare, sha, folder, deadline, lock_fd, stage, reviewer=No
                 output = folder / ('review-' + view['id'])
                 if reviewer:
                     return reviewer(prompt, images, checkout, output)
-                return adapter(job['profile']).invoke('design-reviewer', prompt, checkout, output, deadline, lock_fd,
-                                      job['profile'].get('model'), images=images)
+                config = for_role(job['profile'], 'design-reviewer')
+                return adapter(job['profile'], 'design-reviewer').invoke(
+                    'design-reviewer', prompt, checkout, output, deadline, lock_fd, config['model'], images=images
+                )
             decisions = {key: value['choice'] for key, value in decisions_for(store, job, view).items()}
             errors, questions, reviewed = evaluate_view(view, pages, policy, decisions, review)
             report['errors'].extend(view['id'] + ' · ' + error for error in errors)

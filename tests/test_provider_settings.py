@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -9,6 +11,7 @@ from softwarefactory import Factory, FactoryError, providers
 from softwarefactory.agents import Codex
 from softwarefactory.agy import Agy, review_evidence
 from softwarefactory.claude import Claude
+from softwarefactory.cli import dispatch, parser
 from softwarefactory.process import git
 
 
@@ -174,3 +177,194 @@ class ProviderTest(unittest.TestCase):
 
         with patch('softwarefactory.claude.execute', side_effect=failure), self.assertRaises(FactoryError):
             Claude().invoke('worker', 'action', self.repo, self.root / 'out', time.monotonic() + 4, 1, None)
+
+    def test_per_role_settings_are_pinned_and_override_project_model_only_when_set(self):
+        store = self.factory.store
+        self.factory.register('app', self.repo, model='gpt-project')
+        providers.select(store, 'claude', 'medium', None, role='worker')
+        providers.select(store, 'agy', 'max', 'gemini-4-neon-high', role='reviewer')
+        job = self.factory.submit('app', 'Séparer les rôles', 'roles-1', 'case-roles')
+        same = self.factory.submit('app', 'Même réglage', 'roles-2', 'case-roles')
+        self.assertEqual(job, same)
+        providers.select(store, 'codex', 'high', 'gpt-other', role='reviewer')
+        other = self.factory.submit('app', 'Autre reviewer', 'roles-3', 'case-roles')
+        self.assertNotEqual(job, other)
+
+        pinned = store.job(job)['profile']
+        self.assertEqual(
+            {'provider': 'codex', 'effort': 'high', 'model': 'gpt-project'},
+            providers.for_role(pinned, 'coordinator'),
+        )
+        self.assertEqual(
+            {'provider': 'codex', 'effort': 'high', 'model': 'gpt-project'},
+            providers.for_role(pinned, 'conversation'),
+        )
+        self.assertEqual(
+            {'provider': 'claude', 'effort': 'medium', 'model': None},
+            providers.for_role(pinned, 'worker'),
+        )
+        for review_role in ('reviewer', 'design-reviewer', 'merge-reviewer', 'diagnostician', 'screenshot-locator'):
+            self.assertEqual(
+                {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
+                providers.for_role(pinned, review_role),
+            )
+        self.assertIsInstance(providers.adapter(pinned, 'coordinator'), Codex)
+        self.assertIsInstance(providers.adapter(pinned, 'worker'), Claude)
+        self.assertIsInstance(providers.adapter(pinned, 'reviewer'), Agy)
+        self.assertEqual('max', providers.adapter(pinned, 'reviewer').effort)
+
+    def test_per_role_provider_model_and_effort_route_real_pipeline(self):
+        (self.repo / 'label.txt').write_text('rouge\n')
+        git(self.repo, 'add', 'label.txt')
+        git(
+            self.repo,
+            '-c',
+            'user.name=Test',
+            '-c',
+            'user.email=test@example.invalid',
+            'commit',
+            '-m',
+            'label',
+        )
+        self.factory.register('app', self.repo, [[sys.executable, '-c', 'assert True']])
+        store = self.factory.store
+        providers.select(store, 'codex', 'xhigh', 'gpt-coord', role='coordinator')
+        providers.select(store, 'claude', 'medium', 'sonnet', role='worker')
+        providers.select(store, 'agy', 'max', 'gemini-4-neon-high', role='reviewer')
+
+        calls = []
+
+        def codex_exec(command, cwd, log, *args, **kwargs):
+            calls.append(('codex', command))
+            plan = {
+                'question': '',
+                'criteria': ['Le libellé devient bleu'],
+                'tasks': [{
+                    'id': 'label',
+                    'instructions': 'Changer rouge en bleu',
+                    'files': ['label.txt'],
+                    'depends_on': [],
+                    'visual': False,
+                }],
+                'proofs': [{
+                    'id': 'label-bleu',
+                    'criterion': 'Le libellé devient bleu',
+                    'owner': 'label',
+                    'command': [sys.executable, '-c',
+                                "from pathlib import Path; print('SFACTORY_OBSERVED', Path('label.txt').read_text().strip())"],
+                    'test_files': [],
+                    'steps': ['Lire label.txt'],
+                    'expected': 'bleu',
+                    'baseline': 'rouge',
+                }],
+                'recreated_journeys': [],
+                'checks': [],
+            }
+            (log.parent / 'message.txt').write_text(json.dumps(plan))
+
+        def claude_exec(command, cwd, log, *args, **kwargs):
+            calls.append(('claude', command))
+            (cwd / 'label.txt').write_text('bleu\n')
+            log.write_text(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}) + '\n')
+
+        def agy_exec(command, cwd, log, *args, **kwargs):
+            calls.append(('agy', command))
+            evidence_dir = Path(command[command.index('--add-dir') + 1])
+            self.assertIn('+bleu', (evidence_dir / 'changes.patch').read_text())
+            review = {'results': [{'criterion': 'Le libellé devient bleu', 'passed': True, 'evidence': 'Diff vérifié'}]}
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': review}}) + '\n')
+
+        job = self.factory.submit('app', 'Passer le libellé en bleu', 'pipeline-roles')
+        with (
+            patch('softwarefactory.agents.execute', side_effect=codex_exec),
+            patch('softwarefactory.claude.execute', side_effect=claude_exec),
+            patch('softwarefactory.agy.execute', side_effect=agy_exec),
+        ):
+            result = self.factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(['codex', 'claude', 'agy'], [engine for engine, _ in calls])
+        coord_cmd, worker_cmd, review_cmd = [cmd for _, cmd in calls]
+        self.assertEqual('model_reasoning_effort="xhigh"', coord_cmd[coord_cmd.index('-c') + 1])
+        self.assertEqual('gpt-coord', coord_cmd[coord_cmd.index('--model') + 1])
+        self.assertEqual('medium', worker_cmd[worker_cmd.index('--effort') + 1])
+        self.assertEqual('sonnet', worker_cmd[worker_cmd.index('--model') + 1])
+        self.assertEqual('max', review_cmd[review_cmd.index('--effort') + 1])
+        self.assertEqual('gemini-4-neon-high', review_cmd[review_cmd.index('--model') + 1])
+
+    def test_cli_settings_reads_updates_resets_and_lists_models(self):
+        cli_parser = parser()
+        initial = dispatch(self.factory, cli_parser.parse_args(['settings']))
+        self.assertEqual('codex', initial['roles']['reviewer']['provider'])
+
+        updated = dispatch(
+            self.factory,
+            cli_parser.parse_args(['settings', '--role', 'reviewer', '--provider', 'claude', '--model', 'opus', '--effort', 'max']),
+        )
+        self.assertEqual(
+            {'provider': 'claude', 'effort': 'max', 'model': 'opus'},
+            updated['roles']['reviewer'],
+        )
+        self.assertEqual('codex', updated['roles']['worker']['provider'])
+
+        worker_only = dispatch(
+            self.factory,
+            cli_parser.parse_args(['settings', '--role', 'worker', '--model', 'gpt-6.2-sol']),
+        )
+        self.assertEqual(
+            {'provider': 'codex', 'effort': 'high', 'model': 'gpt-6.2-sol'},
+            worker_only['roles']['worker'],
+        )
+        self.assertEqual('opus', worker_only['roles']['reviewer']['model'])
+
+        reset = dispatch(
+            self.factory,
+            cli_parser.parse_args(['settings', '--role', 'reviewer', '--default-model']),
+        )
+        self.assertEqual(
+            {'provider': 'claude', 'effort': 'max', 'model': None},
+            reset['roles']['reviewer'],
+        )
+
+        with patch('softwarefactory.providers.available_models', return_value=[('opus', 'Opus'), ('sonnet', 'Sonnet')]):
+            listed = dispatch(self.factory, cli_parser.parse_args(['settings', '--list-models', 'claude']))
+        self.assertEqual(
+            {'models': {'claude': [{'id': 'opus', 'label': 'Opus'}, {'id': 'sonnet', 'label': 'Sonnet'}]}},
+            listed,
+        )
+
+        for bad in ('-injected', 'bad model', 'line\nbreak'):
+            with self.assertRaises(FactoryError):
+                providers.select(self.factory.store, 'codex', 'high', bad, role='worker')
+        with self.assertRaises(FactoryError):
+            dispatch(self.factory, cli_parser.parse_args(['settings', '--list-models', 'claude', '--provider', 'codex']))
+
+    def test_available_models_parses_codex_claude_and_agy(self):
+        fake_home = self.root / 'home'
+        (fake_home / '.codex').mkdir(parents=True)
+        (fake_home / '.claude').mkdir(parents=True)
+        (fake_home / '.codex' / 'models_cache.json').write_text(json.dumps({
+            'models': [
+                {'slug': 'gpt-6.2-sol', 'display_name': 'GPT-6.2-Sol', 'visibility': 'list'},
+                {'slug': 'hidden-model', 'display_name': 'Hidden', 'visibility': 'hide'},
+            ]
+        }))
+        (fake_home / '.claude' / 'settings.json').write_text(json.dumps({'model': 'claude-opus-custom'}))
+        agy_out = subprocess.CompletedProcess(
+            ['agy', 'models'], 0,
+            stdout='gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n',
+            stderr='Fetching available models...\n',
+        )
+        with patch('softwarefactory.providers.Path.home', return_value=fake_home):
+            self.assertEqual([('gpt-6.2-sol', 'GPT-6.2-Sol')], providers.available_models('codex'))
+            self.assertEqual(
+                [('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'), ('claude-opus-custom', 'claude-opus-custom')],
+                providers.available_models('claude'),
+            )
+        with patch('softwarefactory.providers.subprocess.run', return_value=agy_out):
+            self.assertEqual(
+                [('gemini-4-neon-high', 'Gemini 4 Neon (High)'), ('claude-opus-5-5-high', 'Claude Opus 5.5 (High)')],
+                providers.available_models('agy'),
+            )
+        with patch('softwarefactory.providers.subprocess.run', side_effect=OSError('missing')):
+            self.assertEqual([], providers.available_models('agy'))

@@ -77,6 +77,10 @@ def dispatch(factory, args):
             job['id'] = source['id']
             profile.update(provider=source['profile'].get('provider', 'codex'), model=source['profile'].get('model'),
                            effort=source['profile'].get('effort', 'high'))
+            if 'roles' in source['profile']:
+                profile['roles'] = source['profile']['roles']
+            else:
+                profile.pop('roles', None)
         sha = git(repo, 'rev-parse', '--verify', '--end-of-options', sha + '^{commit}')
         folder = store.home / 'design' / 'runs' / uuid.uuid4().hex
         folder.mkdir(parents=True)

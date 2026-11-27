@@ -158,10 +158,38 @@ class MergeInboxTest(unittest.TestCase):
         self.queue(1, 'agent')
         with self.store.connection() as db:
             db.execute('ALTER TABLE merge_queue DROP COLUMN effort')
+            db.execute('ALTER TABLE merge_queue DROP COLUMN model')
         providers.select(self.store, 'claude', 'max')
         store = Factory(self.store.home).store
         row, = merge_queue.entries(store, self.slug)
-        self.assertEqual((1, 'queued', 'claude', 'high'), (row['number'], row['state'], row['provider'], row['effort']))
+        self.assertEqual(
+            (1, 'queued', 'claude', 'high', ''),
+            (row['number'], row['state'], row['provider'], row['effort'], row['model']),
+        )
+
+    def test_merge_agent_uses_reviewer_role_provider_effort_and_model(self):
+        from softwarefactory.desk_state import Desk
+
+        providers.select(self.store, 'codex', 'low', 'gpt-coord', role='coordinator')
+        providers.select(self.store, 'agy', 'max', 'gemini-4-neon-xhigh', role='reviewer')
+        desk = Desk(self.factory, self.repo.resolve())
+        desk.slug = self.slug
+        with patch('softwarefactory.desk_tasks.launch'):
+            desk.enqueue([pull_inbox.card(self.pulls[1])], 'agent')
+        providers.select(self.store, 'claude', 'low', 'haiku', role='reviewer')
+
+        seen = []
+
+        class Reviewer:
+            def invoke(self, role, prompt, tree, out, deadline, fd, model):
+                seen.append((role, model))
+                return dict(approve=True, reason='OK', checks=[['true']])
+
+        with patch('softwarefactory.pull_inbox.providers.adapter', return_value=Reviewer()) as adapter:
+            self.drain()
+            profile = adapter.call_args.args[0]
+        self.assertEqual(('agy', 'max', 'gemini-4-neon-xhigh'), (profile['provider'], profile['effort'], profile['model']))
+        self.assertEqual([('merge-reviewer', 'gemini-4-neon-xhigh')], seen)
 
     def test_candidate_pr_updates_its_request_only(self):
         self.factory.register('shop', self.repo, [['true']])

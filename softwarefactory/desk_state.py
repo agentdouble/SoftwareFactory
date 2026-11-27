@@ -66,8 +66,17 @@ class Desk:
             desk_tasks.launch(self.store, 'run', self.job)
 
     def enqueue(self, prs, mode):
-        provider, efforts = providers.preferences(self.store)
-        merge_queue.enqueue(self.store, self.slug, prs, mode, provider, self.project, effort=efforts[provider])
+        reviewer = providers.role_config(self.store, 'reviewer')
+        merge_queue.enqueue(
+            self.store,
+            self.slug,
+            prs,
+            mode,
+            reviewer['provider'],
+            self.project,
+            effort=reviewer['effort'],
+            model=reviewer['model'],
+        )
         self.queue = merge_queue.entries(self.store, self.slug)
         desk_tasks.launch(self.store, 'merge', self.repo, self.slug)
 

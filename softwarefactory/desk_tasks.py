@@ -68,14 +68,15 @@ def discuss(store, key):
                     git(tree, 'init', '--quiet')
                     git(tree, 'fetch', '--no-tags', source, sha)
                     git(tree, 'checkout', '--detach', sha)
-                    response = providers.adapter(profile).invoke(
+                    config = providers.for_role(profile, 'conversation')
+                    response = providers.adapter(profile, 'conversation').invoke(
                         'conversation',
                         prompt,
                         tree,
                         root / f"chat-{event['seq']}",
                         deadline_for(profile),
                         lock.fileno(),
-                        profile.get('model'),
+                        config['model'],
                     )
             except Exception as exc:
                 response = f'Réponse indisponible · {exc}'
