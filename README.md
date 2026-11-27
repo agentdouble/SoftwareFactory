@@ -27,6 +27,8 @@ Le tableau navigateur reste accessible avec `sfactory watch --web`, sur `127.0.0
 
 Pour publier les PR de tâche, connecter `origin` au dépôt GitHub, y pousser la branche de départ et authentifier Git ainsi que `gh` avec les droits de publication. Le terminal affiche les liens et les erreurs de publication. `sfactory status ID` les conserve dans `task_prs`. Après avoir rétabli l’accès, `sfactory run ID` reprend les publications en attente, y compris pour une demande terminée. Une correction ultérieure de la même tâche met à jour sa branche et sa PR.
 
+Si `main` est la branche cible, deux workers indépendants ouvrent chacun une PR draft vers `main`. Si un troisième worker modifie un fichier introduit par le premier, sa PR peut prendre la branche du premier comme base. Pour connaître la base réelle de chaque PR de tâche, lire le champ `base_ref` de son entrée dans `task_prs`, dans la sortie de `sfactory status ID`.
+
 ## Brancher un projet
 
 ```sh
