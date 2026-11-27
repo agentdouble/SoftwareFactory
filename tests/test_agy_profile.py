@@ -38,6 +38,16 @@ class AgyProfileTest(unittest.TestCase):
         self.assertTrue((self.main / '.gemini' / 'antigravity-cli' / 'conversations' / 'c2.pb').exists())
         self.assertEqual(home, agy_profile.prepare())
 
+    def test_profile_exposes_shared_tools_and_config_from_main_home(self):
+        (self.main / '.config' / 'work-environment').mkdir(parents=True)
+        (self.main / '.config' / 'work-environment' / 'config.json').write_text('{}')
+        (self.main / '.local' / 'bin').mkdir(parents=True)
+        (self.main / '.local' / 'bin' / 'work-sync').write_text('#!/bin/sh')
+        home = agy_profile.prepare()
+        self.assertEqual('{}', (home / '.config' / 'work-environment' / 'config.json').read_text())
+        self.assertTrue((home / '.local' / 'bin' / 'work-sync').exists())
+        self.assertFalse((home / '.config' / 'gh').exists())
+
     def test_profile_copies_agy_permissions_and_keeps_its_model(self):
         data = self.main / '.gemini' / 'antigravity-cli'
         (data / 'settings.json').write_text(json.dumps({

@@ -23,6 +23,11 @@ SHARED_DATA = (
 )
 SHARED_GEMINI = ('GEMINI.md',)
 SHARED_CONFIG = ('config.json', 'mcp_config.json', 'skills.json', 'projects')
+SHARED_HOME = (
+    '.gitconfig', '.ssh', '.zshrc', '.zprofile', '.zshenv',
+    '.work-environment', '.local/bin',
+    '.config/work-environment', '.config/gh', '.config/git', '.config/uv',
+)
 PERMISSION_KEYS = ('permissions', 'toolPermission', 'allowNonWorkspaceAccess')
 
 
@@ -92,7 +97,7 @@ def prepare(home=None, main=None):
         if (source / 'config' / name).exists():
             _link(source / 'config' / name, target / 'config' / name)
     sync_permissions(data / 'settings.json', target / 'antigravity-cli' / 'settings.json')
-    for name in ('.gitconfig', '.ssh'):
+    for name in SHARED_HOME:
         if (main / name).exists():
             _link(main / name, home / name)
     return home
