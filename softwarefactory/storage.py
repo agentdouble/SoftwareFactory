@@ -59,6 +59,12 @@ class Store:
                     state TEXT NOT NULL DEFAULT 'pending', url TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
                     UNIQUE(job,task,source)
                 );
+                CREATE TABLE IF NOT EXISTS kanban_links(
+                    job TEXT PRIMARY KEY, ticket_id TEXT UNIQUE NOT NULL, origin TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS kanban_errors(
+                    ticket_id TEXT PRIMARY KEY, project_path TEXT NOT NULL
+                );
             """)
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}
@@ -150,7 +156,11 @@ class Store:
             db.execute('INSERT INTO signals VALUES (?,?,?,?,?)', (project, source, request, case_key, job))
             db.execute('INSERT INTO events(job,kind,detail) VALUES (?,?,?)',
                        (job, 'signal_attached' if related else 'queued', source))
-            return job
+        if not related and not str(source).startswith('mimpli:'):
+            from . import kanban
+
+            kanban.notify_job(self, job, kind='queued', create_if_missing=True)
+        return job
 
     def signals(self, job):
         with self.connection() as db:
@@ -184,6 +194,9 @@ class Store:
                 fields = ','.join(f'{key}=?' for key in changes)
                 db.execute(f'UPDATE jobs SET {fields} WHERE id=?', (*changes.values(), job))
             db.execute('INSERT INTO events(job,kind,detail) VALUES (?,?,?)', (job, kind, detail))
+        from . import kanban
+
+        kanban.notify_job(self, job, kind=kind, state_changed='state' in changes)
 
     def finish_worker(self, job, task, wave, source, changed):
         with self.connection() as db:
@@ -192,6 +205,9 @@ class Store:
                            (job, task, wave, source))
             detail = json.dumps([task, source, sorted(changed)])
             db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'worker_finished',?)", (job, detail))
+        from . import kanban
+
+        kanban.notify_job(self, job, kind='worker_finished')
 
     def task_prs(self, job):
         with self.connection() as db:

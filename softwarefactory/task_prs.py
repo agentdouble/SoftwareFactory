@@ -119,11 +119,16 @@ def publish(store, job, bare, row, previous, url, slug):
 
 
 def outcome(store, job, row, state, url='', error=''):
+    changed = (row['state'], row['url'], row['error']) != (state, url, error)
     with store.connection() as db:
         db.execute('UPDATE task_outputs SET state=?,url=?,error=? WHERE seq=?', (state, url, error, row['seq']))
-        if (row['state'], row['url'], row['error']) != (state, url, error):
+        if changed:
             detail = json.dumps(dict(task=row['task'], state=state, url=url, error=error))
             db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'task_pr',?)", (job, detail))
+    if changed:
+        from . import kanban
+
+        kanban.notify_job(store, job, kind='task_pr')
 
 
 def publish_pending(store, job_id, task=None):

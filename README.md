@@ -61,6 +61,16 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `verify-pr ID [--task TÂCHE]` | Rejoue les vérifications sur la version de fusion que GitHub prépare actuellement. Retourne un code d’échec si une PR est en échec ou si la vérification reste sans conclusion. |
 | `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
 | `pr ID` | Pousse la branche approuvée et ouvre une PR draft sur GitHub avec `gh`. Une nouvelle invocation retrouve la PR ou enregistre sa fusion si elle a eu lieu. |
+| `kanban install [--file CHEMIN] [--max-parallel N]` | Active la synchro bidirectionnelle avec le Kanban intégré de Mimpli et installe le LaunchAgent macOS (`WatchPaths`). |
+| `kanban status` / `kanban sync` / `kanban watch` | Consulte l’état du pont Kanban, exécute un passage ou surveille `kanban.json` au premier plan. |
+| `kanban uninstall` | Retire le LaunchAgent et désactive la synchro (`--keep-sync` conserve la synchro `sf → Kanban`). |
+
+## Brancher au Kanban intégré de Mimpli
+
+`sf kanban install` relie bidirectionnellement SoftwareFactory au fichier `~/.local/state/mimpli/kanban.json` surveillé en direct par Mimpli :
+
+- **Mimpli → `sf`** : un LaunchAgent macOS (`com.agentdouble.softwarefactory-kanban`) utilise `WatchPaths` (avec `AbandonProcessGroup` pour laisser les workers détachés vivre après le passage). Chaque nouvelle carte `Todo` liée à un projet Git enregistre le projet si besoin, soumet la demande (`source="mimpli:<uuid>"`) et lance l’exécution dans la limite `--max-parallel` (2 par défaut). Glisser une carte en échec ou interrompue dans `Todo` la relance via `resume`.
+- **`sf` → Mimpli** : chaque nouvelle demande créée dans `sf` (terminal ou CLI) crée aussi sa carte dans Mimpli, et toutes les cartes liées se mettent à jour en direct (`In Progress`, étape active, puces de PR cliquables, `Review` une fois vérifié, mise en évidence `Attention` en cas de question ou d’échec, `Done` après fusion via `/merge-agent`).
 
 Pickagent peut appeler `import-orch` puis `run` avec l’identifiant retourné ou laisser `work` consommer la file. Le branchement aux boards et la politique de fusion appartiennent à chaque projet.
 

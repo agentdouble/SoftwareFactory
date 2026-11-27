@@ -124,6 +124,7 @@ def validate(pr, item):
 
 
 def merged_notice(store, pr, sha, reason=''):
+    merged_jobs = []
     with store.connection() as db:
         for row in db.execute(
             """UPDATE jobs SET state='merged' WHERE state='pr_opened' AND candidate=?
@@ -131,6 +132,12 @@ def merged_notice(store, pr, sha, reason=''):
             (pr['head']['sha'], pr['html_url']),
         ).fetchall():
             db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'merged',?)", (row['id'], pr['html_url']))
+            merged_jobs.append(row['id'])
+    from . import kanban
+
+    for job_id in merged_jobs:
+        kanban.notify_job(store, job_id, kind='merged', state_changed=True)
+    kanban.on_pr_merged(store, pr.get('html_url'))
     return 'Fusionnée · ' + sha[:8] + (' · ' + reason if reason else '')
 
 

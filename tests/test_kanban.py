@@ -1,0 +1,463 @@
+import json
+import os
+import plistlib
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from softwarefactory import Factory, desk_tasks, kanban, kanban_launchd
+from softwarefactory.cli import dispatch, parser
+from softwarefactory.desk_state import Desk
+from softwarefactory.process import git
+from softwarefactory.pull_inbox import merged_notice
+
+
+def _init_repo(path: Path, filename='app.txt', content='base\n'):
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, 'init', '-b', 'main')
+    (path / filename).write_text(content, encoding='utf-8')
+    git(path, 'add', '-A')
+    git(
+        path,
+        '-c', 'user.name=Test',
+        '-c', 'user.email=test@example.invalid',
+        'commit', '-m', 'initial',
+    )
+    return path.resolve()
+
+
+class _FakeAgent:
+    def __init__(self, *, question='', fail_review=False):
+        self.question = question
+        self.fail_review = fail_review
+
+    def invoke(self, role, prompt, checkout, output, deadline, lock_fd, model):
+        output.mkdir(parents=True, exist_ok=True)
+        if role == 'coordinator':
+            if self.question:
+                return {'question': self.question, 'criteria': [], 'tasks': [], 'checks': [], 'proofs': []}
+            return {
+                'question': '',
+                'criteria': ['Met à jour app.txt'],
+                'tasks': [
+                    {
+                        'id': 'update-app',
+                        'instructions': 'Modifier app.txt',
+                        'files': ['app.txt'],
+                        'depends_on': [],
+                        'visual': False,
+                    }
+                ],
+                'checks': [[sys.executable, '-B', '-c', "assert 'updated' in open('app.txt').read()"]],
+                'proofs': [
+                    {
+                        'id': 'check-app',
+                        'criterion': 'Met à jour app.txt',
+                        'owner': 'update-app',
+                        'command': [sys.executable, '-B', '-c', "print('SFACTORY_OBSERVED ' + open('app.txt').read().strip())"],
+                        'test_files': [],
+                        'expected': 'updated',
+                        'baseline': None,
+                        'steps': ['Lire app.txt'],
+                    }
+                ],
+                'recreated_journeys': [],
+            }
+        if role == 'worker':
+            (checkout / 'app.txt').write_text('updated\n', encoding='utf-8')
+            return 'ok'
+        if role == 'reviewer':
+            return {
+                'results': [
+                    {
+                        'criterion': 'Met à jour app.txt',
+                        'passed': not self.fail_review,
+                        'evidence': 'Revue refusée' if self.fail_review else 'app.txt vaut updated',
+                    }
+                ],
+            }
+        if role == 'diagnostician':
+            return {'tasks': [], 'reason': 'Revue refusée'}
+        raise AssertionError(f'rôle inattendu: {role}')
+
+
+class KanbanBridgeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root / 'sf-home'
+        self.board = self.root / 'mimpli' / 'kanban.json'
+        self.repo = _init_repo(self.root / 'repos' / 'alpha')
+        self.factory = Factory(self.home)
+
+    def _write_tickets(self, tickets):
+        kanban.write_board(self.board, {'version': 1, 'tickets': tickets})
+
+    def _read_tickets(self):
+        return kanban.read_board(self.board)['tickets']
+
+    def _make_ticket(self, title='Ajouter filtre', *, description='', status='todo', project_path=None, project_name=None, **extra):
+        now = '2026-11-27T20:00:00Z'
+        ticket = {
+            'id': str(uuid.uuid4()).upper(),
+            'title': title,
+            'description': description,
+            'status': status,
+            'created_at': now,
+            'updated_at': now,
+        }
+        if project_path is not None:
+            ticket['project_path'] = str(project_path)
+        if project_name is not None:
+            ticket['project_name'] = project_name
+        ticket.update(extra)
+        return ticket
+
+    def test_disabled_by_default_does_not_touch_board(self):
+        self.factory.register('alpha', self.repo)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('SFACTORY_KANBAN_FILE', None)
+            self.factory.submit('alpha', 'Ne pas écrire dans Mimpli', 'manual:isolated')
+        self.assertFalse(self.board.exists())
+
+    def test_todo_ticket_auto_registers_submits_launches_and_is_idempotent(self):
+        kanban.configure(self.factory.store, self.board)
+        ticket_with_repo = self._make_ticket(
+            'Corriger le tri',
+            description='Conserver l’ordre choisi après rechargement.',
+            project_path=self.repo,
+            project_name='Alpha',
+        )
+        ticket_no_repo = self._make_ticket('Idée sans projet')
+        self._write_tickets([ticket_with_repo, ticket_no_repo])
+
+        launched = []
+        result = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual(1, len(result['submitted']))
+        self.assertEqual(1, len(result['launched']))
+        self.assertEqual(result['launched'], launched)
+        self.assertTrue(result['wrote'])
+
+        job_id = result['submitted'][0]['job_id']
+        job = self.factory.store.job(job_id)
+        self.assertEqual('Alpha', job['project'])
+        self.assertEqual('Corriger le tri\n\nConserver l’ordre choisi après rechargement.', job['request'])
+        self.assertEqual(f"mimpli:{ticket_with_repo['id']}", job['source'])
+
+        tickets = self._read_tickets()
+        self.assertEqual('in_progress', tickets[0]['status'])
+        self.assertEqual(job_id, tickets[0]['job_id'])
+        self.assertEqual('Démarrage…', tickets[0]['progress'])
+        self.assertEqual('todo', tickets[1]['status'])
+        self.assertNotIn('job_id', tickets[1])
+        self.assertNotIn('error', tickets[1])
+
+        # Re-sync while controller is live: must do nothing and NOT rewrite kanban.json
+        with self.factory.store.claim(job_id):
+            self.factory.store.record(job_id, 'running', '1', state='running')
+            self.factory.store.record(job_id, 'coordinator_started')
+            second = kanban.sync_board(self.factory, launcher=launched.append)
+            self.assertEqual([], second['submitted'])
+            self.assertEqual([], second['launched'])
+            self.assertFalse(second['wrote'])
+            third = kanban.sync_board(self.factory, launcher=launched.append)
+            self.assertFalse(third['wrote'])
+        self.assertEqual(1, len(launched))
+
+    def test_project_name_collision_disambiguates_cleanly(self):
+        other_repo = _init_repo(self.root / 'other' / 'alpha')
+        self.factory.register('alpha', other_repo)
+        kanban.configure(self.factory.store, self.board)
+        self._write_tickets([self._make_ticket('Tâche repo 2', project_path=self.repo, project_name='alpha')])
+
+        launched = []
+        result = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual('alpha-2', result['submitted'][0]['project'])
+        self.assertEqual(str(other_repo), self.factory.store.profile('alpha')['repo'])
+        self.assertEqual(str(self.repo), self.factory.store.profile('alpha-2')['repo'])
+
+    def test_invalid_project_path_flags_attention_once_then_recovers_when_fixed(self):
+        kanban.configure(self.factory.store, self.board)
+        not_a_repo = self.root / 'plain-folder'
+        not_a_repo.mkdir()
+        t = self._make_ticket('Essai dossier non git', project_path=not_a_repo)
+        self._write_tickets([t])
+
+        first = kanban.sync_board(self.factory, launcher=lambda _: None)
+        self.assertEqual(1, len(first['errors']))
+        self.assertTrue(first['wrote'])
+        saved = self._read_tickets()[0]
+        self.assertTrue(saved['needs_attention'])
+        self.assertTrue(saved['error'])
+
+        # Second sync with unchanged invalid path does not rewrite file or spam errors
+        second = kanban.sync_board(self.factory, launcher=lambda _: None)
+        self.assertEqual([], second['errors'])
+        self.assertFalse(second['wrote'])
+
+        # User fixes project_path to a real Git repo in Mimpli -> automatically picked up
+        saved['project_path'] = str(self.repo)
+        self._write_tickets([saved])
+        launched = []
+        third = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual([], third['errors'])
+        self.assertEqual(1, len(third['submitted']))
+        self.assertEqual(1, len(launched))
+        updated = self._read_tickets()[0]
+        self.assertEqual('in_progress', updated['status'])
+        self.assertNotIn('needs_attention', updated)
+        self.assertNotIn('error', updated)
+
+    def test_max_parallel_queues_excess_tickets_and_dispatches_when_slot_frees(self):
+        kanban.configure(self.factory.store, self.board, max_parallel=2)
+        t1 = self._make_ticket('T1', project_path=self.repo)
+        t2 = self._make_ticket('T2', project_path=self.repo)
+        t3 = self._make_ticket('T3', project_path=self.repo)
+        self._write_tickets([t1, t2, t3])
+
+        launched = []
+        first = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual(3, len(first['submitted']))
+        self.assertEqual(2, len(first['launched']))
+        j1, j2, j3 = [item['job_id'] for item in first['submitted']]
+
+        tickets = self._read_tickets()
+        self.assertEqual(['in_progress', 'in_progress', 'todo'], [t['status'] for t in tickets])
+        self.assertIn('En file', tickets[2]['progress'])
+
+        # Hold locks for j1 & j2 as live running jobs -> j3 stays queued
+        with self.factory.store.claim(j1), self.factory.store.claim(j2):
+            self.factory.store.record(j1, 'running', '1', state='running')
+            self.factory.store.record(j2, 'running', '1', state='running')
+            mid = kanban.sync_board(self.factory, launcher=launched.append)
+            self.assertEqual([], mid['launched'])
+
+        # j1 completes -> j2 still running -> slot opens -> j3 launches
+        self.factory.store.record(j1, 'verified', 'abc123', state='verified')
+        with self.factory.store.claim(j2):
+            after = kanban.sync_board(self.factory, launcher=launched.append)
+            self.assertEqual([j3], after['launched'])
+        tickets = self._read_tickets()
+        self.assertEqual('review', tickets[0]['status'])
+        self.assertEqual('in_progress', tickets[2]['status'])
+
+    def test_end_to_end_live_updates_prs_review_done_and_respects_user_done(self):
+        factory = Factory(self.home, agent=_FakeAgent())
+        kanban.configure(factory.store, self.board)
+        t = self._make_ticket('Mettre à jour app.txt', project_path=self.repo)
+        self._write_tickets([t])
+
+        launched = []
+        res = kanban.sync_board(factory, launcher=launched.append)
+        job_id = res['launched'][0]
+
+        # Run the actual controller end-to-end with fake agent
+        status = factory.run(job_id)
+        self.assertEqual('verified', status['state'])
+
+        ticket = self._read_tickets()[0]
+        self.assertEqual('review', ticket['status'])
+        self.assertEqual(job_id, ticket['job_id'])
+        self.assertNotIn('needs_attention', ticket)
+        self.assertNotIn('error', ticket)
+
+        # Simulate a published task PR and merge notice -> card transitions to Done
+        pr_url = 'https://github.com/org/alpha/pull/42'
+        with factory.store.connection() as db:
+            db.execute(
+                "UPDATE task_outputs SET state='opened', url=?, head='deadbeef' WHERE job=?",
+                (pr_url, job_id),
+            )
+        kanban.sync_job(factory.store, job_id)
+        ticket = self._read_tickets()[0]
+        self.assertEqual(pr_url, ticket['pr_url'])
+        self.assertEqual([pr_url], ticket['pr_urls'])
+        self.assertEqual(f'sf-task/{job_id}/update-app', ticket['branch'])
+        self.assertEqual('review', ticket['status'])
+
+        merged_notice(factory.store, {'head': {'sha': 'deadbeef'}, 'html_url': pr_url}, '12345678')
+        ticket = self._read_tickets()[0]
+        self.assertEqual('done', ticket['status'])
+        self.assertEqual('Fusionnée', ticket['progress'])
+
+        # Another sync never drags a Done ticket back to Review
+        again = kanban.sync_board(factory, launcher=launched.append)
+        self.assertFalse(again['wrote'])
+        self.assertEqual('done', self._read_tickets()[0]['status'])
+
+    def test_clarify_question_and_answer_relaunch(self):
+        factory = Factory(self.home, agent=_FakeAgent(question='Quelle couleur pour le bouton ?'))
+        kanban.configure(factory.store, self.board)
+        self._write_tickets([self._make_ticket('Changer la couleur', project_path=self.repo)])
+
+        launched = []
+        job_id = kanban.sync_board(factory, launcher=launched.append)['launched'][0]
+        factory.run(job_id)
+
+        ticket = self._read_tickets()[0]
+        self.assertEqual('in_progress', ticket['status'])
+        self.assertTrue(ticket['needs_attention'])
+        self.assertIn('Quelle couleur pour le bouton ?', ticket['error'])
+
+        # Answer via SF -> clears attention and next sync relaunches the kanban-origin job
+        factory.answer(job_id, 'Vert émeraude')
+        ticket = self._read_tickets()[0]
+        self.assertNotIn('needs_attention', ticket)
+        self.assertNotIn('error', ticket)
+
+        relaunch = []
+        res = kanban.sync_board(factory, launcher=relaunch.append)
+        self.assertEqual([job_id], res['launched'])
+        self.assertEqual('in_progress', self._read_tickets()[0]['status'])
+
+    def test_failed_job_dragged_back_to_todo_resumes_and_relaunches(self):
+        factory = Factory(self.home, agent=_FakeAgent(fail_review=True))
+        factory.register('alpha', self.repo, attempts=1)
+        kanban.configure(factory.store, self.board)
+        self._write_tickets([self._make_ticket('Tâche qui échoue', project_path=self.repo)])
+
+        job_id = kanban.sync_board(factory, launcher=lambda _: None)['launched'][0]
+        factory.run(job_id)
+        self.assertEqual('failed', factory.store.job(job_id)['state'])
+
+        ticket = self._read_tickets()[0]
+        self.assertEqual('in_progress', ticket['status'])
+        self.assertTrue(ticket['needs_attention'])
+        self.assertTrue(ticket['error'])
+
+        # User drags failed ticket back to Todo -> sync resumes & relaunches
+        ticket['status'] = 'todo'
+        self._write_tickets([ticket])
+        relaunched = []
+        res = kanban.sync_board(factory, launcher=relaunched.append)
+        self.assertEqual([job_id], res['resumed'])
+        self.assertEqual([job_id], res['launched'])
+        self.assertEqual('in_progress', self._read_tickets()[0]['status'])
+        self.assertNotIn('needs_attention', self._read_tickets()[0])
+
+    def test_interrupted_job_recovery_and_desk_tasks_dispatches_next(self):
+        kanban.configure(self.factory.store, self.board, max_parallel=1)
+        t1 = self._make_ticket('Job 1', project_path=self.repo)
+        t2 = self._make_ticket('Job 2', project_path=self.repo)
+        self._write_tickets([t1, t2])
+
+        launched = []
+        res = kanban.sync_board(self.factory, launcher=launched.append)
+        j1, j2 = [item['job_id'] for item in res['submitted']]
+        self.assertEqual([j1], launched)
+
+        # Simulate j1 crashed while in 'running' state (no lock held)
+        self.factory.store.record(j1, 'running', '1', state='running')
+        kanban.sync_board(self.factory, launch=False)
+        card1 = self._read_tickets()[0]
+        self.assertTrue(card1['needs_attention'])
+        self.assertIn('interrompue', card1['error'].lower())
+
+        # Drag interrupted card back to Todo -> resumes cleanly
+        card1['status'] = 'todo'
+        self._write_tickets([card1, self._read_tickets()[1]])
+        resumed_launch = []
+        res2 = kanban.sync_board(self.factory, launcher=resumed_launch.append)
+        self.assertEqual([j1], res2['resumed'])
+        self.assertEqual([j1], resumed_launch)
+
+        # When desk_tasks finishes j1 (verified), dispatch_next automatically starts j2
+        self.factory.store.record(j1, 'verified', 'abc', state='verified')
+        with patch('softwarefactory.engine.Factory.run', return_value={'state': 'verified'}), \
+                patch('softwarefactory.desk_tasks.launch') as next_launch:
+            desk_tasks.main(str(self.home), 'run', j1)
+        next_launch.assert_called_once()
+        self.assertEqual(('run', j2), next_launch.call_args.args[1:])
+
+    def test_bidirectional_sf_terminal_creates_card_and_respects_deletion(self):
+        kanban.configure(self.factory.store, self.board)
+        with patch('softwarefactory.desk_tasks.launch') as desk_launch:
+            desk = Desk(self.factory, self.repo)
+            desk.message('Ajouter un raccourci clavier\n\nCmd+K ouvre la recherche.')
+        self.assertEqual(1, desk_launch.call_count)
+        job_id = desk.job
+
+        tickets = self._read_tickets()
+        self.assertEqual(1, len(tickets))
+        card = tickets[0]
+        self.assertEqual(job_id, card['job_id'])
+        self.assertEqual('Ajouter un raccourci clavier', card['title'])
+        self.assertEqual('Ajouter un raccourci clavier\n\nCmd+K ouvre la recherche.', card['description'])
+        self.assertEqual(str(self.repo), card['project_path'])
+        self.assertEqual('alpha', card['project_name'])
+        self.assertEqual('todo', card['status'])
+
+        # An sf-origin queued job sitting in Todo is NOT auto-hijacked by kanban sync
+        launched = []
+        res = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual([], res['launched'])
+
+        # Moving it to In Progress in Mimpli DOES launch it
+        card['status'] = 'in_progress'
+        self._write_tickets([card])
+        res = kanban.sync_board(self.factory, launcher=launched.append)
+        self.assertEqual([job_id], res['launched'])
+
+        # Deleting the card in Mimpli must NOT be resurrected on later SF updates
+        self._write_tickets([])
+        self.factory.store.record(job_id, 'verified', 'abc123', state='verified')
+        self.assertEqual([], self._read_tickets())
+
+    def test_launchd_plist_generation_and_cli_commands(self):
+        plist_dir = self.root / 'LaunchAgents'
+        log_dir = self.root / 'Logs'
+        installed = kanban_launchd.install(
+            self.factory.store,
+            kanban_file=self.board,
+            max_parallel=3,
+            trigger_status='todo',
+            sf_bin='/Users/test/.local/bin/sf',
+            plist_dir=plist_dir,
+            log_dir=log_dir,
+            load=False,
+        )
+        self.assertTrue(installed['enabled'])
+        self.assertEqual(3, installed['max_parallel'])
+        self.assertEqual('todo', installed['trigger_status'])
+        plist_file = Path(installed['plist'])
+        self.assertTrue(plist_file.is_file())
+        self.assertTrue(self.board.is_file())
+
+        data = plistlib.loads(plist_file.read_bytes())
+        self.assertEqual(kanban_launchd.LABEL, data['Label'])
+        self.assertTrue(data['AbandonProcessGroup'])
+        self.assertTrue(data['RunAtLoad'])
+        self.assertEqual(2, data['ThrottleInterval'])
+        self.assertEqual(30, data['StartInterval'])
+        self.assertIn(str(self.board.resolve()), data['WatchPaths'])
+        self.assertIn(str(self.board.resolve().parent), data['WatchPaths'])
+        self.assertEqual(
+            ['/Users/test/.local/bin/sf', '--home', str(self.home.resolve()), 'kanban', 'sync', '--quiet'],
+            data['ProgramArguments'],
+        )
+        self.assertIn('/opt/homebrew/bin', data['EnvironmentVariables']['PATH'])
+
+        # CLI round-trip
+        root_parser = parser()
+        status_args = root_parser.parse_args(['--home', str(self.home), 'kanban', 'status'])
+        with patch('softwarefactory.kanban_launchd.is_loaded', return_value=False):
+            st = dispatch(self.factory, status_args)
+        self.assertTrue(st['enabled'])
+        self.assertEqual(str(self.board.resolve()), st['kanban_file'])
+
+        sync_args = root_parser.parse_args(['--home', str(self.home), 'kanban', 'sync', '--no-launch'])
+        sync_res = dispatch(self.factory, sync_args)
+        self.assertEqual(str(self.board.resolve()), sync_res['kanban_file'])
+
+        uninstalled = kanban_launchd.uninstall(self.factory.store, plist_dir=plist_dir, unload=False)
+        self.assertTrue(uninstalled['removed'])
+        self.assertFalse(uninstalled['enabled'])
+        self.assertFalse(plist_file.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

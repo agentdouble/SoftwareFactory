@@ -1,0 +1,209 @@
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from . import kanban
+from .storage import FactoryError
+
+LABEL = 'com.agentdouble.softwarefactory-kanban'
+DEFAULT_PLIST_DIR = Path.home() / 'Library/LaunchAgents'
+DEFAULT_LOG_DIR = Path.home() / 'Library/Logs'
+ESSENTIAL_PATH_DIRS = (
+    str(Path.home() / '.local/bin'),
+    str(Path.home() / '.gemini/antigravity-cli/bin'),
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+)
+
+
+def plist_path(plist_dir=None):
+    return (Path(plist_dir) if plist_dir is not None else DEFAULT_PLIST_DIR) / f'{LABEL}.plist'
+
+
+def resolve_executable(sf_bin=None):
+    if sf_bin:
+        return str(Path(sf_bin).expanduser())
+    for candidate in (
+        Path.home() / '.local/bin/sf',
+        shutil.which('sf'),
+        shutil.which('sfactory'),
+    ):
+        if candidate:
+            path = Path(candidate)
+            if path.exists():
+                return str(path)
+    return sys.executable
+
+
+def merged_path(current_path=None):
+    raw = os.environ.get('PATH', '') if current_path is None else current_path
+    parts = [p for p in raw.split(':') if p]
+    ordered = []
+    seen = set()
+    for entry in (*parts, *ESSENTIAL_PATH_DIRS):
+        if entry and entry not in seen:
+            seen.add(entry)
+            ordered.append(entry)
+    return ':'.join(ordered)
+
+
+def build_plist(
+    store_home,
+    kanban_file,
+    *,
+    sf_bin=None,
+    log_dir=None,
+    throttle_interval=2,
+    start_interval=30,
+    path_env=None,
+):
+    executable = resolve_executable(sf_bin)
+    logs = Path(log_dir) if log_dir is not None else DEFAULT_LOG_DIR
+    kanban_path = Path(kanban_file).expanduser().resolve()
+    program = [executable]
+    if Path(executable).name.startswith('python'):
+        program.extend(['-m', 'softwarefactory.cli'])
+    program.extend(['--home', str(Path(store_home).expanduser().resolve()), 'kanban', 'sync', '--quiet'])
+
+    watch_paths = []
+    for candidate in (str(kanban_path.parent), str(kanban_path)):
+        if candidate not in watch_paths:
+            watch_paths.append(candidate)
+
+    return {
+        'Label': LABEL,
+        'ProgramArguments': program,
+        'WatchPaths': watch_paths,
+        'ThrottleInterval': int(throttle_interval),
+        'StartInterval': int(start_interval),
+        'RunAtLoad': True,
+        'AbandonProcessGroup': True,
+        'ProcessType': 'Background',
+        'EnvironmentVariables': {
+            'HOME': str(Path.home()),
+            'PATH': merged_path(path_env),
+        },
+        'StandardOutPath': str(logs / 'softwarefactory-kanban.log'),
+        'StandardErrorPath': str(logs / 'softwarefactory-kanban-error.log'),
+    }
+
+
+def _launchctl_domain():
+    return f'gui/{os.getuid()}'
+
+
+def _launchctl(*args, check=False):
+    proc = subprocess.run(['launchctl', *args], capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or f'launchctl {" ".join(args)} a échoué'
+        raise FactoryError(detail)
+    return proc
+
+
+def is_loaded():
+    if sys.platform != 'darwin':
+        return False
+    proc = _launchctl('print', f'{_launchctl_domain()}/{LABEL}')
+    return proc.returncode == 0
+
+
+def install(
+    store,
+    kanban_file=None,
+    *,
+    max_parallel=None,
+    trigger_status=None,
+    sf_bin=None,
+    plist_dir=None,
+    log_dir=None,
+    load=True,
+):
+    cfg = kanban.configure(
+        store,
+        kanban_file=kanban_file,
+        max_parallel=max_parallel,
+        trigger_status=trigger_status,
+    )
+    target_board = Path(cfg['kanban_file'])
+    if not target_board.exists():
+        kanban.write_board(target_board, {'version': 1, 'tickets': []})
+
+    logs = Path(log_dir) if log_dir is not None else DEFAULT_LOG_DIR
+    logs.mkdir(parents=True, exist_ok=True)
+    target_plist = plist_path(plist_dir)
+    target_plist.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = build_plist(
+        store.home,
+        target_board,
+        sf_bin=sf_bin,
+        log_dir=logs,
+    )
+    tmp = target_plist.with_suffix('.plist.tmp')
+    tmp.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
+    os.replace(tmp, target_plist)
+
+    loaded = False
+    if load:
+        if sys.platform != 'darwin':
+            raise FactoryError('launchd est disponible uniquement sur macOS ; utiliser sf kanban watch')
+        domain = _launchctl_domain()
+        _launchctl('bootout', f'{domain}/{LABEL}')
+        _launchctl('bootstrap', domain, str(target_plist), check=True)
+        loaded = is_loaded()
+
+    return {
+        **cfg,
+        'label': LABEL,
+        'plist': str(target_plist),
+        'loaded': loaded,
+        'watch_paths': payload['WatchPaths'],
+    }
+
+
+def uninstall(store, *, plist_dir=None, unload=True, keep_sync=False):
+    target_plist = plist_path(plist_dir)
+    if unload and sys.platform == 'darwin':
+        _launchctl('bootout', f'{_launchctl_domain()}/{LABEL}')
+    removed = False
+    if target_plist.exists():
+        target_plist.unlink()
+        removed = True
+    cfg = kanban.config(store) if keep_sync else kanban.disable(store)
+    return {
+        **cfg,
+        'label': LABEL,
+        'plist': str(target_plist),
+        'removed': removed,
+        'loaded': is_loaded() if unload else False,
+    }
+
+
+def service_status(store, *, plist_dir=None):
+    cfg = kanban.config(store)
+    target_plist = plist_path(plist_dir)
+    with store.connection() as db:
+        links = db.execute('SELECT count(*) FROM kanban_links').fetchone()[0]
+    tickets = 0
+    if cfg['kanban_file'] and Path(cfg['kanban_file']).is_file():
+        try:
+            tickets = len(kanban.read_board(cfg['kanban_file'])['tickets'])
+        except FactoryError:
+            tickets = -1
+    return {
+        **cfg,
+        'label': LABEL,
+        'plist': str(target_plist),
+        'plist_installed': target_plist.is_file(),
+        'loaded': is_loaded(),
+        'linked_jobs': links,
+        'tickets': tickets,
+    }

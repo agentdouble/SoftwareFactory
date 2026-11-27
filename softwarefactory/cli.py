@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import providers
+from . import kanban_cli, providers
 from .branches import DEV
 from .dashboard import PORT, serve
 from .design import cli as design_cli
@@ -25,6 +25,7 @@ def parser():
     root.add_argument('--home', help='répertoire de travail persistant')
     commands = root.add_subparsers(dest='command')
     design_cli.commands(commands)
+    kanban_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -109,6 +110,8 @@ def import_orch(factory, args):
 def dispatch(factory, args):
     if args.command == 'design':
         return design_cli.dispatch(factory, args)
+    if args.command == 'kanban':
+        return kanban_cli.dispatch(factory, args)
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
                          args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)

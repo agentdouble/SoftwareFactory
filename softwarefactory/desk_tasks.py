@@ -88,12 +88,15 @@ def discuss(store, key):
 def main(home, action, *args):
     factory = Factory(home)
     if action == 'run':
+        from . import kanban
         from .storage import Busy
 
         try:
             factory.run(args[0])
         except Busy:
             pass
+        finally:
+            kanban.dispatch_next(factory)
     elif action == 'chat':
         discuss(factory.store, args[0])
     elif action == 'merge':
