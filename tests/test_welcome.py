@@ -231,6 +231,78 @@ class WelcomeTest(unittest.TestCase):
             self.assertTrue(workspace.app.layout.has_focus(workspace.editor))
             self.assertEqual('Brouillon', workspace.editor.text)
 
+    def test_slash_menu_reacts_to_slash_filters_and_executes_without_envoyer_or_pr_inbox(self):
+        desk = Desk(self.factory, self.repo.resolve())
+        desk.slug = 'test/demo'
+        desk.prs = [dict(number=7, title='Améliorer UI', base='dev', draft=False, head='7' * 40, url='')]
+        workspace = Workspace(desk)
+        self.assertFalse(workspace._slash_visible())
+        self.assertNotIn('/new', workspace._footer_text())
+        self.assertNotIn('/settings', workspace._footer_text())
+
+        # Typing '/' opens all commands immediately (no /prs or direct /merge)
+        workspace.editor.text = '/'
+        workspace.editor.buffer.cursor_position = 1
+        self.assertTrue(workspace._slash_visible())
+        self.assertEqual([cmd for cmd, _, _ in workspace._slash_matches()], [
+            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent'
+        ])
+
+        # Filtering with '/p' narrows to /projet and Tab completes it
+        workspace.editor.text = '/p'
+        workspace.editor.buffer.cursor_position = 2
+        self.assertEqual(['/projet'], [cmd for cmd, _, _ in workspace._slash_matches()])
+        workspace._complete_slash()
+        self.assertEqual('/projet', workspace.editor.text)
+
+        # Escape dismisses menu without deleting typed text; typing '/m' completes '/merge-agent '
+        workspace._dismiss_slash()
+        self.assertFalse(workspace._slash_visible())
+        workspace.editor.text = '/m'
+        workspace.editor.buffer.cursor_position = 2
+        self.assertTrue(workspace._slash_visible())
+        workspace._activate_slash_selection()
+        self.assertEqual('/merge-agent ', workspace.editor.text)
+        self.assertIn('#7', workspace.notice)
+
+        # End-to-end terminal navigation: '/' -> Down to '/agents' -> Enter opens Agents view; no PR banner or Envoyer
+        rendered = []
+        with (
+            create_pipe_input() as pipe,
+            create_app_session(input=pipe, output=DummyOutput()),
+        ):
+            ws = Workspace(desk)
+            sent = False
+
+            def capture(app):
+                nonlocal sent
+                if app.is_done:
+                    return
+                screen = app.renderer.last_rendered_screen
+                text = '\n'.join(
+                    ''.join(screen.data_buffer[y][x].char for x in range(app.output.get_size().columns))
+                    for y in range(app.output.get_size().rows)
+                )
+                rendered.append(text)
+                if not sent and '/agents' in text and 'Commandes' in text and ws.page == 'chat':
+                    sent = True
+                    pipe.send_text('\x1b[B\r')
+                elif ws.page == 'agents':
+                    app.exit()
+
+            ws.app.after_render += capture
+            ws.app.pre_run_callables.append(lambda: pipe.send_text('/'))
+            ws.app.pre_run_callables.append(lambda: ws.app.loop.call_later(4, ws.app.exit))
+            ws.run()
+            self.assertEqual('agents', ws.page)
+        joined = '\n'.join(rendered)
+        self.assertIn('Commandes', joined)
+        self.assertIn('/settings', joined)
+        self.assertIn('/merge-agent', joined)
+        self.assertNotIn('Envoyer', joined)
+        self.assertNotIn('PR à regarder', joined)
+        self.assertNotIn('< PR >', joined)
+
     def test_non_interactive_no_arguments_prints_help_without_store(self):
         home = self.root / 'unused'
         proc = subprocess.run(

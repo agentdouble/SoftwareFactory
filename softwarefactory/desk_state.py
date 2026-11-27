@@ -18,13 +18,10 @@ class Desk:
         self.project = self.projects[0] if self.projects else name
         self.slug = origin(repo)[1]
         self.prs = []
-        self.queue = []
-        self.pr_error = ''
+        self.queue = merge_queue.entries(self.store, self.slug) if self.slug else []
         self.job = None
         self.choose(self.project)
-        if self.slug and any(
-            r['state'] in ('queued', 'working') for r in merge_queue.entries(self.store, self.slug)
-        ):
+        if self.slug and any(r['state'] in ('queued', 'working') for r in self.queue):
             desk_tasks.launch(self.store, 'merge', repo, self.slug)
 
     def jobs(self):

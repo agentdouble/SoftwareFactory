@@ -21,7 +21,7 @@ from .welcome import welcome
 
 
 def parser():
-    root = argparse.ArgumentParser(prog='sfactory', description="Coordination d'agents de développement")
+    root = argparse.ArgumentParser(prog='sf', description="Coordination d'agents de développement")
     root.add_argument('--home', help='répertoire de travail persistant')
     commands = root.add_subparsers(dest='command')
     design_cli.commands(commands)

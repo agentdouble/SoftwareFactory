@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
+sf = "softwarefactory.cli:main"
 sfactory = "softwarefactory.cli:main"
 
 [tool.setuptools]
