@@ -2,9 +2,10 @@
 
 agy keeps its OAuth token in the macOS keychain under a fixed account, looked up
 through HOME. agy2 runs agy with its own HOME and file-based token storage, so
-the login stays separate, while the conversation data points to the main
+the login stays separate; agy's permissions are copied at each launch, while the conversation data points to the main
 ~/.gemini through symlinks: resume and history work across both accounts.
 """
+import json
 import os
 import shutil
 import sys
@@ -22,6 +23,7 @@ SHARED_DATA = (
 )
 SHARED_GEMINI = ('GEMINI.md',)
 SHARED_CONFIG = ('config.json', 'mcp_config.json', 'skills.json', 'projects')
+PERMISSION_KEYS = ('permissions', 'toolPermission', 'allowNonWorkspaceAccess')
 
 
 def main_home():
@@ -43,6 +45,34 @@ def _link(target, link):
     link.symlink_to(target)
 
 
+def _read_json(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def sync_permissions(source, target):
+    main = _read_json(source)
+    if not main:
+        return
+    current = _read_json(target)
+    merged = dict(current)
+    for key in PERMISSION_KEYS:
+        if key in main:
+            merged[key] = main[key]
+    trusted = [*current.get('trustedWorkspaces', []), *main.get('trustedWorkspaces', [])]
+    if trusted:
+        merged['trustedWorkspaces'] = list(dict.fromkeys(t for t in trusted if isinstance(t, str)))
+    if merged != current:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + '.tmp')
+        temp.write_text(json.dumps(merged, indent=2) + '\n')
+        temp.chmod(0o600)
+        temp.replace(target)
+
+
 def prepare(home=None, main=None):
     home = Path(home) if home else profile_home()
     main = Path(main) if main else main_home()
@@ -61,6 +91,7 @@ def prepare(home=None, main=None):
     for name in SHARED_CONFIG:
         if (source / 'config' / name).exists():
             _link(source / 'config' / name, target / 'config' / name)
+    sync_permissions(data / 'settings.json', target / 'antigravity-cli' / 'settings.json')
     for name in ('.gitconfig', '.ssh'):
         if (main / name).exists():
             _link(main / name, home / name)

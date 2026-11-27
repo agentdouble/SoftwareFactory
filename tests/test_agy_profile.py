@@ -38,6 +38,23 @@ class AgyProfileTest(unittest.TestCase):
         self.assertTrue((self.main / '.gemini' / 'antigravity-cli' / 'conversations' / 'c2.pb').exists())
         self.assertEqual(home, agy_profile.prepare())
 
+    def test_profile_copies_agy_permissions_and_keeps_its_model(self):
+        data = self.main / '.gemini' / 'antigravity-cli'
+        (data / 'settings.json').write_text(json.dumps({
+            'permissions': {'allow': ['command(*)']}, 'toolPermission': 'always-proceed',
+            'allowNonWorkspaceAccess': True, 'model': 'main', 'trustedWorkspaces': ['/a', '/b']}))
+        own = self.profile / '.gemini' / 'antigravity-cli' / 'settings.json'
+        own.parent.mkdir(parents=True)
+        own.write_text(json.dumps({'model': 'second', 'trustedWorkspaces': ['/c', '/a']}))
+        agy_profile.prepare()
+        merged = json.loads(own.read_text())
+        self.assertEqual({'allow': ['command(*)']}, merged['permissions'])
+        self.assertEqual('always-proceed', merged['toolPermission'])
+        self.assertTrue(merged['allowNonWorkspaceAccess'])
+        self.assertEqual('second', merged['model'])
+        self.assertEqual(['/c', '/a', '/b'], merged['trustedWorkspaces'])
+        self.assertFalse(own.is_symlink())
+
     def test_agy2_runs_agy_with_separate_home_and_file_tokens(self):
         def cli(command, cwd, log, *args, env=None, **kwargs):
             self.assertEqual('agy', command[0])
