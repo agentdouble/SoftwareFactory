@@ -9,7 +9,8 @@ from .monitor import snapshot
 STATES = {'working': 'actif', 'done': 'terminé', 'error': 'échec', 'stopped': 'interrompu',
           'queued': 'en file', 'running': 'en cours', 'retry': 'nouvel essai', 'failed': 'échec',
           'verified': 'vérifiée', 'clarify': 'question en attente', 'approved': 'approuvée',
-          'pr_opened': 'PR ouverte', 'merged': 'fusionnée', 'interrupted': 'interrompue'}
+          'pr_opened': 'PR ouverte', 'merged': 'fusionnée', 'interrupted': 'interrompue',
+          'design_resume': 'reprise design', 'verify_resume': 'reprise vérification'}
 ROLES = {'worker': 'Worker', 'coordinator': 'Coordinateur', 'reviewer': 'Vérificateur', 'diagnostician': 'Diagnostic',
          'design-reviewer': 'Revue design'}
 

@@ -48,6 +48,10 @@ def parser():
     orch.add_argument('--plan', type=Path, default=Path.home() / 'lab/orch/orchestre.yaml')
     run = commands.add_parser('run', help='traiter ou reprendre une demande')
     run.add_argument('job')
+    run.add_argument('--resume', action='store_true', help='reprendre une demande en échec')
+    resume = commands.add_parser('resume', help='reprendre une demande en échec ou interrompue')
+    resume.add_argument('job')
+    resume.add_argument('--feedback', default='', help='consigne supplémentaire pour relancer les workers')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
     memory = commands.add_parser('memory', help='consulter les parcours vérifiés du projet')
@@ -115,6 +119,11 @@ def dispatch(factory, args):
     if args.command == 'import-orch':
         return {'id': import_orch(factory, args)}
     if args.command == 'run':
+        if args.resume:
+            factory.resume(args.job)
+        return run_with_progress(factory, args.job)
+    if args.command == 'resume':
+        factory.resume(args.job, args.feedback)
         return run_with_progress(factory, args.job)
     if args.command == 'answer':
         factory.answer(args.job, args.text)
@@ -167,7 +176,7 @@ def dispatch(factory, args):
         raise FactoryError('--interval doit être positif')
     while True:
         for job in factory.store.list():
-            if job['state'] in ('queued', 'running', 'retry', 'design_resume'):
+            if job['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume'):
                 try:
                     result = factory.run(job['id'])
                     print(json.dumps({'id': job['id'], 'state': result['state']}), flush=True)

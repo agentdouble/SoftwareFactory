@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -302,6 +303,28 @@ class WelcomeTest(unittest.TestCase):
         self.assertNotIn('Envoyer', joined)
         self.assertNotIn('PR à regarder', joined)
         self.assertNotIn('< PR >', joined)
+
+    def test_reprendre_command_resumes_failed_job_with_and_without_note(self):
+        self.factory.register('test', self.repo, attempts=1)
+        job = self.factory.submit('test', 'Landing marketing', 'failed-job')
+        self.factory.store.record(
+            job, 'failed', 'Erreur capture', state='failed', attempt=1, candidate='a' * 40,
+            plan=json.dumps({'tasks': [{'id': 'ui', 'instructions': 'x', 'files': ['a'], 'depends_on': []}],
+                             'criteria': ['ok'], 'proofs': [], 'checks': [['true']]}),
+        )
+        desk = Desk(self.factory, self.repo.resolve())
+        desk.job = job
+        with patch('softwarefactory.desk_tasks.launch') as launch, terminal_input('/reprendre\r\x03'):
+            Workspace(desk).run()
+        self.assertEqual('verify_resume', self.factory.store.job(job)['state'])
+        launch.assert_called_once_with(self.factory.store, 'run', job)
+
+        self.factory.store.record(job, 'failed', 'Encore bloqué', state='failed')
+        with patch('softwarefactory.desk_tasks.launch') as launch, terminal_input('/reprendre Corrige le titre\r\x03'):
+            Workspace(desk).run()
+        row = self.factory.store.job(job)
+        self.assertEqual(('retry', 'Corrige le titre'), (row['state'], row['feedback']))
+        launch.assert_called_once_with(self.factory.store, 'run', job)
 
     def test_non_interactive_no_arguments_prints_help_without_store(self):
         home = self.root / 'unused'

@@ -12,7 +12,7 @@ from softwarefactory.github import deliver
 
 from softwarefactory import Factory, FactoryError
 from softwarefactory.agents import validate_plan
-from softwarefactory.cli import parser
+from softwarefactory.cli import dispatch, parser
 from softwarefactory.desk_state import Desk
 from softwarefactory.task_tree import RecoveryError, restore_worker
 from softwarefactory.time_budget import can_resume_timeout
@@ -327,3 +327,31 @@ Factory(sys.argv[1], Crash()).run(sys.argv[2])
         rename.rename(self.repo)
         second = self.factory.submit('app', 'Another request', 'ticket-2')
         self.assertEqual('verified', self.factory.run(second)['state'])
+
+    def test_resume_failed_job_verifies_existing_candidate_and_supports_feedback(self):
+        self.register(attempts=1)
+        job = self.factory.submit('app', 'Ajouter la landing', 'resume-1')
+        self.agents.reject = True
+        failed = self.factory.run(job)
+        self.assertEqual(('failed', 1), (failed['state'], failed['attempt']))
+        worker_calls_before = sum(1 for role, _ in self.agents.prompts if role == 'worker')
+
+        # Resume without feedback: verifies existing candidate without re-running workers
+        self.agents.reject = False
+        self.factory.resume(job)
+        verified = self.factory.run(job)
+        self.assertEqual(('verified', 2), (verified['state'], verified['attempt']), verified['feedback'])
+        self.assertEqual(worker_calls_before, sum(1 for role, _ in self.agents.prompts if role == 'worker'))
+        self.assertIn('resumed', [e['kind'] for e in verified['events']])
+
+        # Resume a failed job with explicit feedback via CLI: workers re-run with the user's feedback
+        second = self.factory.submit('app', 'Autre demande', 'resume-2')
+        self.agents.reject = True
+        self.assertEqual('failed', self.factory.run(second)['state'])
+        worker_calls_before = sum(1 for role, _ in self.agents.prompts if role == 'worker')
+        self.agents.reject = False
+        resumed = dispatch(self.factory, parser().parse_args(['resume', second, '--feedback', 'Police Inter requise']))
+        self.assertEqual('verified', resumed['state'], resumed['feedback'])
+        self.assertGreater(sum(1 for role, _ in self.agents.prompts if role == 'worker'), worker_calls_before)
+        worker_prompts = [p for role, p in self.agents.prompts if role == 'worker']
+        self.assertIn('Police Inter requise', worker_prompts[-1])

@@ -47,7 +47,7 @@ SLASH_COMMANDS = (
     ('/demandes', 'Retrouver les demandes précédentes', False),
     ('/projet', 'Changer ou renommer le projet courant', False),
     ('/new', 'Démarrer une nouvelle demande', False),
-    ('/reprendre', 'Reprendre la demande en cours', False),
+    ('/reprendre', 'Reprendre la demande en cours ou en échec', False),
     ('/merge-agent', 'Revue agent puis fusion sur dev (ex: /merge-agent 2 3)', True),
 )
 
@@ -425,7 +425,7 @@ class Workspace:
                 values = [(p, p) for p in self.desk.projects]
                 current, title = self.desk.project, 'Projet'
             elif page == 'jobs':
-                values = [(j['id'], j['request'][:90]) for j in self.desk.jobs()]
+                values = [(j['id'], f"[{j['state']}] {j['request'][:80]}") for j in self.desk.jobs()]
                 current, title = self.desk.job, 'Demandes'
             else:
                 files = self.desk.agent_files()
@@ -564,6 +564,13 @@ class Workspace:
                 if self.page == 'confirm':
                     self.editor.text = draft
                     self.editor.buffer.cursor_position = len(draft)
+            elif command.split()[:1] == ['/reprendre']:
+                note = command.strip()[len('/reprendre'):].strip()
+                self.desk.resume(note)
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
             elif command.startswith('/'):
                 self._run_slash_command(command.strip(), draft)
             elif text.strip():

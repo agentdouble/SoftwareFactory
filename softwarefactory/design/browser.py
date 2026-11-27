@@ -4,7 +4,7 @@ import sys
 import mimetypes
 import platform
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageChops
@@ -40,6 +40,10 @@ def serve(route, checkout, policy):
             return route.abort()
         if target.is_file():
             return route.fulfill(path=target, content_type=mimetypes.guess_type(target)[0] or 'application/octet-stream')
+        if policy.get('spa') and '.' not in PurePosixPath(path).name:
+            fallback = (root / 'index.html').resolve()
+            if fallback.is_relative_to(root) and fallback.is_file():
+                return route.fulfill(path=fallback, content_type='text/html')
     return route.fulfill(status=404, body='Not found')
 
 
@@ -91,8 +95,8 @@ def capture(checkout, policy, folder, sha, deadline, lock_fd, *, screenshots_onl
     result = folder / 'pages.json'
     request.write_text(json.dumps(dict(policy=policy, checkout=str(checkout), sha=sha, deadline=deadline,
                                        screenshots_only=screenshots_only)))
-    execute([sys.executable, '-I', '-m', 'softwarefactory.design.browser', str(request)], folder,
-            folder / 'browser.log', deadline, lock_fd)
+    execute([sys.executable, '-I', '-W', 'ignore::RuntimeWarning:runpy', '-m', 'softwarefactory.design.browser',
+             str(request)], folder, folder / 'browser.log', deadline, lock_fd)
     pages = json.loads(result.read_text())
     result.unlink()
     request.unlink()
@@ -129,7 +133,7 @@ def render_pages(checkout, policy, folder, sha, deadline, *, screenshots_only=Fa
                     if static_preview and not page.evaluate("""() => document.body.innerText.trim() ||
                         [...document.querySelectorAll('img, svg, canvas, video, input, button, select, textarea')]
                             .some(element => element.getBoundingClientRect().width && element.getBoundingClientRect().height)"""):
-                        raise FactoryError('vue vide, configurer le build et la vue avec sfactory design configure')
+                        raise FactoryError('vue vide, configurer le build et la vue avec sf design configure')
                     name = f"{view['id']}-{width}"
                     shot = folder / (name + '.png')
                     page.screenshot(path=shot, full_page=True, animations='disabled', caret='hide')

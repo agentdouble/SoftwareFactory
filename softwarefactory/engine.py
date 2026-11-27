@@ -108,6 +108,37 @@ class Factory:
             self.store.record(job, 'answer', answer, state='queued', plan=None, feedback='',
                               attempt=0)
 
+    def resume(self, job, feedback=''):
+        with self.store.claim(job):
+            data = self.store.job(job)
+            if (data['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume')
+                    or can_resume_timeout(data)):
+                return
+            if data['state'] != 'failed':
+                raise FactoryError('Seule une demande en échec ou en cours peut être reprise.')
+            profile = dict(data['profile'])
+            design = design_settings(self.store, data['project'], profile)
+            if design:
+                profile['design'] = design
+            note = feedback.strip()
+            verify_only = bool(data['candidate'] and data['plan'] and not note)
+            extra = 2 if verify_only else 1
+            profile['attempts'] = max(profile.get('attempts', 2), data['attempt'] + extra)
+            if (profile.get('timeout') is not None and not legacy_default(profile)
+                    and data['elapsed'] >= profile['timeout']):
+                profile['timeout'] = None
+                profile.pop('timeout_explicit', None)
+            next_state = 'verify_resume' if verify_only else 'retry'
+            next_feedback = note if note else ('' if verify_only else data['feedback'])
+            self.store.record(
+                job,
+                'resumed',
+                note or 'Reprise demandée après échec.',
+                state=next_state,
+                profile=json.dumps(profile),
+                feedback=next_feedback,
+            )
+
     def run(self, job):
         with self.store.claim(job) as lock_fd:
             publish_pending(self.store, job)
@@ -259,7 +290,7 @@ class Factory:
         run_proofs(self.store, key, bare, folder, 'baseline', job['base'], proofs, deadline, lock_fd)
         selected = retry_owners(self.store.events(key)) if job['candidate'] else None
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
-        if job['state'] == 'design_resume' or (previous and job['candidate'] and (previous / 'verify').is_dir()):
+        if job['state'] in ('design_resume', 'verify_resume') or (previous and job['candidate'] and (previous / 'verify').is_dir()):
             complete = {t['id'] for t in plan['tasks']}
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]

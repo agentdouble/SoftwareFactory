@@ -1,11 +1,14 @@
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 from . import native_previews, preview_assets
+from .checks import sandbox_check
 from .design.browser import capture
 from .github_evidence import api
 from .process import git
@@ -63,12 +66,142 @@ def revision(info, slug, head=None):
     return info['head']['sha']
 
 
+AUTO_WEB_DIRS = ('', 'frontend', 'web', 'client', 'app')
+AUTO_OUT_DIRS = ('dist', 'build', 'out', '.output/public')
+LOCKFILES = (
+    ('package-lock.json', 'npm'),
+    ('npm-shrinkwrap.json', 'npm'),
+    ('pnpm-lock.yaml', 'pnpm'),
+    ('yarn.lock', 'yarn'),
+    ('bun.lock', 'bun'),
+    ('bun.lockb', 'bun'),
+)
+
+
+def _web_commands(manager, install_dir, app_dir):
+    if manager == 'npm':
+        install_prefix = ['--prefix', install_dir] if install_dir else []
+        build_prefix = ['--prefix', app_dir] if app_dir else []
+        return ['npm', *install_prefix, 'ci', '--offline'], ['npm', *build_prefix, 'run', 'build']
+    if manager == 'pnpm':
+        install_prefix = ['--dir', install_dir] if install_dir else []
+        build_prefix = ['--dir', app_dir] if app_dir else []
+        return ['pnpm', *install_prefix, 'install', '--frozen-lockfile', '--offline'], ['pnpm', *build_prefix, 'run', 'build']
+    if manager == 'yarn':
+        install_prefix = ['--cwd', install_dir] if install_dir else []
+        build_prefix = ['--cwd', app_dir] if app_dir else []
+        return ['yarn', *install_prefix, 'install', '--frozen-lockfile', '--offline'], ['yarn', *build_prefix, 'build']
+    install_prefix = ['--cwd', install_dir] if install_dir else []
+    build_prefix = ['--cwd', app_dir] if app_dir else []
+    return ['bun', *install_prefix, 'install', '--frozen-lockfile', '--offline'], ['bun', *build_prefix, 'run', 'build']
+
+
+def detect_web_build(checkout):
+    root = checkout.resolve()
+    for rel in AUTO_WEB_DIRS:
+        app_path = (root / rel).resolve() if rel else root
+        pkg = app_path / 'package.json'
+        if not app_path.is_relative_to(root) or pkg.is_symlink() or not pkg.is_file():
+            continue
+        try:
+            data = json.loads(pkg.read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        scripts = data.get('scripts') if isinstance(data, dict) else None
+        if not isinstance(scripts, dict) or not isinstance(scripts.get('build'), str) or not scripts['build'].strip():
+            continue
+        lock_name = manager = install_dir = None
+        for candidate_dir in (rel, '') if rel else ('',):
+            base_dir = (root / candidate_dir).resolve() if candidate_dir else root
+            for filename, tool in LOCKFILES:
+                candidate = base_dir / filename
+                if candidate.is_file() and not candidate.is_symlink():
+                    lock_name, manager, install_dir = filename, tool, candidate_dir
+                    break
+            if manager:
+                break
+        if not manager:
+            continue
+        install_cmd, build_cmd = _web_commands(manager, install_dir, rel)
+        return dict(app_dir=rel, install_dir=install_dir, lockfile=lock_name,
+                    install=install_cmd, build=build_cmd)
+    return None
+
+
+def _local_node_modules(profile, checkout, install_dir, lockfile):
+    repo = profile.get('repo')
+    if not repo or not lockfile:
+        return None
+    repo_path = Path(repo).resolve()
+    candidates = [repo_path]
+    try:
+        common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
+        if not common.is_absolute():
+            common = (repo_path / common).resolve()
+        else:
+            common = common.resolve()
+        if common.name == '.git' and common.parent not in candidates:
+            candidates.append(common.parent)
+    except FactoryError:
+        pass
+    target_lock = (checkout / install_dir / lockfile) if install_dir else (checkout / lockfile)
+    try:
+        expected = target_lock.read_bytes()
+    except OSError:
+        return None
+    for base in candidates:
+        source_dir = (base / install_dir) if install_dir else base
+        source_lock = source_dir / lockfile
+        modules = source_dir / 'node_modules'
+        try:
+            if modules.is_dir() and source_lock.is_file() and source_lock.read_bytes() == expected:
+                return modules
+        except OSError:
+            continue
+    return None
+
+
+def auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd):
+    spec = detect_web_build(checkout)
+    if spec is None:
+        return fallback_policy(bare, sha)
+    linked_modules = None
+    try:
+        try:
+            sandbox_check(checkout, spec['install'], folder / 'auto-install.log', deadline, lock_fd)
+        except FactoryError:
+            source_modules = _local_node_modules(profile, checkout, spec['install_dir'], spec['lockfile'])
+            if source_modules is None:
+                raise
+            dest = (checkout / spec['install_dir'] / 'node_modules') if spec['install_dir'] else (checkout / 'node_modules')
+            if dest.is_symlink():
+                dest.unlink()
+            elif dest.is_dir():
+                shutil.rmtree(dest)
+            os.symlink(source_modules, dest)
+            linked_modules = dest
+        sandbox_check(checkout, spec['build'], folder / 'auto-build.log', deadline, lock_fd)
+        if git(checkout, 'rev-parse', 'HEAD') != sha or git(checkout, 'diff', 'HEAD', '--name-only'):
+            raise FactoryError('le build frontend automatique a modifié la version suivie du candidat')
+    finally:
+        if linked_modules and linked_modules.is_symlink():
+            linked_modules.unlink()
+    app_root = (checkout / spec['app_dir']).resolve() if spec['app_dir'] else checkout.resolve()
+    for out in AUTO_OUT_DIRS:
+        candidate = (app_root / out).resolve()
+        if candidate.is_relative_to(checkout.resolve()) and (candidate / 'index.html').is_file():
+            mount = str(PurePosixPath(spec['app_dir']) / out) if spec['app_dir'] else out
+            return dict(mounts={'/': mount}, views=[dict(id='accueil', path='/', ready='body', require_content=True)],
+                        spa=True)
+    return fallback_policy(bare, sha)
+
+
 def fallback_policy(bare, sha):
     entries = ('index.html', 'web/index.html', 'frontend/index.html', 'public/index.html')
     paths = git(bare, 'ls-tree', '-r', '--name-only', sha, '--', *entries).splitlines()
     entry = next((entry for entry in entries if entry in paths), None)
     if entry is None:
-        raise FactoryError('prévoir .sfactory/capture ou une vue web rendue avec sfactory design configure')
+        raise FactoryError('prévoir .sfactory/capture ou une vue web rendue avec sf design configure')
     root = str(PurePosixPath(entry).parent)
     return dict(mounts={'/': root}, views=[dict(id='accueil', path='/', ready='body', require_content=True)])
 
@@ -95,7 +228,8 @@ def render(profile, paths, bare, checkout, folder, sha, native, views, web_chang
                                             project_hook=bool(hook))
         if not hook and (views or web_changed or not native):
             policy = profile.get('design')
-            web_policy = dict(policy, views=views or policy['views']) if policy else fallback_policy(bare, sha)
+            web_policy = (dict(policy, views=views or policy['views']) if policy
+                          else auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock.fileno()))
             pages.extend(capture(checkout, web_policy, folder, sha, deadline, lock.fileno(), screenshots_only=True))
     return pages
 

@@ -36,7 +36,7 @@ class Desk:
 
     def choose(self, name):
         self.project = name
-        active = ('queued', 'running', 'retry', 'clarify', 'design_resume')
+        active = ('queued', 'running', 'retry', 'clarify', 'design_resume', 'verify_resume')
         self.job = next((j['id'] for j in self.jobs() if j['state'] in active), None)
 
     def message(self, text):
@@ -55,9 +55,14 @@ class Desk:
         self.job = self.factory.submit(self.project, text, 'manual:' + uuid.uuid4().hex)
         desk_tasks.launch(self.store, 'run', self.job)
 
-    def resume(self):
+    def resume(self, feedback=''):
         job = self.store.job(self.job) if self.job else None
-        if not job or (job['state'] not in ('queued', 'running', 'retry', 'design_resume') and not can_resume_timeout(job)):
+        if not job:
+            raise FactoryError('Aucune exécution à reprendre.')
+        if job['state'] == 'failed' and not can_resume_timeout(job):
+            self.factory.resume(self.job, feedback)
+        elif (job['state'] not in ('queued', 'running', 'retry', 'design_resume', 'verify_resume')
+              and not can_resume_timeout(job)):
             raise FactoryError('Aucune exécution à reprendre.')
         if not controller_present(self.store.home, self.job):
             desk_tasks.launch(self.store, 'run', self.job)
@@ -92,6 +97,8 @@ class Desk:
                 lines.append('Coordinateur · ' + json.loads(detail)['text'])
             elif kind == 'planned' and job['plan']:
                 lines.append('Coordinateur · ' + '\n'.join(job['plan'].get('criteria', [])))
+            elif kind == 'resumed':
+                lines.append('Reprise · ' + detail)
             elif kind == 'verified':
                 lines.append('Candidat vérifié · ' + detail[:8])
         if job['state'] == 'failed' and job['feedback']:

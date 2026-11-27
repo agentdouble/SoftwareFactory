@@ -55,7 +55,8 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `memory PROJET` | Liste les parcours vérifiés du projet, leurs étapes, leur commande et la première et la dernière preuve. |
 | `status` ou `status ID` | Retourne la file ou le dossier détaillé en JSON. |
 | `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
-| `run ID` | Exécute la demande ou reprend après une interruption. |
+| `run ID [--resume]` | Exécute la demande ou reprend après une interruption (`--resume` reprend aussi une demande en échec). |
+| `resume ID [--feedback TEXTE]` | Reprend une demande en échec en re-vérifiant le candidat existant (ou relance les workers si `--feedback` est fourni). |
 | `import-orch PROJET TÂCHE --plan /chemin/orchestre.yaml` | Importe le titre, la demande et les critères d’une tâche existante dans un projet déjà enregistré. L’identifiant Orchestre sert de clé de rejeu. |
 | `verify-pr ID [--task TÂCHE]` | Rejoue les vérifications sur la version de fusion que GitHub prépare actuellement. Retourne un code d’échec si une PR est en échec ou si la vérification reste sans conclusion. |
 | `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
@@ -71,7 +72,7 @@ Le contrôleur compare les fichiers réellement modifiés au périmètre annonc�
 
 SQLite conserve les demandes et les événements. Un verrou par demande empêche deux contrôleurs de lancer la même exécution. Les sous-processus gérés conservent le verrou pendant leur vie. En cas d’arrêt brutal, la reprise conserve les traces et ouvre une nouvelle tentative à partir du dernier candidat enregistré, dans la limite des essais disponibles. La durée des demandes est illimitée par défaut. Pour fixer une échéance commune à toutes les tentatives, passer `--timeout SECONDES` à `sfactory init`. Les anciens profils à 900 secondes passent en durée illimitée. Les autres durées personnalisées sont conservées.
 
-Une demande arrêtée par l’ancien délai peut reprendre avec `sfactory run ID` ou, dans le terminal, en la sélectionnant avec `/demandes` puis `/reprendre`. Le contrôleur reprend la tentative interrompue, récupère les modifications des workers dans de nouveaux worktrees et rejoue les vérifications.
+Une demande interrompue ou en échec peut être reprise avec `sf resume ID` (ou `sf run ID --resume`) ou, dans le terminal, en la sélectionnant avec `/demandes` puis `/reprendre` (ou `/reprendre <consigne>` pour guider une nouvelle tentative). Sans consigne supplémentaire, si un candidat est déjà assemblé, le contrôleur relance d’abord la capture PR, les preuves, les tests et la revue sans refaire coder les workers, puis répare si un échec réel subsiste.
 
 Les worktrees, sorties d’agents, logs des checks et rapports `review.json` restent disponibles sous `~/.local/state/softwarefactory/runs/<id>/`. Le rapport de revue relie le verdict au SHA. `SFACTORY_HOME` ou l’option globale `--home` change le répertoire d’état. Utiliser ce runtime pour des dépôts de confiance sur la machine de développement. Une fusion ou un déploiement relève du circuit GitHub du projet.
 
@@ -139,7 +140,7 @@ Chaque rapport JSON relie les captures, les textes examinés et le verdict au SH
 
 Le coordinateur identifie les tâches qui modifient l’interface et prévoit comment montrer le résultat avec des données de test. À l’ouverture ou à la mise à jour d’une PR de tâche ou du candidat, sfactory rend le commit de la PR et insère ses captures dans la description. Il reconnaît aussi les fichiers web et les vues Swift des anciens plans. Les PNG restent accessibles avec les droits du dépôt GitHub sur la branche `sfactory-previews/pr-N`. Les liens ciblent le commit des images. Une nouvelle publication actualise la même section et conserve le texte des contributeurs.
 
-Pour le web, Chromium capture les vues à 390 et 1 440 px. Pour associer une vue à certains fichiers, ajouter par exemple `"paths": ["src/factures/*", "templates/facture.html"]` dans sa configuration. Un changement partagé qui ne correspond à aucune vue précise déclenche la capture de toutes les vues. Sans profil design, le contrôleur cherche un `index.html` statique à la racine ou dans `web/`, `frontend/` ou `public/`.
+Pour le web, Chromium capture les vues à 390 et 1 440 px. Pour associer une vue à certains fichiers, ajouter par exemple `"paths": ["src/factures/*", "templates/facture.html"]` dans sa configuration. Un changement partagé qui ne correspond à aucune vue précise déclenche la capture de toutes les vues. Sans profil design, le contrôleur détecte automatiquement un frontend avec `package.json` (`build`) et lockfile (à la racine ou dans `frontend/`, `web/`, `client/`, `app/`), exécute l’installation hors ligne et le build dans le sandbox puis sert `dist/` / `build/` / `out/`, ou sinon cherche un `index.html` statique.
 
 Sur macOS, pour une app AppKit construite avec SwiftPM, sfactory repère un XCTest qui montre la modification. Dans un checkout temporaire, il capture la fenêtre ou la vue après son remplissage et attend la réussite du test. Il publie uniquement la vue de l’app.
 

@@ -250,3 +250,69 @@ final class CartJourneyTests: XCTestCase {
         for body in (preview_assets.START, preview_assets.END + preview_assets.START, preview_assets.END * 2):
             with self.assertRaisesRegex(FactoryError, 'ambiguë'):
                 preview_assets.replace_section(body, 'capture')
+
+    def test_auto_web_build_detects_frontend_package_builds_dist_and_falls_back_to_local_node_modules(self):
+        (self.repo / 'index.html').unlink()
+        git(self.repo, 'rm', 'index.html')
+        self.commit_files({
+            'frontend/package.json': json.dumps({'name': 'web', 'scripts': {'build': 'vite build'}}),
+            'frontend/package-lock.json': '{"name":"web","lockfileVersion":3}\n',
+            'frontend/index.html': '<div id="root"></div><script type="module" src="/src/main.tsx"></script>',
+            'frontend/src/main.tsx': 'export const app = 1;\n',
+        })
+        spec = pr_previews.detect_web_build(self.repo)
+        self.assertEqual('frontend', spec['app_dir'])
+        self.assertEqual(['npm', '--prefix', 'frontend', 'ci', '--offline'], spec['install'])
+        self.assertEqual(['npm', '--prefix', 'frontend', 'run', 'build'], spec['build'])
+
+        # Simulate cold offline npm cache with local node_modules present in the registered repo
+        local_modules = self.repo / 'frontend' / 'node_modules'
+        local_modules.mkdir()
+        (local_modules / '.marker').write_text('ok')
+        seen_commands = []
+
+        def fake_sandbox(checkout, cmd, log, deadline, fd):
+            seen_commands.append(cmd)
+            if 'ci' in cmd:
+                raise FactoryError('npm offline cache miss')
+            self.assertTrue((checkout / 'frontend' / 'node_modules' / '.marker').is_file())
+            dist = checkout / 'frontend' / 'dist'
+            dist.mkdir(parents=True, exist_ok=True)
+            (dist / 'index.html').write_text('<main><h1>Formable</h1><p>Landing marketing</p></main>')
+
+        with patch('softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox):
+            result = self.publish()
+
+        self.assertEqual('published', result['state'])
+        self.assertEqual(2, result['images'])
+        self.assertEqual(
+            [['npm', '--prefix', 'frontend', 'ci', '--offline'], ['npm', '--prefix', 'frontend', 'run', 'build']],
+            seen_commands,
+        )
+        self.assertIn('accueil-1440.png', self.info['body'])
+
+    def test_spa_route_fallback_serves_index_without_hiding_missing_assets(self):
+        from softwarefactory.design import browser
+
+        (self.repo / 'dist').mkdir()
+        (self.repo / 'dist' / 'index.html').write_text('<main><h1>Studio</h1></main>')
+        policy = {'mounts': {'/': 'dist'}, 'spa': True}
+
+        class FakeRoute:
+            def __init__(self, url):
+                self.request = type('Req', (), {'url': url, 'method': 'GET'})()
+                self.result = None
+
+            def fulfill(self, **kwargs):
+                self.result = kwargs
+
+            def abort(self):
+                self.result = {'aborted': True}
+
+        spa_route = FakeRoute('http://sfactory.test/studio')
+        browser.serve(spa_route, self.repo, policy)
+        self.assertEqual(self.repo.resolve() / 'dist' / 'index.html', spa_route.result['path'])
+
+        missing_js = FakeRoute('http://sfactory.test/assets/missing.js')
+        browser.serve(missing_js, self.repo, policy)
+        self.assertEqual(404, missing_js.result['status'])
