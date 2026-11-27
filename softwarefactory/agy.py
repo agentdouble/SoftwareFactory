@@ -1,6 +1,7 @@
 import json
 import shutil
 
+from . import agy_profile
 from .agents import SCHEMAS, CommandAgent
 from .process import execute, git
 from .storage import FactoryError
@@ -20,6 +21,9 @@ def review_evidence(output, bare, base, candidate, proofs):
 
 
 class Agy(CommandAgent):
+    def environment(self):
+        return None
+
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
@@ -52,7 +56,7 @@ class Agy(CommandAgent):
         if schema:
             command.extend(['--json-schema', json.dumps(schema)])
         message = {'event': 'user', 'message': {'content': prompt}}
-        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', on_spawn=on_spawn)
+        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', env=self.environment(), on_spawn=on_spawn)
         result = None
         with log.open() as stream:
             for line in stream:
@@ -74,3 +78,8 @@ class Agy(CommandAgent):
             raise FactoryError(f'{role}: réponse agy incomplète{detail} · {log}')
         (output / 'message.txt').write_text(json.dumps(answer, ensure_ascii=False) if schema else answer)
         return answer
+
+
+class Agy2(Agy):
+    def environment(self):
+        return agy_profile.environment()

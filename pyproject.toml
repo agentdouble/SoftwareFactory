@@ -18,6 +18,7 @@ dependencies = [
 [project.scripts]
 sf = "softwarefactory.cli:main"
 sfactory = "softwarefactory.cli:main"
+agy2 = "softwarefactory.agy_profile:main"
 
 [tool.setuptools]
 packages = ["softwarefactory", "softwarefactory.design"]

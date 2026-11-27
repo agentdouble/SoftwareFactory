@@ -381,7 +381,7 @@ class Factory:
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
         inspection = 'Inspect git diff and actual code.'
-        if providers.for_role(profile, 'reviewer')['provider'] == 'agy' and self.agent is None:
+        if providers.for_role(profile, 'reviewer')['provider'] in providers.AGY_PROVIDERS and self.agent is None:
             patch, measured = agy.review_evidence(folder / 'reviewer', bare, job['base'], sha, measured)
             inspection = f'Read the controller-generated git diff at {patch}, the proof logs and the actual code using the file viewer.'
         extra_evidence = []

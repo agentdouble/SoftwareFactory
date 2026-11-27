@@ -3,15 +3,17 @@ import subprocess
 from pathlib import Path
 
 from .agents import Codex
-from .agy import Agy
+from . import agy_profile
+from .agy import Agy, Agy2
 from .claude import Claude
 from .storage import FactoryError
 
-ADAPTERS = {'codex': Codex, 'claude': Claude, 'agy': Agy}
-LABELS = {'codex': 'Codex', 'claude': 'Claude Code', 'agy': 'Antigravity (agy)'}
-SHORT_LABELS = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy'}
+ADAPTERS = {'codex': Codex, 'claude': Claude, 'agy': Agy, 'agy2': Agy2}
+AGY_PROVIDERS = frozenset({'agy', 'agy2'})
+LABELS = {'codex': 'Codex', 'claude': 'Claude Code', 'agy': 'Antigravity (agy)', 'agy2': 'Antigravity 2 (agy2)'}
+SHORT_LABELS = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy', 'agy2': 'Agy2'}
 COMMON_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
-EFFORTS = {'codex': (*COMMON_EFFORTS, 'ultra'), 'claude': COMMON_EFFORTS, 'agy': COMMON_EFFORTS}
+EFFORTS = {'codex': (*COMMON_EFFORTS, 'ultra'), 'claude': COMMON_EFFORTS, 'agy': COMMON_EFFORTS, 'agy2': COMMON_EFFORTS}
 
 ROLES = ('coordinator', 'worker', 'reviewer')
 ROLE_LABELS = {
@@ -235,7 +237,7 @@ def available_models(provider):
         return _codex_models()
     if provider == 'claude':
         return _claude_models()
-    return _agy_models()
+    return _agy_models(agy_profile.environment() if provider == 'agy2' else None)
 
 
 def _codex_models():
@@ -283,9 +285,9 @@ def _claude_models():
     return rows
 
 
-def _agy_models():
+def _agy_models(env=None):
     try:
-        proc = subprocess.run(['agy', 'models'], capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(['agy', 'models'], capture_output=True, text=True, timeout=5, env=env)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:

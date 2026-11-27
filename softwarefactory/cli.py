@@ -84,7 +84,7 @@ def parser():
     settings_cmd.add_argument('--role', choices=[*providers.ROLES, 'all'],
                               help='rôle à configurer : coordinator, worker, reviewer ou all')
     settings_cmd.add_argument('--provider', choices=list(providers.ADAPTERS),
-                              help='moteur à utiliser : codex, claude ou agy')
+                              help='moteur à utiliser : codex, claude, agy ou agy2')
     settings_cmd.add_argument('--effort', help='niveau d’effort de raisonnement')
     model_group = settings_cmd.add_mutually_exclusive_group()
     model_group.add_argument('--model', help='modèle spécifique à utiliser')

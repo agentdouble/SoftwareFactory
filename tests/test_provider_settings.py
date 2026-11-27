@@ -64,7 +64,7 @@ class ProviderTest(unittest.TestCase):
         with self.assertRaises(FactoryError):
             providers.select(store, 'agy', 'ultra')
         selected, efforts = providers.preferences(Factory(store.home).store)
-        self.assertEqual(('codex', {'codex': 'ultra', 'claude': 'low', 'agy': 'medium'}), (selected, efforts))
+        self.assertEqual(('codex', {'codex': 'ultra', 'claude': 'low', 'agy': 'medium', 'agy2': 'high'}), (selected, efforts))
         self.assertEqual('high', providers.adapter({}).effort)
 
     def test_legacy_queued_request_only_groups_with_high_effort(self):

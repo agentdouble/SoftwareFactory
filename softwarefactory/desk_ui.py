@@ -290,7 +290,7 @@ class Workspace:
         values = [(DEFAULT_MODEL, 'Modèle par défaut'), (CUSTOM_MODEL, 'Modèle personnalisé…')]
         discovered = self.model_cache.get(provider)
         if discovered is None:
-            if provider == 'agy':
+            if provider in providers.AGY_PROVIDERS:
                 discovered = []
             else:
                 discovered = providers.available_models(provider)
@@ -417,7 +417,7 @@ class Workspace:
                 else:
                     current = DEFAULT_MODEL
                 title = f'Modèle · {self._role_title()} · {providers.LABELS[name]}'
-                if name == 'agy' and name not in self.model_cache:
+                if name in providers.AGY_PROVIDERS and name not in self.model_cache:
                     self.notice = 'Chargement des modèles Antigravity…'
                     if name not in self.loading_models and getattr(self, 'app', None) and self.app.is_running:
                         self.app.create_background_task(self.load_models(name))
