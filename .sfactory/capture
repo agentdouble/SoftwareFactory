@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -190,7 +192,7 @@ def render_with_pillow(lines, output_path, image_mod, draw_mod, font_mod):
 
     row_height = max(line_heights, default=font_size) + line_gap
     width = max(560, int(max_width) + padding_x * 2 + 8)
-    height = max(120, padding_y * 2 + row_height * len(lines) - (line_gap if lines else 0))
+    height = max(120, padding_y * 2 + row_height * len(lines) - (line_gap if lines else 0) + 8)
 
     bg = (22, 27, 34)
     fg = (230, 237, 243)
@@ -252,7 +254,7 @@ def main():
     if len(sys.argv) < 2:
         print('Usage: capture <output_dir> [changed_paths...]', file=sys.stderr)
         return 2
-    output_dir = Path(sys.argv[1])
+    output_dir = Path(sys.argv[1]).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         work_dir = Path(tmp)
