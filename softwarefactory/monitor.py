@@ -57,11 +57,15 @@ def agent_runs(events, state, plan):
                 item.update(pid=payload['pid'], start=when)
             else:
                 item.update(state=payload['state'], end=when)
-        elif kind in ('question', 'planned', 'verified', 'worker_finished'):
+        elif kind == 'verified':
+            item = nodes.get(('reviewer', ''))
+            if item and item['state'] == 'working':
+                item.update(state='done', end=when)
+        elif kind in ('question', 'planned', 'worker_finished'):
             if kind == 'worker_finished':
                 item = node('worker', json.loads(detail)[0])
             else:
-                item = node('reviewer' if kind == 'verified' else 'coordinator')
+                item = node('coordinator')
             if item['state'] == 'working':
                 item.update(state='done', end=when)
         elif kind in ('interrupted', 'retry', 'failed'):
