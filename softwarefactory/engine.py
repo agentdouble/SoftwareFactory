@@ -14,15 +14,32 @@ from .storage import FactoryError, Store
 from .task_prs import origin, publish_pending
 
 
+OPTIONAL_AGENTS = ('reviewer',)
+
+
+def _validate_optional_agents(names):
+    if isinstance(names, (str, bytes)):
+        raise FactoryError(f'agent non désactivable: {names!r}')
+    try:
+        items = list(names)
+    except TypeError as exc:
+        raise FactoryError(f'agent non désactivable: {names!r}') from exc
+    for name in items:
+        if not isinstance(name, str) or name not in OPTIONAL_AGENTS:
+            raise FactoryError(f'agent non désactivable: {name!r}')
+    return sorted(set(items))
+
+
 class Factory:
     def __init__(self, home=None, agent: Agent | None = None):
         self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
         self.agent = agent or Codex()
 
     def register(self, project, repo, checks=(), branch=None, parallel=2, attempts=2,
-                 timeout=900, max_tasks=6, protected=(), model=None, *, replace=True):
+                 timeout=900, max_tasks=6, protected=(), model=None, disabled_agents=(), *, replace=True):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
+        disabled = _validate_optional_agents(disabled_agents)
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
         if self.store.home.is_relative_to(root):
             raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
@@ -34,12 +51,20 @@ class Factory:
             raise FactoryError('les budgets doivent être positifs')
         self.store.register(project, dict(repo=str(root), branch=branch, checks=checks, parallel=parallel,
                                          attempts=attempts, timeout=timeout, max_tasks=max_tasks,
-                                         protected=list(protected), model=model), replace=replace)
+                                         protected=list(protected), model=model, disabled_agents=disabled),
+                            replace=replace)
 
-    def submit(self, project, request, source, case_key=None):
+    def submit(self, project, request, source, case_key=None, *, disable_agents=(), enable_agents=()):
         if not request.strip() or not source.strip():
             raise FactoryError('demande et identifiant source requis')
+        disabled_override = set(_validate_optional_agents(disable_agents))
+        enabled_override = set(_validate_optional_agents(enable_agents))
+        conflict = sorted(disabled_override & enabled_override)
+        if conflict:
+            raise FactoryError(f"agent à la fois activé et désactivé: {', '.join(conflict)}")
         profile = self.store.profile(project)
+        base_disabled = _validate_optional_agents(profile.get('disabled_agents', ()))
+        profile['disabled_agents'] = sorted((set(base_disabled) | disabled_override) - enabled_override)
         profile['github_origin'] = origin(profile['repo'])[1]
         base = git(profile['repo'], 'rev-parse', '--verify', 'refs/heads/' + profile['branch'])
         return self.store.submit(project, source, request, profile, base, case_key)
@@ -163,19 +188,24 @@ class Factory:
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
         reports = run_checks(self.store, key, sha, checks, verification, folder, deadline, lock_fd)
-        review_tree = folder / 'review'
-        git(bare, 'worktree', 'add', '--detach', review_tree, sha)
-        prompt = (
-            f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
-            'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
-            'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
-            'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
-            'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
-            + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
-        self.store.record(key, 'review_started', sha)
-        review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
-        (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
-        verdict(review, plan['criteria'])
+        if 'reviewer' in profile.get('disabled_agents', []):
+            self.store.record(key, 'review_skipped', sha)
+            (folder / 'review.json').write_text(json.dumps(
+                {'sha': sha, 'review': None, 'skipped': 'reviewer'}, ensure_ascii=False, indent=2))
+        else:
+            review_tree = folder / 'review'
+            git(bare, 'worktree', 'add', '--detach', review_tree, sha)
+            prompt = (
+                f'Review this candidate {sha} against base {job["base"]}. Inspect git diff and actual code. '
+                'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
+                'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
+                'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
+                'when they leave the requested behavior unverified. Do not change files. Executed checks and output: '
+                + json.dumps(reports) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+            self.store.record(key, 'review_started', sha)
+            review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
+            (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
+            verdict(review, plan['criteria'])
         self.store.record(key, 'verified', sha, state='verified', feedback='')
 
     def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model):
