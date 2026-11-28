@@ -23,6 +23,8 @@ def event_message(event):
         return f'Test {json.loads(detail)[1]} réussi.'
     if kind == 'review_started':
         return 'Le vérificateur relit le candidat et les résultats des tests.'
+    if kind == 'review_skipped':
+        return 'Vérificateur désactivé · revue ignorée'
     if kind == 'retry':
         return f'Échec de la tentative · {detail}'
     if kind == 'task_pr':

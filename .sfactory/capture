@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from softwarefactory.monitor import snapshot
+from softwarefactory.storage import Store
+from softwarefactory.terminal import frame
+
+FONT_CANDIDATES = (
+    '/System/Library/Fonts/Menlo.ttc',
+    '/System/Library/Fonts/SFNSMono.ttf',
+    '/System/Library/Fonts/Monaco.ttf',
+    '/System/Library/Fonts/Supplemental/Courier New.ttf',
+    '/Library/Fonts/SF-Mono-Regular.otf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf',
+)
+
+SWIFT_RENDER_SCRIPT = r'''import AppKit
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+    fputs("Usage: render <input.txt> <output.png>\n", stderr)
+    exit(2)
+}
+
+let inputURL = URL(fileURLWithPath: args[1])
+let outputURL = URL(fileURLWithPath: args[2])
+let text = try String(contentsOf: inputURL, encoding: .utf8)
+
+let font = NSFont(name: "Menlo-Regular", size: 18)
+    ?? NSFont.monospacedSystemFont(ofSize: 18, weight: .regular)
+
+let paragraph = NSMutableParagraphStyle()
+paragraph.lineSpacing = 8
+
+let bgColor = NSColor(srgbRed: 22.0 / 255.0, green: 27.0 / 255.0, blue: 34.0 / 255.0, alpha: 1.0)
+let textColor = NSColor(srgbRed: 230.0 / 255.0, green: 237.0 / 255.0, blue: 243.0 / 255.0, alpha: 1.0)
+let accentColor = NSColor(srgbRed: 121.0 / 255.0, green: 192.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+let dimColor = NSColor(srgbRed: 139.0 / 255.0, green: 148.0 / 255.0, blue: 158.0 / 255.0, alpha: 1.0)
+
+let attributed = NSMutableAttributedString()
+let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+for (index, rawLine) in lines.enumerated() {
+    let line = String(rawLine)
+    let color: NSColor
+    if index == 0 {
+        color = accentColor
+    } else if line.hasPrefix("› ") {
+        color = dimColor
+    } else {
+        color = textColor
+    }
+    let suffix = index < lines.count - 1 ? "\n" : ""
+    attributed.append(NSAttributedString(string: line + suffix, attributes: [
+        .font: font,
+        .foregroundColor: color,
+        .paragraphStyle: paragraph,
+    ]))
+}
+
+let paddingX: CGFloat = 28
+let paddingY: CGFloat = 22
+let textSize = attributed.size()
+let width = max(560, Int(ceil(textSize.width)) + Int(paddingX * 2) + 8)
+let height = max(120, Int(ceil(textSize.height)) + Int(paddingY * 2) + 8)
+
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: width,
+    pixelsHigh: height,
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+) else {
+    fputs("Failed to allocate NSBitmapImageRep\n", stderr)
+    exit(1)
+}
+rep.size = NSSize(width: width, height: height)
+
+guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+    fputs("Failed to create NSGraphicsContext\n", stderr)
+    exit(1)
+}
+
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = ctx
+bgColor.setFill()
+NSRect(x: 0, y: 0, width: width, height: height).fill()
+
+let drawRect = NSRect(
+    x: paddingX,
+    y: paddingY,
+    width: CGFloat(width) - paddingX * 2,
+    height: CGFloat(height) - paddingY * 2
+)
+attributed.draw(in: drawRect)
+NSGraphicsContext.restoreGraphicsState()
+
+guard let png = rep.representation(using: .png, properties: [:]) else {
+    fputs("Failed to encode PNG\n", stderr)
+    exit(1)
+}
+try png.write(to: outputURL)
+'''
+
+
+def record_common_attempt(store, job, candidate):
+    plan = {
+        'tasks': [{'id': 'interface', 'depends_on': [], 'instructions': 'Mettre à jour le rendu'}],
+        'criteria': ['affichage conforme'],
+        'checks': [],
+    }
+    store.record(job, 'running', '1', state='running', attempt=1)
+    store.record(job, 'coordinator_started')
+    store.record(job, 'planned', 'interface', plan=json.dumps(plan))
+    store.record(job, 'worker_started', 'interface')
+    store.record(job, 'agent_spawned', json.dumps(dict(role='worker', task='interface', pid=42)))
+    store.record(job, 'agent_exited', json.dumps(dict(role='worker', task='interface', state='done')))
+    store.record(job, 'worker_finished', json.dumps(['interface', candidate, ['softwarefactory/monitor.py']]))
+    store.record(job, 'integrated', candidate, candidate=candidate)
+
+
+def build_frames(store_root):
+    candidate = 'abc123456789'
+    store = Store(store_root)
+
+    skipped = store.submit(
+        'app', 'skipped-1', 'Demande sans vérificateur', {'disabled_agents': ['reviewer']}, 'base123', None
+    )
+    record_common_attempt(store, skipped, candidate)
+    store.record(skipped, 'review_skipped', candidate)
+    store.record(skipped, 'verified', candidate, state='verified')
+
+    reviewed = store.submit(
+        'app', 'reviewed-1', 'Demande avec vérificateur', {}, 'base123', None
+    )
+    record_common_attempt(store, reviewed, candidate)
+    store.record(reviewed, 'review_started', candidate)
+    store.record(reviewed, 'agent_spawned', json.dumps(dict(role='reviewer', task='', pid=43)))
+    store.record(reviewed, 'agent_exited', json.dumps(dict(role='reviewer', task='', state='done')))
+    store.record(reviewed, 'verified', candidate, state='verified')
+
+    return (
+        frame(snapshot(store, skipped)['job']),
+        frame(snapshot(store, reviewed)['job']),
+    )
+
+
+def render_with_pillow(lines, output_path, image_mod, draw_mod, font_mod):
+    font_size = 18
+    font = None
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).is_file():
+            try:
+                font = font_mod.truetype(candidate, font_size)
+                break
+            except OSError:
+                continue
+    if font is None:
+        try:
+            font = font_mod.load_default(size=font_size)
+        except TypeError:
+            font = font_mod.load_default()
+
+    padding_x = 28
+    padding_y = 22
+    line_gap = 8
+
+    probe = image_mod.new('RGB', (1, 1))
+    probe_draw = draw_mod.Draw(probe)
+    max_width = 0
+    line_heights = []
+    for line in lines:
+        bbox = probe_draw.textbbox((0, 0), line or ' ', font=font)
+        max_width = max(max_width, bbox[2] - bbox[0], bbox[2])
+        line_heights.append(max(font_size, bbox[3] - bbox[1]))
+
+    row_height = max(line_heights, default=font_size) + line_gap
+    width = max(560, int(max_width) + padding_x * 2 + 8)
+    height = max(120, padding_y * 2 + row_height * len(lines) - (line_gap if lines else 0))
+
+    bg = (22, 27, 34)
+    fg = (230, 237, 243)
+    accent = (121, 192, 255)
+    dim = (139, 148, 158)
+
+    image = image_mod.new('RGB', (width, height), color=bg)
+    draw = draw_mod.Draw(image)
+    y = padding_y
+    for idx, line in enumerate(lines):
+        if idx == 0:
+            color = accent
+        elif line.startswith('› '):
+            color = dim
+        else:
+            color = fg
+        draw.text((padding_x, y), line, font=font, fill=color)
+        y += row_height
+    image.save(str(output_path), format='PNG')
+
+
+def render_with_swift(lines, output_path, swift_bin, work_dir):
+    script_path = work_dir / 'render.swift'
+    if not script_path.exists():
+        script_path.write_text(SWIFT_RENDER_SCRIPT, encoding='utf-8')
+    text_path = work_dir / (output_path.stem + '.txt')
+    text_path.write_text('\n'.join(lines) or ' ', encoding='utf-8')
+    result = subprocess.run(
+        [str(swift_bin), str(script_path), str(text_path), str(output_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f'{swift_bin} failed with code {result.returncode}: {detail}')
+
+
+def render_png(lines, output_path, work_dir):
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        pass
+    else:
+        render_with_pillow(lines, output_path, Image, ImageDraw, ImageFont)
+        return
+
+    swift_bin = Path('/usr/bin/swift')
+    if sys.platform == 'darwin' and swift_bin.is_file():
+        render_with_swift(lines, output_path, swift_bin, work_dir)
+        return
+
+    raise RuntimeError(
+        'Cannot rasterize terminal frames: neither Pillow nor macOS /usr/bin/swift is available.'
+    )
+
+
+def main():
+    if len(sys.argv) < 2:
+        print('Usage: capture <output_dir> [changed_paths...]', file=sys.stderr)
+        return 2
+    output_dir = Path(sys.argv[1])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        work_dir = Path(tmp)
+        disabled_lines, enabled_lines = build_frames(work_dir / 'store')
+        targets = (
+            (disabled_lines, output_dir / 'terminal-review-disabled.png'),
+            (enabled_lines, output_dir / 'terminal-review-enabled.png'),
+        )
+        for lines, target in targets:
+            render_png(lines, target, work_dir)
+            if not target.is_file() or target.stat().st_size == 0:
+                raise RuntimeError(f'Empty or missing PNG output: {target}')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)
