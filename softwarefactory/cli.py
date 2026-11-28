@@ -14,6 +14,7 @@ from .design import cli as design_cli
 from .engine import Factory
 from .github import deliver
 from .pr_verification import verify_pull_requests
+from .process import git
 from .progress import run_with_progress
 from .storage import Busy, FactoryError
 from .terminal import follow
@@ -57,6 +58,11 @@ def parser():
     resume = commands.add_parser('resume', help='reprendre une demande en échec ou interrompue')
     resume.add_argument('job')
     resume.add_argument('--feedback', default='', help='consigne supplémentaire pour relancer les workers')
+    revise = commands.add_parser('revise', help='demander une modification sur une demande ou une PR')
+    revise.add_argument('target', help='identifiant de demande ou numéro de PR (ex: #12)')
+    revise.add_argument('feedback', help='modification demandée')
+    revise.add_argument('--project', help='nom du projet si plusieurs dépôts partagent le même numéro de PR')
+    revise.add_argument('--no-run', action='store_true', help='enregistrer la révision sans lancer immédiatement')
     status = commands.add_parser('status', help='consulter la file ou une demande et son historique')
     status.add_argument('job', nargs='?')
     memory = commands.add_parser('memory', help='consulter les parcours vérifiés du projet')
@@ -137,6 +143,16 @@ def dispatch(factory, args):
     if args.command == 'resume':
         factory.resume(args.job, args.feedback)
         return run_with_progress(factory, args.job)
+    if args.command == 'revise':
+        try:
+            repo = git(Path.cwd(), 'rev-parse', '--show-toplevel')
+        except FactoryError:
+            repo = None
+        job_id = factory.resolve_job(args.target, repo=repo, project=args.project)
+        factory.revise(job_id, args.feedback)
+        if args.no_run:
+            return {'id': job_id, 'state': 'retry'}
+        return run_with_progress(factory, job_id)
     if args.command == 'answer':
         factory.answer(args.job, args.text)
         return {'id': args.job, 'state': 'queued'}

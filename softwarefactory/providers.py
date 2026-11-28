@@ -34,6 +34,7 @@ ROLE_GROUPS = {
     'design-reviewer': 'reviewer',
     'merge-reviewer': 'reviewer',
     'diagnostician': 'reviewer',
+    'revision-router': 'reviewer',
     'screenshot-locator': 'reviewer',
     'bug-hunter': 'reviewer',
     'qa-auditor': 'reviewer',

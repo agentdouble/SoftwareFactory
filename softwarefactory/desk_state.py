@@ -94,6 +94,36 @@ class Desk:
         if not controller_present(self.store.home, self.job):
             desk_tasks.launch(self.store, 'run', self.job)
 
+    def tracked_pr_numbers(self):
+        numbers = []
+        seen = set()
+        for row in self.jobs():
+            for num in self.store.job_pr_numbers(row['id']):
+                if num not in seen:
+                    seen.add(num)
+                    numbers.append(num)
+        return numbers
+
+    def revise(self, raw_text):
+        text = str(raw_text or '').strip()
+        if not text:
+            raise FactoryError('Décrire la modification après /modifier, par exemple /modifier #12 Aligner le bouton.')
+        match = re.match(r'^#(\d+)(?:\s+(.*))?$', text, re.S)
+        if match:
+            pr_number, feedback = match[1], (match[2] or '').strip()
+            if not feedback:
+                raise FactoryError(f'Décrire la modification pour la PR #{pr_number}.')
+            job_id = self.factory.resolve_job('#' + pr_number, repo=self.repo, project=self.project)
+        else:
+            if not self.job:
+                raise FactoryError('Sélectionner une demande avec /demandes ou préciser #PR, ex. /modifier #12 …')
+            job_id, feedback = self.job, text
+        self.factory.revise(job_id, feedback)
+        self.job = job_id
+        if not controller_present(self.store.home, job_id):
+            desk_tasks.launch(self.store, 'run', job_id)
+        return job_id, feedback
+
     def enqueue(self, prs, mode):
         reviewer = providers.role_config(self.store, 'reviewer')
         merge_queue.enqueue(
@@ -126,6 +156,8 @@ class Desk:
                 lines.append('Coordinateur · ' + '\n'.join(job['plan'].get('criteria', [])))
             elif kind == 'resumed':
                 lines.append('Reprise · ' + detail)
+            elif kind == 'revision_requested':
+                lines.append('Modification · ' + detail)
             elif kind == 'web_health':
                 row = json.loads(detail)
                 if row.get('state') == 'failed':

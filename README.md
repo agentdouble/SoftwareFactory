@@ -59,6 +59,7 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `answer ID "Précision"` | Joint une réponse à la question du coordinateur et remet la demande en file. |
 | `run ID [--resume]` | Exécute la demande ou reprend après une interruption (`--resume` reprend aussi une demande en échec). |
 | `resume ID [--feedback TEXTE]` | Reprend une demande en échec en re-vérifiant le candidat existant (ou relance les workers si `--feedback` est fourni). |
+| `revise CIBLE TEXTE [--project PROJET] [--no-run]` | Demande une modification sur une demande ou une PR (`#12` ou `ID`) en mettant à jour la même PR. |
 | `import-orch PROJET TÂCHE --plan /chemin/orchestre.yaml` | Importe le titre, la demande et les critères d’une tâche existante dans un projet déjà enregistré. L’identifiant Orchestre sert de clé de rejeu. |
 | `verify-pr ID [--task TÂCHE]` | Rejoue les vérifications sur la version de fusion que GitHub prépare actuellement. Retourne un code d’échec si une PR est en échec ou si la vérification reste sans conclusion. |
 | `approve ID SHA` | Exporte le candidat vérifié dans le dépôt source sous `factory/ID`. Le SHA et la base locale sont contrôlés. |
@@ -91,8 +92,9 @@ SoftwareFactory combine cinq couches complémentaires pour détecter les bugs av
 
 `sf kanban install` relie bidirectionnellement SoftwareFactory au fichier `~/.local/state/mimpli/kanban.json` surveillé en direct par Mimpli :
 
-- **Mimpli → `sf`** : un LaunchAgent macOS (`com.agentdouble.softwarefactory-kanban`) utilise `WatchPaths` (avec `AbandonProcessGroup` pour laisser les workers détachés vivre après le passage). Chaque nouvelle carte `Todo` liée à un projet Git enregistre le projet si besoin, soumet la demande (`source="mimpli:<uuid>"`) et lance l’exécution dans la limite `--max-parallel` (2 par défaut). Glisser une carte en échec ou interrompue dans `Todo` la relance via `resume`.
+- **Mimpli → `sf`** : un LaunchAgent macOS (`com.agentdouble.softwarefactory-kanban`) utilise `WatchPaths` (avec `AbandonProcessGroup` pour laisser les workers détachés vivre après le passage). Chaque nouvelle carte `Todo` liée à un projet Git enregistre le projet si besoin, soumet la demande (`source="mimpli:<uuid>"`) et lance l’exécution dans la limite `--max-parallel` (2 par défaut). Glisser une carte en échec ou interrompue dans `Todo` la relance via `resume`. Depuis une carte en `Review` (ou en `Attention` sur une question du coordinateur), envoyer un retour (`review_feedback`) déclenche directement la révision sur la même PR ou répond à la question, vide le champ immédiatement et fait repasser la carte en `In Progress` jusqu’à la nouvelle vérification.
 - **`sf` → Mimpli** : chaque nouvelle demande créée dans `sf` (terminal ou CLI) crée aussi sa carte dans Mimpli, et toutes les cartes liées se mettent à jour en direct (`In Progress`, étape active, puces de PR cliquables, `Review` une fois vérifié, mise en évidence `Attention` en cas de question ou d’échec, `Done` après fusion via `/merge-agent`).
+- **Révision de PR depuis `sf`** : `/modifier <consigne>` (ou `/modifier #12 <consigne>`) et `sf revise #12 "<consigne>"` utilisent le même moteur de révision intelligent (`revision-router` cible uniquement les workers concernés ou demande au coordinateur d’ajuster le plan si des fichiers ou critères changent), annulent toute file `/merge-agent` en attente sur la PR, et poussent sur la même PR existante avant de rejouer preuves, captures et revue.
 
 Pickagent peut appeler `import-orch` puis `run` avec l’identifiant retourné ou laisser `work` consommer la file. Le branchement aux boards et la politique de fusion appartiennent à chaque projet.
 

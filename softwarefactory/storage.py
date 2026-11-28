@@ -1,5 +1,6 @@
 import fcntl
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -250,6 +251,67 @@ class Store:
         with self.connection() as db:
             return latest_task_prs(db, job)
 
+    def job_pr_numbers(self, job):
+        numbers = set()
+        with self.connection() as db:
+            for row in db.execute('SELECT url FROM task_outputs WHERE job=? AND url!=?', (job, '')):
+                num = pr_number_from_url(row['url'])
+                if num is not None:
+                    numbers.add(num)
+            for row in db.execute("SELECT detail FROM events WHERE job=? AND kind='pr_opened'", (job,)):
+                num = pr_number_from_url(row['detail'])
+                if num is not None:
+                    numbers.add(num)
+        return sorted(numbers)
+
+    def find_job_by_pr(self, pr_number, *, slug=None, repo=None, project=None):
+        target = int(pr_number)
+        slug_cf = slug.casefold() if slug else None
+        repo_str = str(Path(repo).resolve()) if repo else None
+        candidates = []
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT t.job, t.url, t.slug, j.project, j.profile
+                   FROM task_outputs t JOIN jobs j ON t.job=j.id
+                   WHERE t.url != '' ORDER BY t.seq DESC"""
+            ).fetchall()
+            for row in rows:
+                if pr_number_from_url(row['url']) != target:
+                    continue
+                profile = json.loads(row['profile'])
+                if project and row['project'] != project:
+                    continue
+                if repo_str and profile.get('repo') != repo_str:
+                    continue
+                row_slug = (row['slug'] or profile.get('github_origin') or '').casefold()
+                if slug_cf and row_slug and row_slug != slug_cf:
+                    continue
+                if row['job'] not in candidates:
+                    candidates.append(row['job'])
+            ev_rows = db.execute(
+                """SELECT e.job, e.detail, j.project, j.profile
+                   FROM events e JOIN jobs j ON e.job=j.id
+                   WHERE e.kind='pr_opened' ORDER BY e.seq DESC"""
+            ).fetchall()
+            for row in ev_rows:
+                if pr_number_from_url(row['detail']) != target:
+                    continue
+                profile = json.loads(row['profile'])
+                if project and row['project'] != project:
+                    continue
+                if repo_str and profile.get('repo') != repo_str:
+                    continue
+                row_slug = (profile.get('github_origin') or '').casefold()
+                if slug_cf and row_slug and row_slug != slug_cf:
+                    continue
+                if row['job'] not in candidates:
+                    candidates.append(row['job'])
+        if not candidates:
+            raise FactoryError(f'Aucune demande SoftwareFactory trouvée pour la PR #{target}.')
+        if len(candidates) > 1 and not repo_str and not slug_cf and not project:
+            raise FactoryError(f'Plusieurs projets ont une PR #{target}. Préciser --project ou l’identifiant de demande.')
+        return candidates[0]
+
     def directory(self, job):
         self.job(job)
         path = self.home / 'runs' / job
@@ -264,6 +326,11 @@ class Store:
             except BlockingIOError as exc:
                 raise Busy('demande déjà en cours') from exc
             yield handle.fileno()
+
+
+def pr_number_from_url(url):
+    match = re.search(r'/pull/(\d+)(?:/|$)', str(url or ''))
+    return int(match[1]) if match else None
 
 
 def latest_task_prs(db, job):

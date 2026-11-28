@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, bug_hunt, bugs, providers, web_health
+from . import agy, bug_hunt, bugs, merge_queue, providers, web_health
 from .agents import Agent, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
@@ -17,7 +17,7 @@ from .pr_verification import verify_pull_requests
 from .process import git
 from .project_memory import catalog, freeze_regressions, inspect_base
 from .proofs import ProofFailure, retry_owners, run_proofs, validate_proofs
-from .repair import RepairNeeded, request_repair
+from .repair import RepairNeeded, request_repair, route_revision
 from .storage import FactoryError, Store
 from .task_prs import check_task_previews, origin, publish_pending
 from .task_tree import RecoveryError, restore_worker
@@ -95,6 +95,7 @@ class Factory:
                                                   if e['kind'] == 'pr_screenshots')}
         data['pr_screenshots'] = list(latest_previews.values())
         data['signals'] = self.store.signals(job)
+        data['revisions'] = [e['detail'] for e in data['events'] if e['kind'] == 'revision_requested']
         data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))
         return data
@@ -142,6 +143,67 @@ class Factory:
                 state=next_state,
                 profile=json.dumps(profile),
                 feedback=next_feedback,
+            )
+
+    def resolve_job(self, target, *, repo=None, project=None):
+        raw = str(target or '').strip()
+        if not raw:
+            raise FactoryError('Identifiant de demande ou numéro de PR requis.')
+        pr_match = re.fullmatch(r'#?(\d+)', raw)
+        if pr_match:
+            slug = origin(repo)[1] if repo and Path(repo).is_dir() else None
+            return self.store.find_job_by_pr(int(pr_match[1]), slug=slug, repo=repo, project=project)
+        return self.store.job(raw)['id']
+
+    def revise(self, job, feedback):
+        note = str(feedback or '').strip()
+        if not note:
+            raise FactoryError('Une consigne de modification est requise.')
+        with self.store.claim(job):
+            data = self.store.job(job)
+            events = self.store.events(job)
+            if data['state'] == 'merged':
+                raise FactoryError('Cette PR est déjà fusionnée. Soumettre une nouvelle demande.')
+            merged_urls = {
+                e['detail'] for e in events if e['kind'] in ('merged', 'task_pr_merged') and e.get('detail')
+            }
+            opened_task_urls = [p['url'] for p in self.store.task_prs(job) if p.get('state') == 'opened' and p.get('url')]
+            if opened_task_urls and all(url in merged_urls for url in opened_task_urls):
+                raise FactoryError('Cette PR est déjà fusionnée. Soumettre une nouvelle demande.')
+            if data['state'] == 'clarify':
+                raise FactoryError('Une question est en attente ; répondre avant de demander une modification.')
+            if (
+                data['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume')
+                or can_resume_timeout(data)
+            ):
+                raise FactoryError('Cette demande est déjà en cours de traitement.')
+            if data['state'] not in ('verified', 'approved', 'pr_opened', 'failed'):
+                raise FactoryError(f"Impossible de modifier une demande dans l’état {data['state']}.")
+            slug = data['profile'].get('github_origin')
+            if not slug and Path(data['profile'].get('repo', '')).is_dir():
+                slug = origin(data['profile']['repo'])[1]
+            pr_numbers = self.store.job_pr_numbers(job)
+            if slug and pr_numbers:
+                merge_queue.cancel_prs(self.store, slug, pr_numbers)
+            profile = dict(data['profile'])
+            design = design_settings(self.store, data['project'], profile)
+            if design:
+                profile['design'] = design
+            profile['attempts'] = max(profile.get('attempts', 2), data['attempt'] + 2)
+            if (
+                profile.get('timeout') is not None
+                and not legacy_default(profile)
+                and data['elapsed'] >= profile['timeout']
+            ):
+                profile['timeout'] = None
+                profile.pop('timeout_explicit', None)
+            self.store.record(
+                job,
+                'revision_requested',
+                note,
+                state='retry',
+                profile=json.dumps(profile),
+                feedback=note,
             )
 
     def run(self, job):
@@ -215,20 +277,49 @@ class Factory:
         workspace = folder / 'integration'
         git(bare, 'worktree', 'add', '--detach', workspace, base)
         plan = job['plan']
+        events = self.store.events(key)
+        revisions = [e['detail'] for e in events if e['kind'] == 'revision_requested']
+        pending_revision = None
+        for ev in reversed(events):
+            if ev['kind'] in (
+                'revision_requested', 'repair', 'planned', 'integrated',
+                'verified', 'resumed', 'answer', 'design_answer',
+            ):
+                if ev['kind'] == 'revision_requested':
+                    pending_revision = ev['detail']
+                break
+        revision_selected = None
+        previous_plan = None
+        if pending_revision and plan is not None and job['candidate']:
+            def route_prompt(prompt_text):
+                return self._invoke(key, 'revision-router', '', prompt_text, workspace, folder / 'revision-router',
+                                    deadline, lock_fd, profile['model'])
+            decision = route_revision(pending_revision, plan, self.store.task_prs(key), route_prompt)
+            self.store.record(key, 'revision_routed', json.dumps(decision, ensure_ascii=False))
+            if decision['replan']:
+                previous_plan = plan
+                plan = None
+            else:
+                revision_selected = decision['tasks']
         memory = (inspect_base(self.store, job, bare, folder, deadline, lock_fd)
                   if plan is None else plan.get('regressions', []))
         guardrails = bugs.project_guardrails(self.store, job['project'], profile)
-        context = json.dumps({
+        context_payload = {
             'project_memory': memory,
             'project_bugs': guardrails,
             'design': {k: profile['design'].get(k) for k in ('font', 'references', 'views')} if 'design' in profile else None,
-            'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in self.store.events(key)
+            'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in events
                                                          if event['kind'] in ('question', 'answer')],
+            'revisions': revisions,
+            'existing_task_ids': [p['task'] for p in self.store.task_prs(key)],
             'feedback': job['feedback'], 'protected_paths': profile['protected'],
             'project': job['project'], 'repository': profile.get('github_origin') or profile['repo'],
             'target_branch': profile['branch'], 'base_commit': job['base'],
             'production_branch': profile.get('production_branch'),
-        }, ensure_ascii=False)
+        }
+        if previous_plan is not None:
+            context_payload['previous_plan'] = previous_plan
+        context = json.dumps(context_payload, ensure_ascii=False)
         if plan is None:
             if profile['checks']:
                 check_instructions = ('The controller will run these mandatory commands. Leave checks empty: '
@@ -241,6 +332,15 @@ class Factory:
                     'automated tests in the repository native test suite (assign test files to tasks and run them '
                     'in checks) so regressions are caught even outside SoftwareFactory. A check must fail when the '
                     'behavior is broken. Never ask for a test command.')
+            revision_instructions = ''
+            if previous_plan is not None or revisions:
+                revision_instructions = (
+                    ' You are revising an existing candidate following human review feedback in revisions. '
+                    'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
+                    '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
+                    'Update criteria, tasks and proofs so they satisfy both the original request and every revision in revisions. '
+                    'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
+                )
             prompt = (
                 'Act as a software delivery coordinator with a strong testing and bug-detection culture. '
                 'Inspect the repository first. '
@@ -264,7 +364,7 @@ class Factory:
                 'view or static page, assign the executable .sfactory/capture to a task. It receives an empty '
                 'output directory then changed paths, renders the real changed UI with fixtures and writes named '
                 'PNG screenshots there. A project capture hook may be shared by dependent tasks. '
-                'Serialize changes to the same file. Do not edit anything. ' + check_instructions +
+                'Serialize changes to the same file. Do not edit anything. ' + check_instructions + revision_instructions +
                 ' Supply a frozen proof for every exact criterion. Each proof has a lowercase slug id, the exact '
                 'criterion text, its owner task ID (empty for shared/unknown), and a standalone argv command. '
                 'Exercise the actual behavior and print exactly one line SFACTORY_OBSERVED <actual value> from '
@@ -301,7 +401,9 @@ class Factory:
         checks = profile['checks'] or plan['checks']
         proofs = plan.get('proofs', [])
         run_proofs(self.store, key, bare, folder, 'baseline', job['base'], proofs, deadline, lock_fd)
-        selected = retry_owners(self.store.events(key)) if job['candidate'] else None
+        selected = revision_selected if revision_selected is not None else (
+            retry_owners(self.store.events(key)) if job['candidate'] else None
+        )
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
         if job['state'] in ('design_resume', 'verify_resume') or (previous and job['candidate'] and (previous / 'verify').is_dir()):
             complete = {t['id'] for t in plan['tasks']}
@@ -406,6 +508,8 @@ class Factory:
             'guardrails, or missing durable regression tests in the repository). Report every concrete bug in '
             'findings with severity, category, file, title, detail and reproduction (use [] if none). '
             'Any critical or high finding blocks verification even when criteria pass. '
+            'If revisions is non-empty, you MUST also verify that every human revision request in revisions is '
+            'fully addressed and covered; fail a criterion or add a high finding if any revision is missing. '
             'Do not change files. Executed checks and output: '
             + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         self.store.record(key, 'review_started', sha)
@@ -448,7 +552,8 @@ class Factory:
         self.store.record(job, 'worker_started', name)
         prompt = (
             'Implement the assigned task in this checkout. Work only on the listed files. '
-            'Inspect existing changes when repairing a failed attempt. The controller commits changes. '
+            'Inspect existing changes when repairing a failed attempt or applying human PR revisions in revisions/feedback. '
+            'The controller commits changes. '
             'Leave edits in this checkout, do not push or launch other agents. '
             'Prioritize correctness and bug prevention: handle edge cases and invalid inputs cleanly, '
             'never swallow errors silently, add or update durable automated tests in any assigned test files, '

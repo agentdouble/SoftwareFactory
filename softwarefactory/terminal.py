@@ -12,7 +12,8 @@ STATES = {'working': 'actif', 'done': 'terminé', 'error': 'échec', 'stopped': 
           'pr_opened': 'PR ouverte', 'merged': 'fusionnée', 'interrupted': 'interrompue',
           'design_resume': 'reprise design', 'verify_resume': 'reprise vérification'}
 ROLES = {'worker': 'Worker', 'coordinator': 'Coordinateur', 'reviewer': 'Vérificateur', 'diagnostician': 'Diagnostic',
-         'design-reviewer': 'Revue design', 'bug-hunter': 'Chasseur de bugs', 'qa-auditor': 'Audit QA'}
+         'revision-router': 'Révision', 'design-reviewer': 'Revue design', 'bug-hunter': 'Chasseur de bugs',
+         'qa-auditor': 'Audit QA'}
 
 
 def printable(value):

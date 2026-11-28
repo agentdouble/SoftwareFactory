@@ -44,6 +44,8 @@ SYNC_EVENTS = frozenset({
     'answer',
     'design_answer',
     'resumed',
+    'revision_requested',
+    'revision_routed',
     'timeout_resumed',
     'repair',
     'retry',
@@ -353,7 +355,16 @@ def job_projection(store, job_data, *, running_count=0):
     elif state in ('retry', 'design_resume', 'verify_resume'):
         status = 'in_progress'
         if state == 'retry':
-            progress = f"Nouvel essai · tentative {job_data['attempt'] + 1}"
+            latest_rev = any(
+                e['kind'] == 'revision_requested'
+                for e in reversed(events)
+                if e['kind'] in ('revision_requested', 'running', 'verified', 'failed', 'resumed')
+            ) and next(
+                (e['kind'] for e in reversed(events)
+                 if e['kind'] in ('revision_requested', 'running', 'verified', 'failed', 'resumed')),
+                None,
+            ) == 'revision_requested'
+            progress = 'Correction demandée' if latest_rev else f"Nouvel essai · tentative {job_data['attempt'] + 1}"
         elif state == 'design_resume':
             progress = 'Reprise design'
         else:
@@ -616,9 +627,11 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
     trigger_statuses = _eligible_trigger_statuses(trigger)
     submitted = []
     resumed = []
+    revised = []
     launched = []
     errors = []
     to_launch = []
+    feedback_error_ids = set()
 
     with _board_lock(store):
         _SYNCING.active = True
@@ -683,18 +696,62 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
                 ticket['updated_at'] = _utc_now()
                 submitted.append({'ticket_id': ticket_id, 'job_id': job_id, 'project': project})
 
-            # Step B: Detect user-driven retries (dragging a failed/interrupted ticket back to Todo)
+            # Step B: Detect user-driven feedback (Review changes / clarify reply) and drag-to-Todo retries
             for ticket in tickets:
                 if not isinstance(ticket, dict):
                     continue
                 job_id = ticket.get('job_id')
                 if not job_id:
                     continue
+                if job_id in feedback_error_ids:
+                    continue
                 try:
                     job_data = store.job(job_id)
                 except FactoryError:
                     continue
                 live = controller_present(store.home, job_id)
+                raw_feedback = str(ticket.get('review_feedback') or '').strip()
+                if raw_feedback:
+                    ticket.pop('review_feedback', None)
+                    ticket['updated_at'] = _utc_now()
+                    if live:
+                        message = 'Exécution déjà en cours — réessayer une fois terminée.'
+                        ticket['needs_attention'] = True
+                        ticket['error'] = message
+                        feedback_error_ids.add(job_id)
+                        errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
+                        continue
+                    try:
+                        if job_data['state'] == 'clarify':
+                            factory.answer(job_id, raw_feedback)
+                            revised.append(job_id)
+                        elif job_data['state'] in ('verified', 'approved', 'pr_opened', 'failed'):
+                            factory.revise(job_id, raw_feedback)
+                            revised.append(job_id)
+                        elif job_data['state'] == 'running':
+                            store.record(
+                                job_id,
+                                'revision_requested',
+                                raw_feedback,
+                                state='retry',
+                                feedback=raw_feedback,
+                            )
+                            revised.append(job_id)
+                        else:
+                            raise FactoryError(
+                                'PR déjà fusionnée — créer une nouvelle carte.'
+                                if job_data['state'] == 'merged'
+                                else f"Impossible d’appliquer un retour dans l’état {job_data['state']}."
+                            )
+                        ticket.pop('needs_attention', None)
+                        ticket.pop('error', None)
+                    except FactoryError as exc:
+                        message = _clean_text(str(exc), limit=360) or 'Impossible de lancer la correction'
+                        ticket['needs_attention'] = True
+                        ticket['error'] = message
+                        feedback_error_ids.add(job_id)
+                        errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
+                    continue
                 if _needs_resume_from_kanban(ticket, job_data, live):
                     if job_data['state'] == 'failed':
                         try:
@@ -715,13 +772,15 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
             # Step C & D: Sync ticket status + schedule runnable jobs up to max_parallel
             running_ids = set(_running_controllers(store))
             running_count = len(running_ids)
-            resumed_set = set(resumed)
+            resumed_set = set(resumed) | set(revised)
 
             for ticket in tickets:
                 if not isinstance(ticket, dict):
                     continue
                 job_id = ticket.get('job_id')
                 if not job_id:
+                    continue
+                if job_id in feedback_error_ids:
                     continue
                 try:
                     job_data = store.job(job_id)
@@ -787,6 +846,7 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
         'kanban_file': str(path),
         'submitted': submitted,
         'resumed': resumed,
+        'revised': revised,
         'launched': launched,
         'errors': errors,
         'wrote': wrote,
@@ -815,7 +875,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             max_parallel=max_parallel,
             trigger_status=trigger_status,
         )
-        if result['submitted'] or result['launched'] or result['resumed'] or result['errors']:
+        if result['submitted'] or result['launched'] or result['resumed'] or result['revised'] or result['errors']:
             print(json.dumps(result, ensure_ascii=False), flush=True)
         if once:
             return result

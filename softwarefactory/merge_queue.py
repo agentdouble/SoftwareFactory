@@ -61,3 +61,29 @@ def drain(store, slug, merge):
                 state, detail = 'blocked', str(exc)
             with store.connection() as db:
                 db.execute('UPDATE merge_queue SET state=?,detail=? WHERE seq=?', (state, detail, row['seq']))
+
+
+def cancel_prs(store, slug, numbers):
+    if not slug or not numbers:
+        return []
+    slug = slug.casefold()
+    targets = sorted({int(n) for n in numbers})
+    placeholders = ','.join('?' for _ in targets)
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        rows = db.execute(
+            f'SELECT number, state FROM merge_queue WHERE slug=? AND number IN ({placeholders})',
+            (slug, *targets),
+        ).fetchall()
+        working = [row['number'] for row in rows if row['state'] == 'working']
+        if working:
+            joined = ', '.join(f'#{n}' for n in working)
+            raise FactoryError(f'Fusion en cours pour {joined}. Attendre la fin avant de modifier.')
+        cancelled = [row['number'] for row in rows if row['state'] in ('queued', 'blocked')]
+        if cancelled:
+            c_placeholders = ','.join('?' for _ in cancelled)
+            db.execute(
+                f"DELETE FROM merge_queue WHERE slug=? AND number IN ({c_placeholders}) AND state IN ('queued','blocked')",
+                (slug, *cancelled),
+            )
+    return cancelled

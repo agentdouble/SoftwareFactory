@@ -49,6 +49,7 @@ SLASH_COMMANDS = (
     ('/new', 'Démarrer une nouvelle demande', False),
     ('/reprendre', 'Reprendre la demande en cours ou en échec', False),
     ('/merge-agent', 'Revue agent puis fusion sur dev (ex: /merge-agent 2 3)', True),
+    ('/modifier', 'Demander une modification sur une PR (ex: /modifier #12 …)', True),
     ('/qa', 'Lancer un audit QA proactif sur le projet', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
@@ -195,8 +196,19 @@ class Workspace:
         self._replace_command_line(cmd + (' ' if takes_args else ''))
         if cmd == '/merge-agent':
             self._show_merge_hint()
+        elif cmd == '/modifier':
+            self.notice = self._format_modify_hint()
         elif cmd == '/bug':
             self.notice = 'Décrire le bug puis Entrée, par exemple /bug Le filtre disparaît au rechargement'
+
+    def _format_modify_hint(self):
+        numbers = self.desk.tracked_pr_numbers()
+        if numbers:
+            refs = ', '.join(f'#{n}' for n in numbers[:8])
+            return f'PR suivies : {refs} · ex. /modifier #{numbers[0]} Aligner le bouton'
+        if self.desk.job:
+            return f'Modifier la demande {self.desk.job[:8]} · décrire le changement puis Entrée'
+        return 'Sélectionner une demande (/demandes) ou viser une PR, ex. /modifier #12 …'
 
     def _format_merge_hint(self):
         eligible = [pr for pr in self.desk.prs if pr.get('base') == 'dev']
@@ -235,6 +247,8 @@ class Workspace:
             self._replace_command_line(cmd + ' ')
             if cmd == '/merge-agent':
                 self._show_merge_hint()
+            elif cmd == '/modifier':
+                self.notice = self._format_modify_hint()
             elif cmd == '/bug':
                 self.notice = 'Décrire le bug puis Entrée, par exemple /bug Le filtre disparaît au rechargement'
             return
@@ -536,7 +550,7 @@ class Workspace:
             '/qa': 'chat',
         }
         if command not in commands:
-            self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/bug <description>'])
+            self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/modifier [#PR] <consigne>', '/bug <description>'])
             return
         notice = ''
         if command == '/new':
@@ -578,6 +592,14 @@ class Workspace:
                 if self.page == 'confirm':
                     self.editor.text = draft
                     self.editor.buffer.cursor_position = len(draft)
+            elif command.split()[:1] == ['/modifier']:
+                note = command.strip()[len('/modifier'):].strip()
+                job_id, _ = self.desk.revise(note)
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = f'Modification enregistrée ({job_id[:8]}) · correction lancée'
             elif command.split()[:1] == ['/bug']:
                 description = command.strip()[len('/bug'):].strip()
                 bug = self.desk.report_bug(description)

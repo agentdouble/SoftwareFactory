@@ -128,6 +128,6 @@ def retry_owners(events):
     for event in reversed(events):
         if event['kind'] == 'repair':
             return json.loads(event['detail'])['tasks']
-        if event['kind'] in ('integrated', 'retry', 'interrupted', 'resumed'):
+        if event['kind'] in ('integrated', 'retry', 'interrupted', 'resumed', 'revision_requested'):
             break
     return None

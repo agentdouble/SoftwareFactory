@@ -32,6 +32,7 @@ RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_file
 DESIGN_REVIEW = obj({'copy': array(obj({'id': STRING, 'decision': {'type': 'string', 'enum': [
     'useful', 'decorative', 'ambiguous']}, 'reason': STRING})), 'visualIssues': array(STRING)})
 DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
+REVISION_ROUTE = obj({'tasks': array(STRING), 'replan': {'type': 'boolean'}, 'reason': STRING})
 FINDING = obj({
     'severity': {'type': 'string', 'enum': list(SEVERITIES)},
     'category': {'type': 'string', 'enum': list(CATEGORIES)},
@@ -65,8 +66,9 @@ MERGE_REVIEW = obj({
 
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
-           'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'design-reviewer': DESIGN_REVIEW,
-           'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW}
+           'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE,
+           'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT,
+           'merge-reviewer': MERGE_REVIEW}
 
 
 def validate_plan(plan, limit, protected):
