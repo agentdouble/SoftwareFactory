@@ -171,7 +171,8 @@ class Store:
                         'effort': profile.get('effort', 'high'),
                         'model': profile.get('model'),
                     }
-                    for role in ('coordinator', 'worker', 'reviewer')
+                    for role in ('coordinator', 'worker', 'reviewer', 'bug-hunter')
+                    if role in roles
                 )
                 if uniform:
                     candidates.append(json.dumps({key: value for key, value in profile.items() if key != 'roles'}))

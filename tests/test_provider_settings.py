@@ -203,11 +203,33 @@ class ProviderTest(unittest.TestCase):
             {'provider': 'claude', 'effort': 'medium', 'model': None},
             providers.for_role(pinned, 'worker'),
         )
-        for review_role in ('reviewer', 'design-reviewer', 'merge-reviewer', 'diagnostician', 'screenshot-locator'):
+        for review_role in ('reviewer', 'design-reviewer', 'merge-reviewer', 'diagnostician', 'screenshot-locator', 'bug-hunter', 'qa-auditor'):
             self.assertEqual(
                 {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
                 providers.for_role(pinned, review_role),
             )
+        # Bug-hunter can be configured independently from reviewer
+        providers.select(store, 'claude', 'xhigh', 'opus', role='bug-hunter')
+        hunter_job = self.factory.submit('app', 'Chasseur dédié', 'roles-4', 'case-roles')
+        hunter_profile = store.job(hunter_job)['profile']
+        self.assertEqual(
+            {'provider': 'codex', 'effort': 'high', 'model': 'gpt-other'},
+            providers.for_role(hunter_profile, 'reviewer'),
+        )
+        for hunter_role in ('bug-hunter', 'qa-auditor'):
+            self.assertEqual(
+                {'provider': 'claude', 'effort': 'xhigh', 'model': 'opus'},
+                providers.for_role(hunter_profile, hunter_role),
+            )
+        self.assertIsInstance(providers.adapter(hunter_profile, 'bug-hunter'), Claude)
+        self.assertEqual('xhigh', providers.adapter(hunter_profile, 'qa-auditor').effort)
+        # Legacy pinned profile without 'bug-hunter' key falls back to 'reviewer'
+        legacy_profile = json.loads(json.dumps(pinned))
+        legacy_profile['roles'].pop('bug-hunter', None)
+        self.assertEqual(
+            {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
+            providers.for_role(legacy_profile, 'bug-hunter'),
+        )
         self.assertIsInstance(providers.adapter(pinned, 'coordinator'), Codex)
         self.assertIsInstance(providers.adapter(pinned, 'worker'), Claude)
         self.assertIsInstance(providers.adapter(pinned, 'reviewer'), Agy)

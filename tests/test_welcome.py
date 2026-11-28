@@ -63,22 +63,22 @@ class WelcomeTest(unittest.TestCase):
 
     def test_settings_keeps_the_draft_and_does_not_submit_a_command(self):
         with patch('softwarefactory.providers.available_models', return_value=[]):
-            self.run_keys('Mon brouillon\x1b[13;2u/settings\r\x1b[B\x1b[B\x1b[B\r\x1b[B\r\r\r\x1b\x13\x03')
+            self.run_keys('Mon brouillon\x1b[13;2u/settings\r\x1b[B\x1b[B\x1b[B\x1b[B\r\x1b[B\r\r\r\x1b\x13\x03')
         (job,) = self.factory.store.list()
         row = self.factory.store.job(job['id'])
         self.assertEqual(('Mon brouillon', 'claude'), (row['request'], row['profile']['provider']))
         with patch('softwarefactory.providers.available_models', return_value=[]):
-            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\r\x1b[A\x03\x03')
+            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\x1b[B\r\x1b[A\x03\x03')
         self.assertEqual('claude', providers.current(self.factory.store))
         self.assertEqual(1, len(self.factory.store.list()))
 
     def test_settings_selects_agy_effort_and_cancels_incomplete_changes(self):
         with patch('softwarefactory.providers.available_models', return_value=[]):
-            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\r\x1b[B\x1b[B\r\r\x1b[A\r\x1bUne demande\r\x03')
+            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\x1b[B\r\x1b[B\x1b[B\r\r\x1b[A\r\x1bUne demande\r\x03')
         (job,) = self.factory.store.list()
         self.assertEqual(('agy', 'medium'), tuple(self.factory.store.job(job['id'])['profile'][k] for k in ('provider', 'effort')))
         with patch('softwarefactory.providers.available_models', return_value=[]):
-            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\r\x1b[A\r\r\x1b[B\x03\x03')
+            self.run_keys('/settings\r\x1b[B\x1b[B\x1b[B\x1b[B\r\x1b[A\r\r\x1b[B\x03\x03')
         self.assertEqual('agy', providers.current(self.factory.store))
         self.assertEqual('high', providers.preferences(self.factory.store)[1]['claude'])
 
@@ -96,6 +96,8 @@ class WelcomeTest(unittest.TestCase):
             '\x1b[B\r\x1b[B\r\x1b[B\rclaude-sonnet-custom\r\x1b[A\r'
             # Reviewer (down from builder): Agy (down x2 from codex) -> custom model -> gemini-4-neon-high -> max (down x2 from high)
             '\x1b[B\r\x1b[B\x1b[B\r\x1b[B\rgemini-4-neon-high\r\x1b[B\x1b[B\r'
+            # Bug hunter (down from reviewer): Claude (up from agy) -> opus (index 2) -> max (down x2 from high)
+            '\x1b[B\r\x1b[A\r\x1b[B\x1b[B\r\x1b[B\x1b[B\r'
             # Exit settings back to chat and submit a request
             '\x1bUne demande multi-rôles\r\x03'
         )
@@ -108,11 +110,12 @@ class WelcomeTest(unittest.TestCase):
                 'coordinator': {'provider': 'codex', 'effort': 'xhigh', 'model': 'gpt-6.2-sol'},
                 'worker': {'provider': 'claude', 'effort': 'medium', 'model': 'claude-sonnet-custom'},
                 'reviewer': {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
+                'bug-hunter': {'provider': 'claude', 'effort': 'max', 'model': 'opus'},
             },
             roles,
         )
         self.assertEqual(
-            'Coord: Codex (gpt-6.2-sol) · Builder: Claude (claude-sonnet-custom) · Rev: Agy (gemini-4-neon-high)',
+            'Coord: Codex (gpt-6.2-sol) · Builder: Claude (claude-sonnet-custom) · Rev: Agy (gemini-4-neon-high) · Bugs: Claude (opus)',
             providers.header_summary(roles),
         )
 

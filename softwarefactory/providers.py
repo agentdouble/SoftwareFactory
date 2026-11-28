@@ -15,16 +15,18 @@ SHORT_LABELS = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy', 'agy2': 'Agy
 COMMON_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 EFFORTS = {'codex': (*COMMON_EFFORTS, 'ultra'), 'claude': COMMON_EFFORTS, 'agy': COMMON_EFFORTS, 'agy2': COMMON_EFFORTS}
 
-ROLES = ('coordinator', 'worker', 'reviewer')
+ROLES = ('coordinator', 'worker', 'reviewer', 'bug-hunter')
 ROLE_LABELS = {
     'coordinator': 'Coordinateur',
     'worker': 'Builder',
     'reviewer': 'Reviewer',
+    'bug-hunter': 'Chasseur de bugs',
 }
 ROLE_SHORT_LABELS = {
     'coordinator': 'Coord',
     'worker': 'Builder',
     'reviewer': 'Rev',
+    'bug-hunter': 'Bugs',
 }
 ROLE_GROUPS = {
     'coordinator': 'coordinator',
@@ -36,8 +38,8 @@ ROLE_GROUPS = {
     'diagnostician': 'reviewer',
     'revision-router': 'reviewer',
     'screenshot-locator': 'reviewer',
-    'bug-hunter': 'reviewer',
-    'qa-auditor': 'reviewer',
+    'bug-hunter': 'bug-hunter',
+    'qa-auditor': 'bug-hunter',
 }
 CLAUDE_MODELS = (
     ('opus', 'Opus'),
@@ -110,6 +112,10 @@ def role_preferences(store):
             provider = entry.get('provider', default_provider)
             effort = entry.get('effort', values.get('effort:' + provider, 'high'))
             model = normalize_model(entry.get('model'))
+        elif role == 'bug-hunter' and 'reviewer' in result:
+            provider = result['reviewer']['provider']
+            effort = result['reviewer']['effort']
+            model = result['reviewer']['model']
         else:
             provider = default_provider
             effort = values.get('effort:' + provider, 'high')
@@ -194,6 +200,8 @@ def for_role(profile, role=None):
     group = role_group(role)
     roles = profile.get('roles')
     entry = roles.get(group) if isinstance(roles, dict) and group else None
+    if entry is None and group == 'bug-hunter' and isinstance(roles, dict):
+        entry = roles.get('reviewer')
     if isinstance(entry, dict):
         provider = entry.get('provider', base_provider)
         effort = entry.get('effort', base_effort)
@@ -219,10 +227,13 @@ def format_config(config):
 
 def header_summary(roles):
     first = roles['coordinator']
-    if all(roles[role] == first for role in ROLES):
+    present = [role for role in ROLES if role in roles]
+    if all(roles[role] == first for role in present):
         return f"{LABELS[first['provider']]} · {first['model']}" if first['model'] else LABELS[first['provider']]
     parts = []
-    for role in ROLES:
+    for role in present:
+        if role == 'bug-hunter' and 'reviewer' in roles and roles[role] == roles['reviewer']:
+            continue
         cfg = roles[role]
         name = SHORT_LABELS[cfg['provider']]
         if cfg['model']:

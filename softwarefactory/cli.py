@@ -88,7 +88,7 @@ def parser():
     work.add_argument('--interval', type=float, default=3)
     settings_cmd = commands.add_parser('settings', help='consulter ou régler le moteur, le modèle et l’effort par rôle')
     settings_cmd.add_argument('--role', choices=[*providers.ROLES, 'all'],
-                              help='rôle à configurer : coordinator, worker, reviewer ou all')
+                              help='rôle à configurer : coordinator, worker, reviewer, bug-hunter ou all')
     settings_cmd.add_argument('--provider', choices=list(providers.ADAPTERS),
                               help='moteur à utiliser : codex, claude, agy ou agy2')
     settings_cmd.add_argument('--effort', help='niveau d’effort de raisonnement')
