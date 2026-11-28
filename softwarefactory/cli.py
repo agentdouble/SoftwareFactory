@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from .dashboard import PORT, serve
-from .engine import Factory
+from .engine import Factory, OPTIONAL_AGENTS
 from .github import deliver
 from .progress import run_with_progress
 from .storage import Busy, FactoryError
@@ -31,11 +31,17 @@ def parser():
     init.add_argument('--timeout', type=int, default=900, help='budget en secondes')
     init.add_argument('--max-tasks', type=int, default=6)
     init.add_argument('--model', help='modèle Codex à utiliser')
+    init.add_argument('--disable-agent', action='append', default=[], choices=OPTIONAL_AGENTS, metavar='ROLE',
+                      help='désactiver un agent optionnel (seul reviewer, le vérificateur, peut être désactivé), répétable')
     submit = commands.add_parser('submit', help='enregistrer une demande ou la traiter immédiatement')
     submit.add_argument('project')
     submit.add_argument('request')
     submit.add_argument('--source', help='identifiant stable pour le rejeu')
     submit.add_argument('--case', help='signature commune de reproduction pour grouper les demandes en file')
+    submit.add_argument('--disable-agent', action='append', default=[], choices=OPTIONAL_AGENTS, metavar='ROLE',
+                        help='désactiver un agent optionnel pour cette demande (seul reviewer, le vérificateur), répétable')
+    submit.add_argument('--enable-agent', action='append', default=[], choices=OPTIONAL_AGENTS, metavar='ROLE',
+                        help='réactiver un agent optionnel pour cette demande (seul reviewer, le vérificateur), répétable')
     submit.add_argument('--run', action='store_true')
     orch = commands.add_parser('import-orch', help='importer une tâche Orchestre par identifiant')
     orch.add_argument('project')
@@ -84,10 +90,12 @@ def import_orch(factory, args):
 def dispatch(factory, args):
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
-                         args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model)
+                         args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model,
+                         disabled_agents=args.disable_agent)
         return {'project': args.project}
     if args.command == 'submit':
-        job = factory.submit(args.project, args.request, args.source or 'manual:' + uuid.uuid4().hex, args.case)
+        job = factory.submit(args.project, args.request, args.source or 'manual:' + uuid.uuid4().hex, args.case,
+                             disable_agents=args.disable_agent, enable_agents=args.enable_agent)
         return run_with_progress(factory, job) if args.run else {'id': job}
     if args.command == 'import-orch':
         return {'id': import_orch(factory, args)}

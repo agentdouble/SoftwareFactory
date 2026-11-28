@@ -36,11 +36,13 @@ sfactory submit boutique "Conserver le filtre choisi après rechargement" --sour
 
 Par défaut, le coordinateur choisit les commandes pour chaque demande à partir des scripts, de la CI et des tests du dépôt. Si les tests existants ne couvrent pas le comportement, il prévoit un test ciblé ou une assertion exécutable. Le contrôleur enregistre les commandes du plan et les exécute dans un checkout propre du candidat avec le sandbox local de Codex. Les outils et dépendances doivent y être disponibles.
 
-Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'python3 -B tests/acceptance.py'` à `init`. L’option est répétable. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. La configuration et le commit de base sont figés pour chaque demande lors de sa réception.
+Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'python3 -B tests/acceptance.py'` à `init`. L’option est répétable. `--protect` exclut un fichier ou un dossier des modifications planifiées. `--model` permet de choisir le modèle. `--disable-agent reviewer` désactive le vérificateur par défaut pour le projet (seul `reviewer` peut être désactivé ; relancer `init` sans cette option le réactive pour les nouvelles demandes). Sur une demande précise, `--disable-agent reviewer` ou `--enable-agent reviewer` sur `submit` surcharge ce réglage. Les checks continuent toujours de s’exécuter lorsque le vérificateur est désactivé. La configuration (y compris les agents désactivés) et le commit de base sont figés pour chaque demande lors de sa réception.
 
 | Commande | Effet |
 | --- | --- |
+| `init PROJET --disable-agent reviewer` | Désactive le vérificateur par défaut pour les futures demandes du projet. Relancer `init` sans l’option le réactive ; les checks continuent de s’exécuter. |
 | `submit PROJET TEXTE --source ID` | Met la demande en file. Rejouer le même identifiant et le même texte rend le même dossier. |
+| `submit … --disable-agent reviewer` ou `--enable-agent reviewer` | Désactive ou réactive le vérificateur pour cette seule demande. La configuration est figée à la réception et les checks continuent de s’exécuter. |
 | `submit … --case SIGNATURE` | Rattache deux sources à une même demande encore en file si le projet, la base, la configuration et la signature fournie coïncident. |
 | `work --once` ou `work` | Traite la file une fois ou la surveille. Plusieurs processus peuvent consommer des demandes différentes. |
 | `status` ou `status ID` | Retourne la file ou le dossier détaillé en JSON. |
@@ -74,7 +76,7 @@ result = factory.run(job)
 print(result["state"], result["candidate"], result["artifacts"])
 ```
 
-Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`. Pour un projet en vérification automatique, son champ `checks` contient au moins une liste d’arguments, par exemple `[["python3", "-m", "unittest", "discover", "-s", "tests"]]`. Le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. Les vérifications et l’autorisation de publication restent dans le contrôleur.
+Pour fournir un autre moteur d’agents, passer `Factory(agent=adaptateur)`. Le protocole `Agent.invoke` reçoit le rôle, le prompt, le checkout, le dossier de sortie, l’échéance monotone, le descripteur du verrou et le modèle. Le coordinateur renvoie un plan conforme à `PLAN`. Pour un projet en vérification automatique, son champ `checks` contient au moins une liste d’arguments, par exemple `[["python3", "-m", "unittest", "discover", "-s", "tests"]]`. Le worker modifie les fichiers attribués et le reviewer renvoie un verdict conforme à `REVIEW`. `factory.register(..., disabled_agents=['reviewer'])` désactive le vérificateur par défaut pour le projet (seul `'reviewer'` est optionnel), et `factory.submit(..., disable_agents=..., enable_agents=...)` surcharge ce réglage pour une demande donnée ; la configuration est figée à la réception et les checks restent toujours exécutés. Les vérifications et l’autorisation de publication restent dans le contrôleur.
 
 ## Vérifier le framework
 
