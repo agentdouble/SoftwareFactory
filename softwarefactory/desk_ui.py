@@ -50,6 +50,7 @@ SLASH_COMMANDS = (
     ('/merge-agent', 'Revue agent puis fusion sur dev (ex: /merge-agent 2 3)', True),
     ('/modifier', 'Demander une modification sur une PR (ex: /modifier #12 …)', True),
     ('/qa', 'Lancer un audit QA proactif sur le projet', False),
+    ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
 
@@ -78,6 +79,9 @@ class Workspace:
         self.settings_provider = 'codex'
         self.settings_model = None
         self.model_input = None
+        self.ideas_guidance = None
+        self.ideas_max = None
+        self.ideas_enabled = False
         self._reload_preferences()
         self.keys = KeyBindings()
         slash_active = Condition(lambda: self._slash_visible() and self.app.layout.has_focus(self.editor))
@@ -371,6 +375,42 @@ class Workspace:
                 HSplit([self.name, self.buttons([('Valider', self.apply_choice)]), Window()]), title='Projet'
             )
             target = self.name
+        elif page == 'ideas':
+            cfg = self.desk.ideas_policy()
+            self.ideas_enabled = cfg['enabled']
+            self.ideas_guidance = TextArea(
+                text=cfg['guidance'],
+                multiline=True,
+                height=Dimension(min=4, max=8),
+                focus_on_click=True,
+            )
+            self.ideas_max = TextArea(
+                text=str(cfg['max_ideas']),
+                multiline=False,
+                focus_on_click=True,
+            )
+            state_label = 'Activé (relance à 0 idée)' if self.ideas_enabled else 'Désactivé'
+            toggle_label = 'Désactiver' if self.ideas_enabled else 'Activer'
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label(f'Statut · {state_label}'),
+                        Frame(self.ideas_guidance, title='Principe / direction'),
+                        Frame(self.ideas_max, title='Plafond d’idées'),
+                        self.buttons(
+                            [
+                                (toggle_label, self.toggle_ideas),
+                                ('Enregistrer', self.save_ideas),
+                                ('Générer', self.generate_ideas),
+                                ('Retour', lambda: self.show('chat')),
+                            ]
+                        ),
+                        Window(),
+                    ]
+                ),
+                title=f'Idées agent · {self.desk.project}',
+            )
+            target = self.ideas_guidance
         elif page == 'settings-model-input':
             _, current_model = self._target_role_config(self.settings_provider)
             self.model_input = TextArea(
@@ -491,6 +531,9 @@ class Workspace:
             self.show('settings', selected=self.settings_role)
             self.notice = saved_notice
             return
+        elif self.page == 'ideas':
+            self.save_ideas()
+            return
         elif self.page == 'projects':
             self.desk.choose(value)
         elif self.page == 'project-name':
@@ -527,6 +570,40 @@ class Workspace:
         self.show('chat')
         self.notice = 'Fusion agent en file · ' + ', '.join(f"#{pr['number']}" for pr in prs)
 
+    def _save_ideas_fields(self, *, enabled=None):
+        raw_max = (self.ideas_max.text if self.ideas_max else '').strip()
+        max_ideas = int(raw_max) if raw_max else None
+        guidance = self.ideas_guidance.text if self.ideas_guidance else ''
+        return self.desk.save_ideas_policy(enabled=enabled, max_ideas=max_ideas, guidance=guidance)
+
+    def save_ideas(self):
+        try:
+            cfg = self._save_ideas_fields()
+        except (FactoryError, ValueError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('ideas')
+        self.notice = f"Enregistré · {'activé' if cfg['enabled'] else 'désactivé'} · max {cfg['max_ideas']}"
+
+    def toggle_ideas(self):
+        try:
+            cfg = self._save_ideas_fields(enabled=not self.ideas_enabled)
+        except (FactoryError, ValueError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('ideas')
+        self.notice = f"Idées agent {'activées' if cfg['enabled'] else 'désactivées'} pour {cfg['project']}"
+
+    def generate_ideas(self):
+        try:
+            cfg = self._save_ideas_fields()
+            self.desk.start_ideas()
+        except (FactoryError, ValueError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('chat')
+        self.notice = f"Génération d’idées lancée pour {cfg['project']}"
+
     def _run_slash_command(self, command, draft):
         commands = {
             '/settings': 'settings',
@@ -536,6 +613,7 @@ class Workspace:
             '/new': 'chat',
             '/reprendre': 'chat',
             '/qa': 'chat',
+            '/ideas': 'ideas',
         }
         if command not in commands:
             self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/modifier [#PR] <consigne>', '/bug <description>'])

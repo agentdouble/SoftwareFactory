@@ -56,13 +56,173 @@ def tracked_job(store, url):
         return job, None, job['candidate']
 
 
+CONFLICT_MARKERS = ('<<<<<<<', '=======', '>>>>>>>')
+
+
+def _item_profile(store, repo, item):
+    resolved_repo = Path(repo).resolve()
+    profile = store.profile(item['project']) if item['project'] in store.projects_for_repo(resolved_repo) else {}
+    model = (item.get('model') or None) or (
+        profile.get('model') if profile.get('model_provider', 'codex') == item['provider'] else None
+    )
+    resolved = dict(profile, provider=item['provider'], effort=item['effort'], model=model)
+    resolved.pop('roles', None)
+    return resolved, model
+
+
+def _has_conflict_markers(tree, paths):
+    marked = []
+    for rel in paths:
+        target = tree / rel
+        if not target.is_file():
+            continue
+        try:
+            text = target.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith(CONFLICT_MARKERS):
+                marked.append(rel)
+                break
+    return marked
+
+
+def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
+    head_info = pr.get('head') or {}
+    base_info = pr.get('base') or {}
+    head_ref = str(head_info.get('ref') or '').strip()
+    head_sha = str(head_info.get('sha') or '').strip()
+    base_sha = str(base_info.get('sha') or '').strip()
+    if not head_ref or not head_sha or not base_sha:
+        raise FactoryError('Conflit avec dev · métadonnées de branche PR incomplètes.')
+    head_repo = (head_info.get('repo') or {}).get('full_name')
+    base_repo = (base_info.get('repo') or {}).get('full_name')
+    if head_repo and base_repo and head_repo.casefold() != base_repo.casefold():
+        raise FactoryError('Conflit avec dev sur un fork externe · résolution automatique désactivée.')
+
+    profile, model = _item_profile(store, repo, item)
+    deadline = deadline_for(profile)
+    with tempfile.TemporaryDirectory(prefix='sfactory-conflict-') as temp:
+        root = Path(temp)
+        bare, tree = root / 'objects.git', root / 'checkout'
+        git(root, 'init', '--bare', bare)
+        git(bare, 'fetch', '--no-tags', remote, base_sha, head_sha)
+        git(bare, 'worktree', 'add', '--detach', tree, head_sha)
+        merge_proc = subprocess.run(
+            ['git', 'merge', '--no-commit', '--no-ff', base_sha],
+            cwd=tree,
+            text=True,
+            capture_output=True,
+        )
+        unmerged = [
+            line.strip()
+            for line in git(tree, 'diff', '--name-only', '--diff-filter=U').splitlines()
+            if line.strip()
+        ]
+        summary = 'Mise à jour avec dev'
+        if merge_proc.returncode != 0 or unmerged:
+            if not unmerged:
+                detail = (merge_proc.stderr or merge_proc.stdout or '').strip()
+                raise FactoryError(f'Fusion avec dev impossible : {detail[:240]}')
+            conflict_diff = git(tree, 'diff', '--no-ext-diff', '--no-color')[:70000]
+            prompt = (
+                f"You are the SoftwareFactory merge-resolver for PR #{item['number']} ({pr.get('title', '')}).\n"
+                f"We merged base branch dev ({base_sha[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
+                'and hit Git conflicts in the files listed below.\n'
+                'Rules:\n'
+                '- Edit the conflicted files directly in this working tree to resolve EVERY conflict.\n'
+                '- PRESERVE BOTH contributions (the changes from dev AND the changes from this PR). '
+                'Never silently discard one side.\n'
+                '- Remove all Git conflict markers (<<<<<<<, =======, >>>>>>>).\n'
+                '- Do NOT run git push or force-reset. The controller verifies, runs checks, commits, and pushes.\n'
+                '- If the two changes are semantically contradictory and require a human product decision, '
+                'do NOT guess: return {"resolved": false, "summary": "<clear French explanation>"}.\n'
+                'Return JSON {"resolved": true|false, "summary": "<short French summary>"}.\n'
+                'Conflicted files:\n'
+                + '\n'.join(f'- {p}' for p in unmerged)
+                + '\n\nConflict diff:\n'
+                + conflict_diff
+            )
+            output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / f'conflict-{time.time_ns()}'
+            output.mkdir(parents=True)
+            outcome = providers.adapter(profile).invoke(
+                'merge-resolver', prompt, tree, output, deadline, lock_fd, model
+            )
+            if not isinstance(outcome, dict) or type(outcome.get('resolved')) is not bool:
+                raise FactoryError('merge-resolver : réponse invalide.')
+            summary = str(outcome.get('summary') or '').strip() or 'Conflits résolus'
+            if not outcome['resolved']:
+                raise FactoryError('Conflit non résolu · ' + summary)
+            changed = [
+                line[3:].strip().split(' -> ')[-1]
+                for line in git(tree, 'status', '--porcelain').splitlines()
+                if len(line) > 3
+            ]
+            remaining_markers = _has_conflict_markers(tree, sorted(set(unmerged) | set(changed)))
+            if remaining_markers:
+                raise FactoryError(
+                    'Marqueurs de conflit encore présents après résolution : ' + ', '.join(remaining_markers[:5])
+                )
+            git(tree, 'add', '--', *unmerged)
+            still_unmerged = [
+                line.strip()
+                for line in git(tree, 'diff', '--name-only', '--diff-filter=U').splitlines()
+                if line.strip()
+            ]
+            if still_unmerged:
+                raise FactoryError('Fichiers encore en conflit : ' + ', '.join(still_unmerged[:5]))
+            if changed:
+                git(tree, 'add', '-A')
+
+        checks = list(profile.get('checks', []))
+        if checks:
+            validate_checks(checks)
+            check_out = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / f'conflict-checks-{time.time_ns()}'
+            check_out.mkdir(parents=True)
+            for idx, command in enumerate(checks):
+                sandbox_check(tree, command, check_out / f'check-{idx}.log', deadline, lock_fd, repo=repo)
+
+        git(
+            tree,
+            '-c',
+            'user.name=SoftwareFactory',
+            '-c',
+            'user.email=agent@softwarefactory.local',
+            'commit',
+            '--no-edit',
+            '-m',
+            f"Merge dev into {head_ref} (conflits résolus par SoftwareFactory)",
+        )
+        new_head = git(tree, 'rev-parse', 'HEAD')
+        # Normal non-force push only: preserves history and both contributions
+        git(tree, 'push', remote, f'HEAD:refs/heads/{head_ref}')
+
+    item['head'] = new_head
+    merge_queue.update_head(store, item.get('seq'), new_head)
+    path = f"repos/{item['slug']}/pulls/{item['number']}"
+    refreshed = api(repo, path)
+    if (refreshed.get('head') or {}).get('sha') != new_head:
+        for _ in range(3):
+            time.sleep(0.5)
+            refreshed = api(repo, path)
+            if (refreshed.get('head') or {}).get('sha') == new_head:
+                break
+    return refreshed, new_head, summary
+
+
 def agent_review(store, repo, remote, item, pr, lock_fd):
     with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
         root = Path(temp)
         bare, tree = root / 'objects.git', root / 'checkout'
         git(root, 'init', '--bare', bare)
         head, base = pr['head']['sha'], pr['base']['sha']
-        git(bare, 'fetch', '--no-tags', remote, base, f"refs/pull/{item['number']}/head")
+        head_ref = (pr.get('head') or {}).get('ref')
+        try:
+            git(bare, 'fetch', '--no-tags', remote, base, f"refs/pull/{item['number']}/head")
+        except FactoryError:
+            git(bare, 'fetch', '--no-tags', remote, base, head)
+        if subprocess.run(['git', 'cat-file', '-e', f'{head}^{{commit}}'], cwd=bare, capture_output=True).returncode != 0:
+            git(bare, 'fetch', '--no-tags', remote, head_ref or head)
         merged = git(bare, 'merge-tree', '--write-tree', base, head)
         sha = git(
             bare,
@@ -81,12 +241,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd):
         )
         git(bare, 'worktree', 'add', '--detach', tree, sha)
         patch = git(bare, 'diff', '--no-ext-diff', '--no-color', base, sha)
-        profile = store.profile(item['project']) if item['project'] in store.projects_for_repo(Path(repo)) else {}
-        model = (item.get('model') or None) or (
-            profile.get('model') if profile.get('model_provider', 'codex') == item['provider'] else None
-        )
-        profile = dict(profile, provider=item['provider'], effort=item['effort'], model=model)
-        profile.pop('roles', None)
+        profile, model = _item_profile(store, repo, item)
         prompt = (
             'Review this proposed merge into dev as an adversarial bug hunter. Read the integrated checkout and '
             'inspect the changes. Check interactions with existing behavior, edge cases, unhandled errors, '
@@ -159,12 +314,20 @@ def merge(store, repo, item, lock_fd):
     validate(pr, item)
     if pr['merged']:
         return merged_notice(store, pr, pr['merge_commit_sha'])
+    conflict_note = ''
     if pr.get('mergeable') is False:
-        raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+        if item['mode'] != 'agent':
+            raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+        pr, _, conflict_note = resolve_conflicts(store, repo, remote, item, pr, lock_fd)
+        validate(pr, item)
+        if pr['merged']:
+            return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
     tracked = tracked_job(store, pr['html_url'])
     if tracked:
         job, task, expected = tracked
-        if expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged'):
+        if not conflict_note and (
+            expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged')
+        ):
             raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
         if (job.get('plan') or {}).get('proofs'):
             with store.claim(job['id']) as fd:
@@ -174,13 +337,26 @@ def merge(store, repo, item, lock_fd):
                     store.directory(job['id']) / 'objects.git',
                     remote,
                     slug,
-                    dict(name=task, url=pr['html_url'], head=expected, base='dev'),
+                    dict(name=task, url=pr['html_url'], head=item['head'], base='dev'),
                     fd,
-                    force=False,
+                    force=bool(conflict_note),
                 )
                 if result['state'] != 'passed':
                     raise FactoryError(result['detail'] or 'Preuves en échec sur le commit de fusion.')
-    reason = agent_review(store, repo, remote, item, pr, lock_fd) if item['mode'] == 'agent' else ''
+    if item['mode'] == 'agent':
+        try:
+            reason = agent_review(store, repo, remote, item, pr, lock_fd)
+        except FactoryError as exc:
+            if not conflict_note and 'merge-tree' in str(exc).lower():
+                pr, _, conflict_note = resolve_conflicts(store, repo, remote, item, pr, lock_fd)
+                validate(pr, item)
+                reason = agent_review(store, repo, remote, item, pr, lock_fd)
+            else:
+                raise
+        if conflict_note:
+            reason = f'{conflict_note} · {reason}' if reason else conflict_note
+    else:
+        reason = ''
     settings = api(repo, f'repos/{slug}')
     methods = {'merge': 'allow_merge_commit', 'squash': 'allow_squash_merge', 'rebase': 'allow_rebase_merge'}
     method = next((name for name, setting in methods.items() if settings.get(setting)), None)

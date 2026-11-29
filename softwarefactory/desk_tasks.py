@@ -100,8 +100,21 @@ def main(home, action, *args):
     elif action == 'chat':
         discuss(factory.store, args[0])
     elif action == 'merge':
+        from . import kanban
+
         repo, slug = args
-        merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+        try:
+            merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+        finally:
+            kanban.dispatch_next(factory)
+    elif action == 'ideas':
+        from . import ideas
+        from .storage import Busy
+
+        try:
+            ideas.generate(factory, args[0])
+        except Busy:
+            pass
     elif action == 'qa':
         from . import qa
 

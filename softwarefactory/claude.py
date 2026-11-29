@@ -2,7 +2,7 @@ import base64
 import json
 from pathlib import Path
 
-from .agents import SCHEMAS, CommandAgent
+from .agents import SCHEMAS, WRITE_ROLES, CommandAgent
 from .process import execute
 from .storage import FactoryError
 
@@ -11,7 +11,7 @@ class Claude(CommandAgent):
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
-        worker = role == 'worker'
+        worker = role in WRITE_ROLES
         tools = 'Read,Glob,Grep,Edit,Write' if worker else 'Read,Glob,Grep'
         command = [
             'claude',

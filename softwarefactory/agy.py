@@ -2,7 +2,7 @@ import json
 import shutil
 
 from . import agy_profile
-from .agents import SCHEMAS, CommandAgent
+from .agents import SCHEMAS, WRITE_ROLES, CommandAgent
 from .process import execute, git
 from .storage import FactoryError
 
@@ -30,7 +30,7 @@ class Agy(CommandAgent):
         command = ['agy', '--sandbox', '--disable-slash-commands', '--effort', self.effort,
                    '--input-format', 'stream-json', '--output-format', 'stream-json']
         deny = ['command(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']
-        if role == 'worker':
+        if role in WRITE_ROLES:
             command.extend(['--mode', 'accept-edits'])
         else:
             deny.append('write_file(*)')

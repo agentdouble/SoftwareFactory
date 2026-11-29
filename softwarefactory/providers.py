@@ -15,18 +15,22 @@ SHORT_LABELS = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy', 'agy2': 'Agy
 COMMON_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 EFFORTS = {'codex': (*COMMON_EFFORTS, 'ultra'), 'claude': COMMON_EFFORTS, 'agy': COMMON_EFFORTS, 'agy2': COMMON_EFFORTS}
 
-ROLES = ('coordinator', 'worker', 'reviewer', 'bug-hunter')
+ROLES = ('coordinator', 'worker', 'reviewer', 'bug-hunter', 'ideator', 'merger')
 ROLE_LABELS = {
     'coordinator': 'Coordinateur',
     'worker': 'Builder',
     'reviewer': 'Reviewer',
     'bug-hunter': 'Chasseur de bugs',
+    'ideator': 'Idées',
+    'merger': 'Mergeur',
 }
 ROLE_SHORT_LABELS = {
     'coordinator': 'Coord',
     'worker': 'Builder',
     'reviewer': 'Rev',
     'bug-hunter': 'Bugs',
+    'ideator': 'Idées',
+    'merger': 'Merge',
 }
 ROLE_GROUPS = {
     'coordinator': 'coordinator',
@@ -34,12 +38,20 @@ ROLE_GROUPS = {
     'worker': 'worker',
     'reviewer': 'reviewer',
     'design-reviewer': 'reviewer',
-    'merge-reviewer': 'reviewer',
     'diagnostician': 'reviewer',
     'revision-router': 'reviewer',
     'screenshot-locator': 'reviewer',
     'bug-hunter': 'bug-hunter',
     'qa-auditor': 'bug-hunter',
+    'ideator': 'ideator',
+    'merger': 'merger',
+    'merge-reviewer': 'merger',
+    'merge-resolver': 'merger',
+}
+ROLE_FALLBACKS = {
+    'bug-hunter': 'reviewer',
+    'ideator': 'coordinator',
+    'merger': 'reviewer',
 }
 CLAUDE_MODELS = (
     ('opus', 'Opus'),
@@ -112,10 +124,11 @@ def role_preferences(store):
             provider = entry.get('provider', default_provider)
             effort = entry.get('effort', values.get('effort:' + provider, 'high'))
             model = normalize_model(entry.get('model'))
-        elif role == 'bug-hunter' and 'reviewer' in result:
-            provider = result['reviewer']['provider']
-            effort = result['reviewer']['effort']
-            model = result['reviewer']['model']
+        elif role in ROLE_FALLBACKS and ROLE_FALLBACKS[role] in result:
+            fallback = result[ROLE_FALLBACKS[role]]
+            provider = fallback['provider']
+            effort = fallback['effort']
+            model = fallback['model']
         else:
             provider = default_provider
             effort = values.get('effort:' + provider, 'high')
@@ -200,8 +213,8 @@ def for_role(profile, role=None):
     group = role_group(role)
     roles = profile.get('roles')
     entry = roles.get(group) if isinstance(roles, dict) and group else None
-    if entry is None and group == 'bug-hunter' and isinstance(roles, dict):
-        entry = roles.get('reviewer')
+    if entry is None and group in ROLE_FALLBACKS and isinstance(roles, dict):
+        entry = roles.get(ROLE_FALLBACKS[group])
     if isinstance(entry, dict):
         provider = entry.get('provider', base_provider)
         effort = entry.get('effort', base_effort)
@@ -232,7 +245,8 @@ def header_summary(roles):
         return f"{LABELS[first['provider']]} · {first['model']}" if first['model'] else LABELS[first['provider']]
     parts = []
     for role in present:
-        if role == 'bug-hunter' and 'reviewer' in roles and roles[role] == roles['reviewer']:
+        fallback = ROLE_FALLBACKS.get(role)
+        if fallback and fallback in roles and roles[role] == roles[fallback]:
             continue
         cfg = roles[role]
         name = SHORT_LABELS[cfg['provider']]

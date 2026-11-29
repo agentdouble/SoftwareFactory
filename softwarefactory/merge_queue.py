@@ -39,6 +39,13 @@ def enqueue(store, slug, prs, mode, provider, project, *, effort='high', model=N
             )
 
 
+def update_head(store, seq, head):
+    if not seq or not head:
+        return
+    with store.connection() as db:
+        db.execute('UPDATE merge_queue SET head=? WHERE seq=?', (head, seq))
+
+
 def drain(store, slug, merge):
     root = directory(store, slug)
     root.mkdir(parents=True, exist_ok=True)

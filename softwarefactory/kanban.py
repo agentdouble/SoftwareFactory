@@ -10,8 +10,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import activity
-from .monitor import controller_present
+from . import activity, merge_queue, providers, pull_inbox
+from .github import origin as github_origin
+from .monitor import controller_present, lock_held
 from .process import git
 from .storage import FactoryError
 from .task_prs import task_branch
@@ -406,8 +407,11 @@ def job_projection(store, job_data, *, running_count=0):
 def _apply_projection(ticket, job_data, projection, *, force_status=None):
     before = json.dumps(ticket, sort_keys=True, ensure_ascii=False)
     desired_status = force_status or projection['status']
+    keep_merge = ticket.get('status') == 'merge' and projection['status'] == 'review' and force_status is None
     if ticket.get('status') == 'done' and projection['terminal_or_review'] and force_status is None:
         desired_status = 'done'
+    elif keep_merge:
+        desired_status = 'merge'
 
     ticket['status'] = desired_status
     ticket['job_id'] = job_data['id']
@@ -417,13 +421,14 @@ def _apply_projection(ticket, job_data, projection, *, force_status=None):
     if not ticket.get('project_path') and repo:
         ticket['project_path'] = repo
 
-    _set_optional(ticket, 'progress', projection['progress'])
     urls = projection['pr_urls']
     _set_optional(ticket, 'pr_url', urls[0] if urls else None)
     _set_optional(ticket, 'pr_urls', urls if urls else None)
     _set_optional(ticket, 'branch', projection['branch'])
-    _set_optional(ticket, 'needs_attention', True if projection['needs_attention'] else None)
-    _set_optional(ticket, 'error', projection['error'])
+    if not keep_merge:
+        _set_optional(ticket, 'progress', projection['progress'])
+        _set_optional(ticket, 'needs_attention', True if projection['needs_attention'] else None)
+        _set_optional(ticket, 'error', projection['error'])
 
     after = json.dumps(ticket, sort_keys=True, ensure_ascii=False)
     if after != before:
@@ -611,7 +616,255 @@ def _should_auto_dispatch(ticket, job_data, link, live):
     return False
 
 
-def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, trigger_status=None, launcher=None):
+_PR_URL_RE = re.compile(r'/pull/(\d+)(?:/|$|\?|#)')
+
+
+def _extract_pr_number(url):
+    match = _PR_URL_RE.search(str(url or ''))
+    return int(match.group(1)) if match else None
+
+
+def _ordered_task_ids(plan):
+    tasks = (plan or {}).get('tasks') or []
+    deps = {t['id']: set(t.get('depends_on') or []) for t in tasks if isinstance(t, dict) and t.get('id')}
+    order = []
+    done = set()
+    while len(order) < len(deps):
+        ready = [tid for tid in deps if tid not in done and deps[tid] <= done]
+        if not ready:
+            for tid in deps:
+                if tid not in done:
+                    order.append(tid)
+            break
+        for tid in ready:
+            order.append(tid)
+            done.add(tid)
+    return order
+
+
+def _ticket_pr_numbers(store, ticket):
+    ordered = []
+    seen = set()
+
+    def add_url(url):
+        num = _extract_pr_number(url)
+        if num is not None and num not in seen:
+            seen.add(num)
+            ordered.append(num)
+
+    job_id = ticket.get('job_id')
+    if job_id:
+        try:
+            job_data = store.job(job_id)
+        except FactoryError:
+            job_data = None
+        if job_data:
+            task_prs = store.task_prs(job_id)
+            by_task = {}
+            for pr in task_prs:
+                if pr.get('url'):
+                    by_task.setdefault(pr.get('task') or '', []).append(pr['url'])
+            for tid in _ordered_task_ids(job_data.get('plan')):
+                for url in by_task.pop(tid, []):
+                    add_url(url)
+            for urls in by_task.values():
+                for url in urls:
+                    add_url(url)
+            for ev in store.events(job_id):
+                if ev['kind'] in ('pr_opened', 'merged') and ev.get('detail'):
+                    add_url(ev['detail'])
+
+    raw_urls = list(ticket.get('pr_urls') or [])
+    if ticket.get('pr_url'):
+        raw_urls.insert(0, ticket['pr_url'])
+    for url in raw_urls:
+        add_url(url)
+    return ordered
+
+
+def _ticket_repo_and_project(factory, ticket):
+    job_id = ticket.get('job_id')
+    if job_id:
+        try:
+            job_data = factory.store.job(job_id)
+            repo = (job_data.get('profile') or {}).get('repo')
+            if repo and Path(repo).is_dir():
+                return Path(repo).resolve(), job_data.get('project') or ticket.get('project_name') or Path(repo).name
+        except FactoryError:
+            pass
+    raw_path = str(ticket.get('project_path') or '').strip()
+    if raw_path:
+        repo_root = _resolve_git_repo(raw_path)
+        project = _ensure_project(factory, repo_root, preferred_name=ticket.get('project_name'))
+        return repo_root, project
+    raise FactoryError('Aucun projet Git associé à cette carte.')
+
+
+def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
+    store = factory.store
+    pr_numbers = _ticket_pr_numbers(store, ticket)
+    if not pr_numbers:
+        message = 'Aucune PR associée à fusionner.'
+        if ticket.get('error') != message or not ticket.get('needs_attention'):
+            ticket['needs_attention'] = True
+            ticket['error'] = message
+            _set_optional(ticket, 'progress', None)
+            ticket['updated_at'] = _utc_now()
+            errors.append({'ticket_id': ticket.get('id'), 'error': message})
+        return
+
+    try:
+        repo_root, project = _ticket_repo_and_project(factory, ticket)
+    except (FactoryError, OSError, ValueError) as exc:
+        message = _clean_text(str(exc), limit=360) or 'Dépôt Git introuvable pour fusionner.'
+        if ticket.get('error') != message or not ticket.get('needs_attention'):
+            ticket['needs_attention'] = True
+            ticket['error'] = message
+            ticket['updated_at'] = _utc_now()
+            errors.append({'ticket_id': ticket.get('id'), 'error': message})
+        return
+
+    _, slug = github_origin(repo_root)
+    if not slug:
+        message = 'Origine GitHub requise pour fusionner.'
+        if ticket.get('error') != message or not ticket.get('needs_attention'):
+            ticket['needs_attention'] = True
+            ticket['error'] = message
+            ticket['updated_at'] = _utc_now()
+            errors.append({'ticket_id': ticket.get('id'), 'error': message})
+        return
+
+    entries = {row['number']: row for row in merge_queue.entries(store, slug)}
+    merged_by_events = set()
+    job_id = ticket.get('job_id')
+    if job_id:
+        try:
+            for ev in store.events(job_id):
+                if ev['kind'] in ('merged', 'task_pr_merged') and ev.get('detail'):
+                    num = _extract_pr_number(ev['detail'])
+                    if num is not None:
+                        merged_by_events.add(num)
+        except FactoryError:
+            pass
+
+    def is_merged(num):
+        return num in merged_by_events or (num in entries and entries[num]['state'] == 'merged')
+
+    if all(is_merged(num) for num in pr_numbers):
+        ticket['status'] = 'done'
+        ticket['progress'] = 'Fusionnée'
+        ticket.pop('needs_attention', None)
+        ticket.pop('error', None)
+        ticket['updated_at'] = _utc_now()
+        return
+
+    working = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'working']
+    queued = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'queued']
+    blocked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
+    missing = [num for num in pr_numbers if not is_merged(num) and num not in entries]
+
+    if missing:
+        try:
+            open_prs = {pr['number']: pr for pr in pull_inbox.list_open(repo_root, slug)}
+            to_enqueue = []
+            for num in missing:
+                if num in open_prs:
+                    to_enqueue.append(open_prs[num])
+                else:
+                    pr_data = pull_inbox.api(repo_root, f'repos/{slug}/pulls/{num}')
+                    if pr_data.get('merged'):
+                        merged_by_events.add(num)
+                    else:
+                        raise FactoryError(f'La PR #{num} est fermée ou introuvable.')
+            if not to_enqueue and all(is_merged(num) for num in pr_numbers):
+                ticket['status'] = 'done'
+                ticket['progress'] = 'Fusionnée'
+                ticket.pop('needs_attention', None)
+                ticket.pop('error', None)
+                ticket['updated_at'] = _utc_now()
+                return
+            if to_enqueue:
+                merger_cfg = providers.role_config(store, 'merger')
+                merge_queue.enqueue(
+                    store,
+                    slug,
+                    to_enqueue,
+                    'agent',
+                    merger_cfg['provider'],
+                    project,
+                    effort=merger_cfg['effort'],
+                    model=merger_cfg['model'],
+                )
+                for pr in to_enqueue:
+                    merged_queued.append({'ticket_id': ticket.get('id'), 'pr': pr['number'], 'slug': slug})
+                entries = {row['number']: row for row in merge_queue.entries(store, slug)}
+                working = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'working']
+                queued = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'queued']
+                blocked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
+        except (FactoryError, OSError, ValueError) as exc:
+            message = _clean_text(str(exc), limit=360) or 'Impossible de préparer la fusion.'
+            if ticket.get('error') != message or not ticket.get('needs_attention'):
+                ticket['needs_attention'] = True
+                ticket['error'] = message
+                ticket['updated_at'] = _utc_now()
+                errors.append({'ticket_id': ticket.get('id'), 'error': message})
+            return
+
+    if working or queued:
+        target_num = working[0] if working else queued[0]
+        label = f'Fusion en cours · PR #{target_num}' if working else f'Fusion en file · PR #{target_num}'
+        before = (ticket.get('progress'), ticket.get('needs_attention'), ticket.get('error'))
+        ticket['progress'] = label
+        ticket.pop('needs_attention', None)
+        ticket.pop('error', None)
+        if before != (label, None, None):
+            ticket['updated_at'] = _utc_now()
+        merge_key = (str(repo_root), slug)
+        if merge_key not in to_merge and not lock_held(merge_queue.directory(store, slug) / 'lock'):
+            to_merge.append(merge_key)
+    elif blocked:
+        row = entries[blocked[0]]
+        message = _clean_text(row.get('detail'), limit=360) or f"Fusion bloquée · PR #{blocked[0]}"
+        if ticket.get('error') != message or not ticket.get('needs_attention') or ticket.get('progress') != 'Fusion bloquée':
+            ticket['needs_attention'] = True
+            ticket['error'] = message
+            ticket['progress'] = 'Fusion bloquée'
+            ticket['updated_at'] = _utc_now()
+
+
+def _cleanup_abandoned_blocked_merges(factory, ticket):
+    if ticket.get('status') in ('merge', 'done'):
+        return
+    pr_numbers = _ticket_pr_numbers(factory.store, ticket)
+    if not pr_numbers:
+        return
+    try:
+        repo_root, _ = _ticket_repo_and_project(factory, ticket)
+    except (FactoryError, OSError, ValueError):
+        return
+    _, slug = github_origin(repo_root)
+    if not slug:
+        return
+    entries = {row['number']: row for row in merge_queue.entries(factory.store, slug)}
+    blocked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
+    if blocked:
+        try:
+            merge_queue.cancel_prs(factory.store, slug, blocked)
+        except FactoryError:
+            pass
+
+
+def sync_board(
+    factory,
+    *,
+    kanban_file=None,
+    launch=True,
+    max_parallel=None,
+    trigger_status=None,
+    launcher=None,
+    merge_launcher=None,
+    ideas_launcher=None,
+):
     store = factory.store
     cfg = config(store)
     path = configured_file(store, kanban_file)
@@ -629,8 +882,13 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
     resumed = []
     revised = []
     launched = []
+    merged_queued = []
+    merges_launched = []
+    ideas_launched = []
     errors = []
     to_launch = []
+    to_merge = []
+    to_generate_ideas = []
     feedback_error_ids = set()
 
     with _board_lock(store):
@@ -824,6 +1082,24 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
                     projection = job_projection(store, job_data, running_count=running_count)
                     _apply_projection(ticket, job_data, projection)
 
+            # Step E: Handle Merge column (enqueue & track merger agent) and clean up abandoned blocked merges
+            for ticket in tickets:
+                if not isinstance(ticket, dict):
+                    continue
+                status = str(ticket.get('status') or 'todo')
+                if status == 'merge':
+                    _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors)
+                else:
+                    _cleanup_abandoned_blocked_merges(factory, ticket)
+
+            # Step F: Auto-replenish Idées agent column when enabled for a project and count hits 0
+            if launch:
+                from . import ideas
+
+                for proj_name, profile, _cfg in ideas.enabled_projects(store):
+                    if ideas.should_auto_generate(store, proj_name, profile, tickets):
+                        to_generate_ideas.append(proj_name)
+
             after = _serialize_board(doc)
             wrote = after != before
             if wrote:
@@ -831,16 +1107,32 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
         finally:
             _SYNCING.active = False
 
-    if launcher is None:
+    if launcher is None or merge_launcher is None or ideas_launcher is None:
         from . import desk_tasks
 
-        def spawn(jid):
-            return desk_tasks.launch(store, 'run', jid)
-    else:
-        spawn = launcher
+    spawn = launcher if launcher is not None else (lambda jid: desk_tasks.launch(store, 'run', jid))
     for job_id in to_launch:
         spawn(job_id)
         launched.append(job_id)
+
+    if launch:
+        spawn_merge = (
+            merge_launcher
+            if merge_launcher is not None
+            else (lambda repo_path, slug: desk_tasks.launch(store, 'merge', repo_path, slug))
+        )
+        for repo_path, slug in to_merge:
+            spawn_merge(repo_path, slug)
+            merges_launched.append(slug)
+
+        spawn_ideas = (
+            ideas_launcher
+            if ideas_launcher is not None
+            else (lambda proj_name: desk_tasks.launch(store, 'ideas', proj_name))
+        )
+        for proj_name in to_generate_ideas:
+            spawn_ideas(proj_name)
+            ideas_launched.append(proj_name)
 
     return {
         'kanban_file': str(path),
@@ -848,6 +1140,9 @@ def sync_board(factory, *, kanban_file=None, launch=True, max_parallel=None, tri
         'resumed': resumed,
         'revised': revised,
         'launched': launched,
+        'merged_queued': merged_queued,
+        'merges_launched': merges_launched,
+        'ideas_launched': ideas_launched,
         'errors': errors,
         'wrote': wrote,
     }
@@ -875,7 +1170,16 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             max_parallel=max_parallel,
             trigger_status=trigger_status,
         )
-        if result['submitted'] or result['launched'] or result['resumed'] or result['revised'] or result['errors']:
+        if (
+            result['submitted']
+            or result['launched']
+            or result['resumed']
+            or result['revised']
+            or result['merged_queued']
+            or result['merges_launched']
+            or result['ideas_launched']
+            or result['errors']
+        ):
             print(json.dumps(result, ensure_ascii=False), flush=True)
         if once:
             return result

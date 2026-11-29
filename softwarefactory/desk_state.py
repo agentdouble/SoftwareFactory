@@ -2,7 +2,7 @@ import json
 import re
 import uuid
 
-from . import bugs, desk_tasks, merge_queue, providers, qa
+from . import bugs, desk_tasks, ideas, merge_queue, providers, qa
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -74,6 +74,31 @@ class Desk:
         self.ensure_registered()
         desk_tasks.launch(self.store, 'qa', self.project)
 
+    def ideas_policy(self):
+        try:
+            return ideas.policy(self.store, self.project)
+        except FactoryError:
+            return {
+                'project': self.project,
+                'enabled': False,
+                'max_ideas': ideas.DEFAULT_MAX_IDEAS,
+                'guidance': '',
+            }
+
+    def save_ideas_policy(self, *, enabled=None, max_ideas=None, guidance=None):
+        self.ensure_registered()
+        return ideas.policy(
+            self.store,
+            self.project,
+            enabled=enabled,
+            max_ideas=max_ideas,
+            guidance=guidance,
+        )
+
+    def start_ideas(self):
+        self.ensure_registered()
+        desk_tasks.launch(self.store, 'ideas', self.project)
+
     def qa_summary(self):
         runs = qa.list_runs(self.store, self.project)
         stats = bugs.metrics(self.store, self.project)
@@ -125,16 +150,16 @@ class Desk:
         return job_id, feedback
 
     def enqueue(self, prs, mode):
-        reviewer = providers.role_config(self.store, 'reviewer')
+        merger = providers.role_config(self.store, 'merger')
         merge_queue.enqueue(
             self.store,
             self.slug,
             prs,
             mode,
-            reviewer['provider'],
+            merger['provider'],
             self.project,
-            effort=reviewer['effort'],
-            model=reviewer['model'],
+            effort=merger['effort'],
+            model=merger['model'],
         )
         self.queue = merge_queue.entries(self.store, self.slug)
         desk_tasks.launch(self.store, 'merge', self.repo, self.slug)
@@ -184,6 +209,9 @@ class Desk:
         qa_root = self.store.home / 'qa'
         if qa_root.is_dir():
             logs.extend(qa_root.glob('qa-*/agent/agent.log'))
+        ideas_root = self.store.home / 'ideas'
+        if ideas_root.is_dir():
+            logs.extend(ideas_root.glob('ideas-*/agent/agent.log'))
         if self.job:
             root = self.store.directory(self.job)
             for pattern in (
@@ -200,9 +228,12 @@ class Desk:
 def agent_name(log):
     name, parent = log.parent.name, log.parent.parent.name
     if parent.startswith('pr-'):
-        return 'Fusion · PR #' + parent[3:]
+        prefix = 'Conflit · PR #' if name.startswith('conflict-') else 'Fusion · PR #'
+        return prefix + parent[3:]
     if parent.startswith('qa-'):
         return 'Audit QA · ' + parent
+    if parent.startswith('ideas-'):
+        return 'Idées · ' + parent
     if parent == 'bug-hunt':
         return 'Chasse aux bugs'
     if name.startswith('chat-'):

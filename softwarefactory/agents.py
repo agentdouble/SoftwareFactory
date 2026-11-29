@@ -63,12 +63,26 @@ MERGE_REVIEW = obj({
     'checks': array(array(STRING)),
     'findings': array(FINDING),
 })
+IDEA_ITEM = obj({
+    'title': STRING,
+    'description': STRING,
+    'rationale': STRING,
+})
+IDEAS = obj({
+    'summary': STRING,
+    'ideas': array(IDEA_ITEM),
+})
+MERGE_CONFLICT = obj({
+    'resolved': {'type': 'boolean'},
+    'summary': STRING,
+})
 
+WRITE_ROLES = frozenset({'worker', 'merge-resolver'})
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
            'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE,
            'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT,
-           'merge-reviewer': MERGE_REVIEW}
+           'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS, 'merge-resolver': MERGE_CONFLICT}
 
 
 def validate_plan(plan, limit, protected):
@@ -206,7 +220,7 @@ class Codex(CommandAgent):
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
                    '-c', f'model_reasoning_effort={json.dumps(self.effort)}',
-                   '--sandbox', 'workspace-write' if role == 'worker' else 'read-only',
+                   '--sandbox', 'workspace-write' if role in WRITE_ROLES else 'read-only',
                    '--color', 'never', '--output-last-message', str(message)]
         for image in images:
             command.extend(['--image', str(image)])

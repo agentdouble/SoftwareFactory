@@ -1,0 +1,441 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from softwarefactory import Factory, cli, ideas, kanban, merge_queue, providers, pull_inbox
+from softwarefactory.desk_state import Desk
+from softwarefactory.desk_ui import Workspace
+from softwarefactory.process import git
+
+
+def _init_repo(root):
+    repo = root / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-b', 'dev')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'config', 'user.name', 'Test')
+    (repo / 'app.py').write_text('def greet():\n    return "hello"\n')
+    (repo / 'SPEC.md').write_text('# Spec\n\nAdd audit logging.\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-m', 'init')
+    return repo
+
+
+class IdeasAndMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.factory = Factory(self.root / 'home')
+        self.store = self.factory.store
+        self.repo = _init_repo(self.root)
+        self.board_path = self.root / 'kanban.json'
+        kanban.configure(self.store, self.board_path)
+        self.factory.register('demo', self.repo)
+
+    def test_ideator_and_merger_roles_have_fallbacks_and_independent_config(self):
+        providers.select(self.store, 'codex', 'medium', 'gpt-coord', role='coordinator')
+        providers.select(self.store, 'claude', 'high', 'sonnet', role='reviewer')
+        prefs = providers.role_preferences(self.store)
+        self.assertEqual(prefs['coordinator'], prefs['ideator'])
+        self.assertEqual(prefs['reviewer'], prefs['merger'])
+
+        providers.select(self.store, 'agy', 'max', 'gemini-ideas', role='ideator')
+        providers.select(self.store, 'claude', 'max', 'opus', role='merger')
+        prefs = providers.role_preferences(self.store)
+        self.assertEqual(('agy', 'max', 'gemini-ideas'), (prefs['ideator']['provider'], prefs['ideator']['effort'], prefs['ideator']['model']))
+        self.assertEqual(('claude', 'max', 'opus'), (prefs['merger']['provider'], prefs['merger']['effort'], prefs['merger']['model']))
+
+        profile = providers.profile_for(self.store, self.store.profile('demo'))
+        self.assertEqual('gemini-ideas', providers.for_role(profile, 'ideator')['model'])
+        self.assertEqual('opus', providers.for_role(profile, 'merge-reviewer')['model'])
+        self.assertEqual('opus', providers.for_role(profile, 'merge-resolver')['model'])
+
+    def test_ideas_policy_cli_and_tui(self):
+        cfg = ideas.policy(self.store, 'demo')
+        self.assertEqual({'project': 'demo', 'enabled': False, 'max_ideas': 4, 'guidance': ''}, cfg)
+
+        args = cli.parser().parse_args(
+            ['--home', str(self.store.home), 'ideas', 'policy', 'demo', '--on', '--max', '4', '--guidance', 'Sécurité prioritaire']
+        )
+        res = cli.dispatch(self.factory, args)
+        self.assertTrue(res['enabled'])
+        self.assertEqual(4, res['max_ideas'])
+        self.assertEqual('Sécurité prioritaire', res['guidance'])
+
+        desk = Desk(self.factory, self.repo.resolve())
+        ui = Workspace(desk)
+        ui.show('ideas', focus=False)
+        self.assertTrue(ui.ideas_enabled)
+        self.assertEqual('Sécurité prioritaire', ui.ideas_guidance.text)
+        ui.ideas_guidance.text = 'Nouvelles features produit'
+        ui.ideas_max.text = '3'
+        ui.toggle_ideas()
+        updated = ideas.policy(self.store, 'demo')
+        self.assertFalse(updated['enabled'])
+        self.assertEqual(3, updated['max_ideas'])
+        self.assertEqual('Nouvelles features produit', updated['guidance'])
+
+    def test_ideas_generate_uses_guidance_avoids_rejected_and_caps_at_4(self):
+        ideas.policy(self.store, 'demo', enabled=True, max_ideas=4, guidance='Priorité sécurité : auth et validation')
+        kanban.write_board(
+            self.board_path,
+            {
+                'version': 1,
+                'tickets': [
+                    {
+                        'id': '11111111-1111-1111-1111-111111111111',
+                        'title': 'Ajouter un mode sombre',
+                        'description': 'Refusé par utilisateur',
+                        'status': 'rejected',
+                        'project_id': 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA',
+                        'project_name': 'demo',
+                        'project_path': str(self.repo.resolve()),
+                        'created_at': '2026-11-29T00:00:00Z',
+                        'updated_at': '2026-11-29T00:00:00Z',
+                    }
+                ],
+            },
+        )
+        captured = {}
+
+        class FakeIdeator:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                captured['role'] = role
+                captured['prompt'] = prompt
+                return {
+                    'summary': 'Propositions sécurité générées',
+                    'ideas': [
+                        {'title': 'Ajouter un mode sombre', 'description': 'Doublon rejeté', 'rationale': 'dup'},
+                        {'title': 'Valider les entrées API', 'description': 'Rejeter les payloads invalides.', 'rationale': 'sec'},
+                        {'title': 'Journaliser les accès', 'description': 'Ajouter un audit log.', 'rationale': 'sec'},
+                        {'title': 'Limiter les tentatives', 'description': 'Rate limit sur les endpoints.', 'rationale': 'sec'},
+                        {'title': 'Signer les jetons', 'description': 'Vérifier la signature HMAC.', 'rationale': 'sec'},
+                        {'title': 'Cinquième idée en trop', 'description': 'Doit être coupée au plafond.', 'rationale': 'cap'},
+                    ],
+                }
+
+        self.factory.agent = FakeIdeator()
+        report = ideas.generate(self.factory, 'demo')
+        self.assertEqual('ideator', captured['role'])
+        self.assertIn('Priorité sécurité : auth et validation', captured['prompt'])
+        self.assertIn('Ajouter un mode sombre', captured['prompt'])
+        self.assertEqual('ok', report['state'])
+        self.assertEqual(4, len(report['created']))
+        self.assertEqual(1, report['skipped_duplicates'])
+
+        board = kanban.read_board(self.board_path)
+        idea_tickets = [t for t in board['tickets'] if t['status'] == 'ideas']
+        self.assertEqual(4, len(idea_tickets))
+        self.assertEqual('AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA', idea_tickets[0].get('project_id'))
+        self.assertNotIn('Ajouter un mode sombre', [t['title'] for t in idea_tickets])
+
+        # Second run without --force skips because 4 ideas are already pending
+        second = ideas.generate(self.factory, 'demo')
+        self.assertEqual('skipped', second['state'])
+        self.assertEqual([], second['created'])
+
+    def test_kanban_auto_triggers_ideas_only_when_enabled_and_zero_pending(self):
+        ideas.policy(self.store, 'demo', enabled=True, max_ideas=4, guidance='Sécurité')
+        kanban.write_board(
+            self.board_path,
+            {
+                'version': 1,
+                'tickets': [
+                    {
+                        'id': '22222222-2222-2222-2222-222222222222',
+                        'title': 'Idée en attente',
+                        'description': 'Ne doit pas lancer de dev ni regénérer',
+                        'status': 'ideas',
+                        'project_name': 'demo',
+                        'project_path': str(self.repo.resolve()),
+                        'created_at': '2026-11-29T00:00:00Z',
+                        'updated_at': '2026-11-29T00:00:00Z',
+                    },
+                    {
+                        'id': '33333333-3333-3333-3333-333333333333',
+                        'title': 'Idée refusée',
+                        'description': 'Ne doit pas lancer de dev',
+                        'status': 'rejected',
+                        'project_name': 'demo',
+                        'project_path': str(self.repo.resolve()),
+                        'created_at': '2026-11-29T00:00:00Z',
+                        'updated_at': '2026-11-29T00:00:00Z',
+                    },
+                ],
+            },
+        )
+        launched_jobs = []
+        launched_ideas = []
+        result = kanban.sync_board(
+            self.factory,
+            launcher=launched_jobs.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=launched_ideas.append,
+        )
+        self.assertEqual([], result['submitted'])
+        self.assertEqual([], launched_jobs)
+        self.assertEqual([], launched_ideas)
+
+        # User moves the last idea from 'ideas' -> 'todo': ideas count drops to 0!
+        board = kanban.read_board(self.board_path)
+        board['tickets'][0]['status'] = 'todo'
+        kanban.write_board(self.board_path, board)
+
+        result = kanban.sync_board(
+            self.factory,
+            launcher=launched_jobs.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=launched_ideas.append,
+        )
+        self.assertEqual(1, len(result['submitted']))
+        self.assertEqual(['demo'], launched_ideas)
+
+    def test_kanban_merge_column_enqueues_tracks_and_completes(self):
+        slug = 'owner/demo'
+        ticket_id = '44444444-4444-4444-4444-444444444444'
+        pr_url = f'https://github.com/{slug}/pull/12'
+        kanban.write_board(
+            self.board_path,
+            {
+                'version': 1,
+                'tickets': [
+                    {
+                        'id': ticket_id,
+                        'title': 'Feature prête',
+                        'description': 'PR prête à merger',
+                        'status': 'merge',
+                        'pr_url': pr_url,
+                        'pr_urls': [pr_url],
+                        'project_name': 'demo',
+                        'project_path': str(self.repo.resolve()),
+                        'created_at': '2026-11-29T00:00:00Z',
+                        'updated_at': '2026-11-29T00:00:00Z',
+                    }
+                ],
+            },
+        )
+        providers.select(self.store, 'claude', 'max', 'opus-merger', role='merger')
+        merges_launched = []
+        open_prs = [
+            {'number': 12, 'title': 'Feature prête', 'head': 'abc12345', 'base': 'dev', 'draft': True, 'url': pr_url}
+        ]
+        with (
+            patch('softwarefactory.kanban.github_origin', return_value=(str(self.repo), slug)),
+            patch('softwarefactory.kanban.pull_inbox.list_open', return_value=open_prs),
+        ):
+            res = kanban.sync_board(
+                self.factory,
+                launcher=lambda j: None,
+                merge_launcher=lambda r, s: merges_launched.append((r, s)),
+                ideas_launcher=lambda p: None,
+            )
+        self.assertEqual([{'ticket_id': ticket_id, 'pr': 12, 'slug': slug}], res['merged_queued'])
+        self.assertEqual([(str(self.repo.resolve()), slug)], merges_launched)
+        row, = merge_queue.entries(self.store, slug)
+        self.assertEqual(('claude', 'max', 'opus-merger', 'agent'), (row['provider'], row['effort'], row['model'], row['mode']))
+        ticket = kanban.read_board(self.board_path)['tickets'][0]
+        self.assertEqual('merge', ticket['status'])
+        self.assertIn('PR #12', ticket['progress'])
+
+        # Simulate blocked merge -> card stays in merge with Attention + error
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='blocked', detail='Conflit ambigu' WHERE slug=? AND number=12", (slug,))
+        with patch('softwarefactory.kanban.github_origin', return_value=(str(self.repo), slug)):
+            kanban.sync_board(self.factory, launcher=lambda j: None, merge_launcher=lambda r, s: None, ideas_launcher=lambda p: None)
+        ticket = kanban.read_board(self.board_path)['tickets'][0]
+        self.assertEqual('merge', ticket['status'])
+        self.assertTrue(ticket.get('needs_attention'))
+        self.assertEqual('Conflit ambigu', ticket.get('error'))
+
+        # Simulate merged -> card moves to done
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='merged', detail='Fusionnée' WHERE slug=? AND number=12", (slug,))
+        with patch('softwarefactory.kanban.github_origin', return_value=(str(self.repo), slug)):
+            kanban.sync_board(self.factory, launcher=lambda j: None, merge_launcher=lambda r, s: None, ideas_launcher=lambda p: None)
+        ticket = kanban.read_board(self.board_path)['tickets'][0]
+        self.assertEqual('done', ticket['status'])
+        self.assertFalse(ticket.get('needs_attention', False))
+
+    def test_kanban_merge_without_pr_reports_attention(self):
+        kanban.write_board(
+            self.board_path,
+            {
+                'version': 1,
+                'tickets': [
+                    {
+                        'id': '55555555-5555-5555-5555-555555555555',
+                        'title': 'Carte sans PR',
+                        'description': '',
+                        'status': 'merge',
+                        'project_name': 'demo',
+                        'project_path': str(self.repo.resolve()),
+                        'created_at': '2026-11-29T00:00:00Z',
+                        'updated_at': '2026-11-29T00:00:00Z',
+                    }
+                ],
+            },
+        )
+        kanban.sync_board(self.factory, launcher=lambda j: None, merge_launcher=lambda r, s: None, ideas_launcher=lambda p: None)
+        ticket = kanban.read_board(self.board_path)['tickets'][0]
+        self.assertEqual('merge', ticket['status'])
+        self.assertTrue(ticket.get('needs_attention'))
+        self.assertIn('Aucune PR', ticket.get('error', ''))
+
+
+class MergeConflictResolverTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.factory = Factory(self.root / 'home')
+        self.store = self.factory.store
+        self.slug = 'owner/conflict-demo'
+
+        # Create a bare remote so non-force push works cleanly
+        self.remote = self.root / 'remote.git'
+        git(self.root, 'init', '--bare', self.remote)
+
+        self.repo = self.root / 'work'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'dev')
+        git(self.repo, 'config', 'user.email', 'test@example.com')
+        git(self.repo, 'config', 'user.name', 'Test')
+        (self.repo / 'notes.txt').write_text('header\nline-base\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        git(self.repo, 'remote', 'add', 'origin', str(self.remote))
+        git(self.repo, 'push', 'origin', 'dev')
+
+        # Branch PR #1 modifying notes.txt
+        git(self.repo, 'checkout', '-b', 'feat/pr-1')
+        (self.repo / 'notes.txt').write_text('header\nline-from-pr\n')
+        git(self.repo, 'add', 'notes.txt')
+        git(self.repo, 'commit', '-m', 'pr change')
+        git(self.repo, 'push', 'origin', 'feat/pr-1')
+        self.pr_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.remote, 'update-ref', 'refs/pull/1/head', self.pr_head)
+
+        # Advance dev modifying the same line -> real conflict!
+        git(self.repo, 'checkout', 'dev')
+        (self.repo / 'notes.txt').write_text('header\nline-from-dev\n')
+        git(self.repo, 'add', 'notes.txt')
+        git(self.repo, 'commit', '-m', 'dev change')
+        git(self.repo, 'push', 'origin', 'dev')
+        self.dev_head = git(self.repo, 'rev-parse', 'HEAD')
+
+        self.factory.register('conflict-demo', self.repo, checks=[['python3', '-c', "assert 'line-from-dev' in open('notes.txt').read() and 'line-from-pr' in open('notes.txt').read()"]])
+        self.pr = {
+            'number': 1,
+            'title': 'Add PR line',
+            'state': 'open',
+            'draft': False,
+            'merged': False,
+            'mergeable': False,
+            'html_url': f'https://github.com/{self.slug}/pull/1',
+            'head': {'sha': self.pr_head, 'ref': 'feat/pr-1', 'repo': {'full_name': self.slug}},
+            'base': {'sha': self.dev_head, 'ref': 'dev', 'repo': {'full_name': self.slug}},
+        }
+
+    def _api(self, repo, path, data=None, method='GET', pages=False):
+        if path == f'repos/{self.slug}':
+            return {'allow_merge_commit': True}
+        if path == f'repos/{self.slug}/pulls/1':
+            # Reflect any pushed commit on remote feat/pr-1
+            current = git(self.remote, 'rev-parse', 'refs/heads/feat/pr-1')
+            if current != self.pr['head']['sha']:
+                self.pr['head']['sha'] = current
+                self.pr['mergeable'] = True
+                git(self.remote, 'update-ref', 'refs/pull/1/head', current)
+            return json.loads(json.dumps(self.pr))
+        if path == f'repos/{self.slug}/pulls/1/merge' and method == 'PUT':
+            merged_tree = git(self.remote, 'merge-tree', '--write-tree', self.pr['base']['sha'], data['sha'])
+            sha = git(
+                self.remote,
+                '-c', 'user.name=GitHub',
+                '-c', 'user.email=gh@example.com',
+                'commit-tree', merged_tree,
+                '-p', self.pr['base']['sha'],
+                '-p', data['sha'],
+                '-m', 'Merge PR #1',
+            )
+            git(self.remote, 'update-ref', 'refs/heads/dev', sha)
+            self.pr['merged'] = True
+            self.pr['state'] = 'closed'
+            self.pr['merge_commit_sha'] = sha
+            return {'merged': True, 'sha': sha}
+        raise AssertionError((method, path))
+
+    def _gh(self, repo, *args):
+        if args[0] == 'view':
+            return json.dumps({
+                'reviewDecision': '',
+                'statusCheckRollup': [],
+                'headRefOid': self.pr['head']['sha'],
+                'baseRefOid': self.pr['base']['sha'],
+                'baseRefName': 'dev',
+            })
+        return ''
+
+    def test_agent_resolves_real_conflict_preserves_both_and_merges(self):
+        roles_seen = []
+
+        class FakeMerger:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                roles_seen.append(role)
+                if role == 'merge-resolver':
+                    content = (tree / 'notes.txt').read_text()
+                    assert '<<<<<<<' in content
+                    (tree / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+                    return {'resolved': True, 'summary': 'Les deux lignes conservées'}
+                assert role == 'merge-reviewer'
+                return {'approve': True, 'reason': 'Fusion propre', 'checks': [], 'findings': []}
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=FakeMerger()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('merged', row['state'])
+        self.assertEqual(['merge-resolver', 'merge-reviewer'], roles_seen)
+        merged_content = git(self.remote, 'show', 'refs/heads/dev:notes.txt')
+        self.assertIn('line-from-dev', merged_content)
+        self.assertIn('line-from-pr', merged_content)
+        # Verify non-force push: original pr_head is still an ancestor of feat/pr-1
+        check = subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', self.pr_head, 'refs/heads/feat/pr-1'],
+            cwd=self.remote,
+        )
+        self.assertEqual(0, check.returncode)
+
+    def test_conflict_markers_remaining_blocks_merge_without_push(self):
+        class BrokenResolver:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                return {'resolved': True, 'summary': 'Prétend avoir résolu sans éditer'}
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=BrokenResolver()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertIn('Marqueurs de conflit', row['detail'])
+        # Remote PR branch was NOT modified
+        self.assertEqual(self.pr_head, git(self.remote, 'rev-parse', 'refs/heads/feat/pr-1'))
+
+
+if __name__ == '__main__':
+    unittest.main()

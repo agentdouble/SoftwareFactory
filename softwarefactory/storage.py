@@ -103,6 +103,18 @@ class Store:
                     created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                 );
                 CREATE INDEX IF NOT EXISTS qa_runs_project ON qa_runs(project, created_at);
+                CREATE TABLE IF NOT EXISTS idea_runs(
+                    id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    sha TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                );
+                CREATE INDEX IF NOT EXISTS idea_runs_project ON idea_runs(project, created_at);
             """)
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}
@@ -125,6 +137,13 @@ class Store:
         with self.connection() as db:
             return [row[0] for row in db.execute(
                 "SELECT name FROM projects WHERE json_extract(profile,'$.repo')=? ORDER BY name", (str(repo),))]
+
+    def list_projects(self):
+        with self.connection() as db:
+            return [
+                (row['name'], json.loads(row['profile']))
+                for row in db.execute('SELECT name, profile FROM projects ORDER BY name')
+            ]
 
     def check_available(self, name):
         with self.connection() as db:

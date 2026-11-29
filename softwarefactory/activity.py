@@ -15,6 +15,9 @@ ROLES = {
     'design-reviewer': 'Revue design · examine les captures',
     'bug-hunter': 'Chasseur de bugs · tente de casser le candidat',
     'qa-auditor': 'Audit QA · explore le projet',
+    'ideator': 'Agent Idées · prépare des propositions',
+    'merge-reviewer': 'Mergeur · vérifie la fusion',
+    'merge-resolver': 'Mergeur · résout les conflits',
     'diagnostician': 'Diagnostic · analyse l’échec',
     'revision-router': 'Révision · cible les tâches à modifier',
 }
@@ -77,6 +80,12 @@ def project_activity(desk):
         for qa_lock in qa_root.glob('qa-*/lock'):
             if lock_held(qa_lock):
                 actions.append(ROLES['qa-auditor'])
+                break
+    ideas_root = store.home / 'ideas'
+    if ideas_root.is_dir():
+        for idea_lock in ideas_root.glob('*.lock'):
+            if lock_held(idea_lock):
+                actions.append(ROLES['ideator'])
                 break
     return [printable(action) for action in actions]
 
