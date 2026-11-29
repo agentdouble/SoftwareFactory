@@ -219,7 +219,7 @@ class WelcomeTest(unittest.TestCase):
                 if app.is_done:
                     return
                 screen = app.renderer.last_rendered_screen
-                line = ''.join(screen.data_buffer[2][x].char for x in range(app.output.get_size().columns))
+                line = ''.join(screen.data_buffer[0][x].char for x in range(app.output.get_size().columns))
                 if 'Agent · panier' in line:
                     frames.add(line[0])
                     if len(frames) == 2:
@@ -306,6 +306,10 @@ class WelcomeTest(unittest.TestCase):
         self.assertNotIn('Envoyer', joined)
         self.assertNotIn('PR à regarder', joined)
         self.assertNotIn('< PR >', joined)
+        self.assertNotIn('SoftwareFactory  /', joined)
+        self.assertNotIn('< Coordinateur >', joined)
+        self.assertNotIn('< Agents >', joined)
+        self.assertNotIn('< Réglages >', joined)
 
     def test_reprendre_command_resumes_failed_job_with_and_without_note(self):
         self.factory.register('test', self.repo, attempts=1)

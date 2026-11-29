@@ -20,7 +20,6 @@ from .storage import FactoryError
 
 STYLE = Style.from_dict(
     {
-        'brand': 'bold ansicyan',
         'frame.border': 'ansicyan',
         'frame.label': 'bold',
         'button.focused': 'reverse bold',
@@ -103,17 +102,6 @@ class Workspace:
         )(lambda e: self.apply_choice())
         body = HSplit(
             [
-                Label(
-                    lambda: f'SoftwareFactory  /  {desk.project}  ·  {providers.header_summary(self.roles)}',
-                    style='class:brand',
-                ),
-                self.buttons(
-                    [
-                        ('Coordinateur', lambda: self.show('chat')),
-                        ('Agents', lambda: self.show('agents')),
-                        ('Réglages', lambda: self.show('settings')),
-                    ]
-                ),
                 ConditionalContainer(
                     Label(self.activity_text, wrap_lines=False, style='ansicyan'),
                     Condition(lambda: bool(self.activity)),
