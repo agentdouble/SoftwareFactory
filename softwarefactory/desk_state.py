@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import re
 import uuid
@@ -50,15 +51,31 @@ class Desk:
                 desk_tasks.launch(self.store, 'chat', self.job)
             return
         if self.project not in self.store.projects_for_repo(self.repo):
-            self.factory.register(self.project, self.repo, replace=False)
-            self.projects = self.store.projects_for_repo(self.repo)
+            self.ensure_registered()
         self.job = self.factory.submit(self.project, text, 'manual:' + uuid.uuid4().hex)
         desk_tasks.launch(self.store, 'run', self.job)
 
     def ensure_registered(self):
-        if self.project not in self.store.projects_for_repo(self.repo):
-            self.factory.register(self.project, self.repo, replace=False)
-            self.projects = self.store.projects_for_repo(self.repo)
+        if self.project in self.store.projects_for_repo(self.repo):
+            return
+        try:
+            existing = self.store.profile(self.project)
+        except FactoryError:
+            existing = None
+        if existing is not None:
+            old_repo = str(existing.get('repo') or '').strip()
+            old_origin = str(existing.get('github_origin') or '').strip().casefold()
+            cur_origin = str(self.slug or '').strip().casefold()
+            same_origin = (not old_origin and not cur_origin) or (old_origin and old_origin == cur_origin)
+            if old_repo and not Path(old_repo).is_dir() and same_origin:
+                updated = dict(existing, repo=str(self.repo.resolve()))
+                if self.slug:
+                    updated['github_origin'] = self.slug
+                self.store.register(self.project, updated, replace=True)
+                self.projects = self.store.projects_for_repo(self.repo)
+                return
+        self.factory.register(self.project, self.repo, replace=False)
+        self.projects = self.store.projects_for_repo(self.repo)
 
     def report_bug(self, description):
         text = description.strip()

@@ -79,6 +79,34 @@ class IdeasAndMergeTests(unittest.TestCase):
         self.assertEqual(3, updated['max_ideas'])
         self.assertEqual('Nouvelles features produit', updated['guidance'])
 
+    def test_desk_rebinds_stale_deleted_worktree_project_on_ideas_activation(self):
+        old_worktree = self.root / 'deleted-worktree' / 'ProjetB'
+        old_worktree.mkdir(parents=True)
+        git(old_worktree, 'init', '-b', 'dev')
+        git(old_worktree, 'config', 'user.email', 'test@example.com')
+        git(old_worktree, 'config', 'user.name', 'Test')
+        (old_worktree / 'a.txt').write_text('x')
+        git(old_worktree, 'add', '.')
+        git(old_worktree, 'commit', '-m', 'init')
+        self.factory.register('ProjetB', old_worktree)
+        # Delete the old worktree so its path becomes stale
+        import shutil
+        shutil.rmtree(old_worktree)
+
+        live_repo = self.root / 'ProjetB'
+        live_repo.mkdir()
+        git(live_repo, 'init', '-b', 'dev')
+        git(live_repo, 'config', 'user.email', 'test@example.com')
+        git(live_repo, 'config', 'user.name', 'Test')
+        (live_repo / 'a.txt').write_text('x')
+        git(live_repo, 'add', '.')
+        git(live_repo, 'commit', '-m', 'init')
+
+        desk = Desk(self.factory, live_repo.resolve())
+        cfg = desk.save_ideas_policy(enabled=True, max_ideas=4, guidance='Sécurité')
+        self.assertTrue(cfg['enabled'])
+        self.assertEqual(str(live_repo.resolve()), self.store.profile('ProjetB')['repo'])
+
     def test_ideas_generate_uses_guidance_avoids_rejected_and_caps_at_4(self):
         ideas.policy(self.store, 'demo', enabled=True, max_ideas=4, guidance='Priorité sécurité : auth et validation')
         kanban.write_board(
