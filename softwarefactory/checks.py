@@ -1,10 +1,30 @@
 import json
+import re
 import shutil
 from tempfile import NamedTemporaryFile
 
 from .process import execute, git
 from .sandbox_env import normalize_command, prepared_sandbox
 from .storage import FactoryError
+
+_ZERO_TEST_PATTERNS = (
+    re.compile(r'\bRan 0 tests\b'),
+    re.compile(r'\bcollected 0 items\b'),
+    re.compile(r'\bNo test files found\b', re.I),
+    re.compile(r'\bExecuted 0 tests\b'),
+    re.compile(r'\[no test files\]'),
+    re.compile(r'\btesting: warning: no tests to run\b'),
+)
+
+
+def _zero_tests_warning(command, output_tail):
+    cmd = ' '.join(command).lower()
+    if not any(tok in cmd for tok in ('pytest', 'unittest', 'vitest', 'jest', 'go test', 'go -c', 'swift test', 'cargo test')):
+        return None
+    for pattern in _ZERO_TEST_PATTERNS:
+        if pattern.search(output_tail):
+            return 'zero_tests_detected'
+    return None
 
 
 def validate_checks(checks, *, required=True):
@@ -46,7 +66,12 @@ def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd, *, 
         store.record(job, 'check_passed', json.dumps([sha, index, str(log)]))
         with log.open('rb') as stream:
             stream.seek(max(0, log.stat().st_size - 2048))
-            reports.append({'command': check, 'output_tail': stream.read().decode(errors='replace')})
+            tail = stream.read().decode(errors='replace')
+            entry = {'command': check, 'output_tail': tail}
+            warning = _zero_tests_warning(check, tail)
+            if warning:
+                entry['warning'] = warning
+            reports.append(entry)
     if git(checkout, 'diff', '--name-only', 'HEAD') or git(checkout, 'rev-parse', 'HEAD') != sha:
         raise FactoryError('la vérification a modifié le candidat')
     return reports

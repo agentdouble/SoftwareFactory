@@ -9,7 +9,7 @@ from .agents import BLOCKING_SEVERITIES, validate_findings
 from .checks import sandbox_check, validate_checks
 from .github import gh, origin
 from .github_evidence import api
-from .pr_verification import verify_one
+from .pr_verification import has_verifiable_plan, verify_one
 from .process import git
 from .time_budget import deadline_for
 from .storage import FactoryError
@@ -329,7 +329,7 @@ def merge(store, repo, item, lock_fd):
             expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged')
         ):
             raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
-        if (job.get('plan') or {}).get('proofs'):
+        if has_verifiable_plan(job):
             with store.claim(job['id']) as fd:
                 result = verify_one(
                     store,

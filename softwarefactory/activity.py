@@ -11,6 +11,7 @@ from .terminal import printable
 FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 ROLES = {
     'coordinator': 'Coordinateur · prépare le plan',
+    'coordinator-repair': 'Coordinateur · corrige le plan',
     'reviewer': 'Vérificateur · relit le candidat',
     'design-reviewer': 'Revue design · examine les captures',
     'bug-hunter': 'Chasseur de bugs · tente de casser le candidat',

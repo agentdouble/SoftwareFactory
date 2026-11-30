@@ -26,6 +26,15 @@ HEADLESS_GUIDANCE = (
     'and never push or access external services.'
 )
 
+COORDINATOR_DENIED_COMMANDS = (
+    'command(regex:.*\\bgo\\b[^\\n]*\\b(test|build|run|vet)\\b.*)',
+    'command(regex:.*\\b(npm|pnpm|yarn|bun)\\s+(test|run|ci|install|build)\\b.*)',
+    'command(regex:.*\\b(npx|vitest|jest|playwright|pytest|unittest)\\b.*)',
+    'command(regex:.*\\b(swift|cargo)\\s+(test|build|run)\\b.*)',
+    'command(regex:.*\\bpython3?\\b[^\\n]*\\s-c\\b.*)',
+    'command(regex:.*\\bnode\\b[^\\n]*\\s(-e|--eval|--input-type)\\b.*)',
+)
+
 
 class Agy(CommandAgent):
     def environment(self):
@@ -49,6 +58,10 @@ class Agy(CommandAgent):
             command.extend(['--mode', 'accept-edits'])
         else:
             deny.append('write_file(*)')
+        if role == 'coordinator':
+            deny.extend(COORDINATOR_DENIED_COMMANDS)
+        elif role == 'coordinator-repair':
+            deny.append('command(*)')
         if images:
             folder = (output / 'evidence').resolve()
             folder.mkdir(exist_ok=True)

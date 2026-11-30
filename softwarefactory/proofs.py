@@ -8,6 +8,7 @@ from .storage import FactoryError
 
 
 MARKER = 'SFACTORY_OBSERVED '
+MAX_PROOF_COMMAND_CHARS = 1500
 
 
 class ProofFailure(FactoryError):
@@ -19,9 +20,9 @@ class ProofFailure(FactoryError):
             f"observé {r['observed']!r}. {r['detail']} Journal: {r['log']}" for r in self.failures))
 
 
-def validate_proofs(plan):
+def validate_proofs(plan, *, require_all=True, max_command_chars=None):
     proofs = plan.get('proofs')
-    if not isinstance(proofs, list) or not proofs:
+    if not isinstance(proofs, list) or (require_all and not proofs):
         raise FactoryError('preuve exécutable requise pour chaque critère')
     owners = ['', *(task['id'] for task in plan['tasks'])]
     assigned = {path for task in plan['tasks'] for path in task['files']}
@@ -47,9 +48,16 @@ def validate_proofs(plan):
         if not isinstance(steps, list) or not steps or any(not isinstance(s, str) or not s.strip() for s in steps):
             raise FactoryError('étapes de parcours invalides')
         validate_checks([proof.get('command')])
+        if max_command_chars is not None:
+            cmd_len = sum(len(arg) for arg in proof['command'])
+            if cmd_len > max_command_chars:
+                raise FactoryError(
+                    f"commande de preuve trop longue ({cmd_len} > {max_command_chars} car.) : "
+                    "utiliser un test natif dans checks plutôt qu’un script inline"
+                )
         identifiers.add(identifier)
         covered.add(proof['criterion'])
-    if covered != set(plan['criteria']):
+    if require_all and covered != set(plan['criteria']):
         raise FactoryError('critère sans preuve exécutable')
 
 

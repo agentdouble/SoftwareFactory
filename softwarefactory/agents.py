@@ -24,7 +24,7 @@ CATEGORIES = (
     'concurrency', 'security', 'ui-runtime', 'missing-test', 'contract',
 )
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING),
-            'visual': {'type': 'boolean'}})
+            'visual': {'type': 'boolean'}, 'hints': array(STRING)})
 PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
              'test_files': array(STRING), 'steps': array(STRING), 'expected': STRING,
              'baseline': {'type': ['string', 'null']}})
@@ -96,10 +96,10 @@ UNBLOCK_SF_FIX = obj({
 WRITE_ROLES = frozenset({'worker', 'merge-resolver', 'unblocker-fixer'})
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
-           'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE,
-           'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT,
-           'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS, 'merge-resolver': MERGE_CONFLICT,
-           'unblocker': UNBLOCK_DIAGNOSIS, 'unblocker-fixer': UNBLOCK_SF_FIX}
+           'coordinator': PLAN, 'coordinator-repair': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS,
+           'revision-router': REVISION_ROUTE, 'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT,
+           'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS,
+           'merge-resolver': MERGE_CONFLICT, 'unblocker': UNBLOCK_DIAGNOSIS, 'unblocker-fixer': UNBLOCK_SF_FIX}
 
 
 def validate_plan(plan, limit, protected):
@@ -118,6 +118,8 @@ def validate_plan(plan, limit, protected):
             raise FactoryError('tâche invalide')
         if 'visual' in task and not isinstance(task['visual'], bool):
             raise FactoryError('indicateur de modification visuelle invalide')
+        if 'hints' in task and (not isinstance(task['hints'], list) or not all(isinstance(h, str) for h in task['hints'])):
+            raise FactoryError('indices de tâche invalides')
         name = task.get('id')
         if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,31}', name) or name in dependencies:
             raise FactoryError('identifiant de tâche invalide ou dupliqué')

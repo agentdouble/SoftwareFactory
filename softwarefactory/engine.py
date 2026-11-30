@@ -16,8 +16,9 @@ from .design.policy import settings as design_settings
 from .pr_verification import verify_pull_requests
 from .process import git
 from .project_memory import catalog, freeze_regressions, inspect_base
-from .proofs import ProofFailure, retry_owners, run_proofs, validate_proofs
+from .proofs import MAX_PROOF_COMMAND_CHARS, ProofFailure, retry_owners, run_proofs, validate_proofs
 from .repair import RepairNeeded, request_repair, route_revision
+from .repo_digest import build_repo_digest, compact_project_memory
 from .storage import FactoryError, Store
 from .task_prs import check_task_previews, origin, publish_pending
 from .task_tree import RecoveryError, restore_worker
@@ -51,7 +52,7 @@ class Factory:
                        bug_hunt=bool(bug_hunt), web_health=bool(web_health))
         if timeout is not None:
             profile['timeout_explicit'] = True
-        self.store.register(project, dict(profile, proof_version=1, github_origin=origin(root)[1]), replace=replace)
+        self.store.register(project, dict(profile, proof_version=2, github_origin=origin(root)[1]), replace=replace)
 
     def submit(self, project, request, source, case_key=None):
         if not request.strip() or not source.strip():
@@ -60,7 +61,7 @@ class Factory:
         if replay:
             return replay
         profile = providers.profile_for(self.store, self.store.profile(project))
-        profile['proof_version'] = 1
+        profile['proof_version'] = 2
         profile['github_origin'] = origin(profile['repo'])[1]
         design = design_settings(self.store, project, profile)
         if design:
@@ -328,48 +329,114 @@ class Factory:
                 revision_selected = decision['tasks']
         memory = (inspect_base(self.store, job, bare, folder, deadline, lock_fd)
                   if plan is None else plan.get('regressions', []))
+        compact_memory = compact_project_memory(memory)
         guardrails = bugs.project_guardrails(self.store, job['project'], profile)
-        context_payload = {
-            'project_memory': memory,
+        design_summary = (
+            {k: profile['design'].get(k) for k in ('font', 'references', 'views')}
+            if 'design' in profile else None
+        )
+        clarifications = [event['detail'] for event in events if event['kind'] in ('question', 'answer')]
+        signals = self.store.signals(key)
+        worker_context = json.dumps({
+            'request': job['request'],
             'project_bugs': guardrails,
-            'design': {k: profile['design'].get(k) for k in ('font', 'references', 'views')} if 'design' in profile else None,
-            'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in events
-                                                         if event['kind'] in ('question', 'answer')],
+            'design': design_summary,
+            'clarifications': clarifications,
             'user_notes': user_notes,
             'revisions': revisions,
-            'existing_task_ids': [p['task'] for p in self.store.task_prs(key)],
-            'feedback': job['feedback'], 'protected_paths': profile['protected'],
-            'project': job['project'], 'repository': profile.get('github_origin') or profile['repo'],
-            'target_branch': profile['branch'], 'base_commit': job['base'],
-            'production_branch': profile.get('production_branch'),
-        }
-        if previous_plan is not None:
-            context_payload['previous_plan'] = previous_plan
-        context = json.dumps(context_payload, ensure_ascii=False)
+            'feedback': job['feedback'],
+            'protected_paths': profile['protected'],
+            'project': job['project'],
+            'target_branch': profile['branch'],
+        }, ensure_ascii=False)
+        reviewer_context = json.dumps({
+            'project_memory': compact_memory,
+            'project_bugs': guardrails,
+            'signals': signals,
+            'clarifications': clarifications,
+            'user_notes': user_notes,
+            'revisions': revisions,
+            'feedback': job['feedback'],
+            'project': job['project'],
+            'target_branch': profile['branch'],
+            'base_commit': job['base'],
+        }, ensure_ascii=False)
         if plan is None:
+            coordinator_payload = {
+                'repo_digest': build_repo_digest(workspace),
+                'project_memory': compact_memory,
+                'project_bugs': guardrails,
+                'design': design_summary,
+                'signals': signals,
+                'clarifications': clarifications,
+                'user_notes': user_notes,
+                'revisions': revisions,
+                'existing_task_ids': [p['task'] for p in self.store.task_prs(key)],
+                'feedback': job['feedback'],
+                'protected_paths': profile['protected'],
+                'project': job['project'],
+                'repository': profile.get('github_origin') or profile['repo'],
+                'target_branch': profile['branch'],
+                'base_commit': job['base'],
+                'production_branch': profile.get('production_branch'),
+            }
+            if previous_plan is not None:
+                coordinator_payload['previous_plan'] = previous_plan
+            coordinator_context = json.dumps(coordinator_payload, ensure_ascii=False)
             if profile['checks']:
                 check_instructions = ('The controller will run these mandatory commands. Leave checks empty: '
                                       + json.dumps(profile['checks']))
             else:
                 check_instructions = (
-                    'You own test selection. Inspect manifests, CI, scripts and tests to find the local commands '
+                    'You own test selection. Use repo_digest manifests/CI first to pick local commands '
                     'that exercise the requested behavior. Return them in checks as executable/argument arrays '
                     'to run from the candidate repo root without implicit shell expansion. Always plan permanent '
-                    'automated tests in the repository native test suite (assign test files to tasks and run them '
-                    'in checks) so regressions are caught even outside SoftwareFactory. A check must fail when the '
-                    'behavior is broken. Never ask for a test command.')
+                    'automated tests in the repository native test suite (assign test files to tasks and run targeted '
+                    'native test commands in checks) so regressions are caught even outside SoftwareFactory. '
+                    'A check must fail when the behavior is broken. Never ask for a test command.')
             revision_instructions = ''
             if previous_plan is not None or revisions:
                 revision_instructions = (
                     ' You are revising an existing candidate following human review feedback in revisions. '
                     'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
                     '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
-                    'Update criteria, tasks and proofs so they satisfy both the original request and every revision in revisions. '
+                    'Update criteria, tasks, checks and any proofs so they satisfy both the original request and every revision in revisions. '
                     'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
+                )
+            proof_version = profile.get('proof_version', 0)
+            if proof_version >= 2:
+                proof_instructions = (
+                    ' Rely on permanent native tests in checks as the primary verification mechanism. '
+                    'Keep proofs empty [] by default. Only add an entry in proofs when a short standalone command '
+                    f'(<= {MAX_PROOF_COMMAND_CHARS} chars total) already exists in the repo or concisely measures '
+                    'SFACTORY_OBSERVED <value> (e.g., a bug baseline red-to-green probe). '
+                    'NEVER embed multi-line test harnesses, custom React/Vite runners, or copied source files in proofs. '
+                    'For any optional proof you include: list pinned existing files in test_files (never assigned to workers), '
+                    'provide steps, single-line expected, and baseline (only for pre-existing bug reproduction, else null).'
+                )
+            else:
+                proof_instructions = (
+                    ' Supply a frozen proof for every exact criterion. Each proof has a lowercase slug id, the exact '
+                    'criterion text, its owner task ID (empty for shared/unknown), and a standalone argv command. '
+                    'Exercise the actual behavior and print exactly one line SFACTORY_OBSERVED <actual value> from '
+                    'the observed state. Exit zero for a measured value including a mismatch. For skipped tests, '
+                    'missing dependencies or failed setup, exit nonzero or emit no marker. Never print an expected '
+                    'constant as evidence. Keep the probe in the plan, e.g. python3 -B -c with inline source. '
+                    'List every existing test script or fixture used by the proof in test_files so its version stays '
+                    'pinned. Use [] for a self-contained inline test. Do not assign these files to workers. '
+                    'Use a single-line expected value. For any bug fix or defect report you MUST supply baseline as the '
+                    'exact observable broken value on the original commit (red-to-green reproduction) AND plan a '
+                    'permanent regression test in the repository. Both fields contain only the value AFTER SFACTORY_OBSERVED, '
+                    'for example expected Salut and baseline Bonjour. For a new feature or invariant use null. Probes must run '
+                    'unchanged in fresh checkouts, without files generated by workers on the baseline. '
+                    'Include steps describing the real actions in order for each new proof.'
                 )
             prompt = (
                 'Act as a software delivery coordinator with a strong testing and bug-detection culture. '
-                'Inspect the repository first. '
+                'Start from repo_digest in Request context before reading files. '
+                'Explore surgically: use targeted search (rg -n) and parallel bounded file reads (line ranges), '
+                'reading only the files needed to choose exact file paths and task boundaries (typically 5-15 files max). '
+                'Do NOT execute builds, test suites, or prototype scripts during planning — the controller runs all checks. '
                 'This checkout is the assigned repository at the pinned base commit. The controller owns '
                 'branch setup, task branches and draft PRs to the target branch in the context. '
                 'Production promotion is a separate human decision. Never ask which repository or branch '
@@ -378,7 +445,9 @@ class Factory:
                 'Qualify the request. Return question as an empty string when actionable. '
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
-                'acceptance criteria, exact repo-relative file names (no globs) and prerequisite task ids. '
+                'acceptance criteria, exact repo-relative file names (no globs), prerequisite task ids, '
+                'and 2-5 concise hints per task (key files, symbols, line numbers or invariants you inspected '
+                'so workers start coding immediately without re-exploring the repo). '
                 'Criteria describe observable requested outcomes AND critical edge cases or error paths '
                 '(empty/invalid inputs, boundary states, reload/persistence, error handling). '
                 'Keep incidental setup and tool diagnostics out of them. '
@@ -391,41 +460,27 @@ class Factory:
                 'view or static page, assign the executable .sfactory/capture to a task. It receives an empty '
                 'output directory then changed paths, renders the real changed UI with fixtures and writes named '
                 'PNG screenshots there. A project capture hook may be shared by dependent tasks. '
-                'Serialize changes to the same file. Do not edit anything. ' + check_instructions + revision_instructions +
-                ' Supply a frozen proof for every exact criterion. Each proof has a lowercase slug id, the exact '
-                'criterion text, its owner task ID (empty for shared/unknown), and a standalone argv command. '
-                'Exercise the actual behavior and print exactly one line SFACTORY_OBSERVED <actual value> from '
-                'the observed state. Exit zero for a measured value including a mismatch. For skipped tests, '
-                'missing dependencies or failed setup, exit nonzero or emit no marker. Never print an expected '
-                'constant as evidence. Keep the probe in the plan, e.g. python3 -B -c with inline source. '
-                'List every existing test script or fixture used by the proof in test_files so its version stays '
-                'pinned. Use [] for a self-contained inline test. Do not assign these files to workers. '
-                'Use a single-line expected value. For any bug fix or defect report you MUST supply baseline as the '
-                'exact observable broken value on the original commit (red-to-green reproduction) AND plan a '
-                'permanent regression test in the repository. Both fields contain only the value AFTER SFACTORY_OBSERVED, '
-                'for example expected Salut and baseline Bonjour. For a new feature or invariant use null. Probes must run '
-                'unchanged in fresh checkouts, without files generated by workers on the baseline. '
-                'Include steps describing the real actions in order for each new proof. Consult project_memory to '
-                'design executable journeys for new or uncovered behavior, including interactions with existing paths. '
-                'The controller independently replays only the historical journeys with required=true. '
+                'Serialize changes to the same file. Do not edit anything. ' + check_instructions + revision_instructions
+                + proof_instructions +
+                ' Consult project_memory for established regression journeys. '
+                'The controller independently replays only historical journeys with required=true. '
                 'Leave journeys with required=false untouched (do not include them in recreated_journeys). '
                 'Only if a required=true historical command is inconclusive because its driver or API moved, '
                 'or its pinned file needs to change in this task, inspect the checkout and recreate the same '
                 'steps and observation through the current entry point. '
                 'Return its journey id, command and test_files in recreated_journeys. The replacement must already '
                 'demonstrate the original outcome on this base. '
-                'Otherwise leave recreated_journeys empty.' + '\nRequest context:\n' + context)
+                'Otherwise leave recreated_journeys empty.' + '\nRequest context:\n' + coordinator_context)
             self.store.record(key, 'coordinator_started')
+            coord_effort = self._coordinator_effort(profile, job['attempt'], previous_plan is not None or bool(job['feedback']))
             plan = self._invoke(key, 'coordinator', '', prompt, workspace, folder / 'coordinator', deadline,
-                                     lock_fd, profile['model'])
-            validate_plan(plan, profile['max_tasks'], profile['protected'])
+                                lock_fd, profile['model'], effort_override=coord_effort)
+            plan = self._finalize_plan_with_repair(
+                key, plan, profile, memory, job, bare, workspace, folder, deadline, lock_fd
+            )
             if plan['question'].strip():
                 self.store.record(key, 'question', plan['question'], state='clarify', plan=json.dumps(plan))
                 return
-            if profile.get('proof_version') or 'proofs' in plan:
-                validate_proofs(plan)
-            validate_checks(profile['checks'] or plan.get('checks'))
-            plan = freeze_regressions(plan, memory, self.store, job, bare, folder, deadline, lock_fd)
             self.store.record(key, 'planned', ', '.join(t['id'] for t in plan['tasks']), plan=json.dumps(plan))
         checks = profile['checks'] or plan['checks']
         proofs = plan.get('proofs', [])
@@ -443,7 +498,7 @@ class Factory:
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
             with ThreadPoolExecutor(max_workers=profile['parallel']) as pool:
-                work = [(t, pool.submit(self._worker, key, t, plan['criteria'], context, bare, folder, wave,
+                work = [(t, pool.submit(self._worker, key, t, plan['criteria'], worker_context, bare, folder, wave,
                                         lock_fd, deadline, profile['model'], previous)) for t in ready]
                 for task, future in work:
                     commit = future.result()
@@ -533,7 +588,7 @@ class Factory:
             'For recreated journeys compare the new commands to the original steps and expected observations '
             'in project_memory. Reject any weakening of a historical scenario in your verdict. '
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
-            'when they leave the requested behavior unverified. '
+            '(including any check marked warning=zero_tests_detected) when they leave the requested behavior unverified. '
             'ALSO act as an adversarial bug hunter: actively hunt real bugs OUTSIDE the stated criteria '
             '(logic errors, edge cases, null/empty/boundary states, unhandled or swallowed errors, race conditions, '
             'broken API or state contracts, security flaws, UI runtime defects, regressions against project_bugs '
@@ -544,7 +599,7 @@ class Factory:
             'fully addressed and covered; fail a criterion or add a high finding if any revision is missing. '
             'If user_notes is non-empty, you MUST also verify that every user precision in user_notes is honored. '
             'Do not change files. Executed checks and output: '
-            + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
+            + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + reviewer_context)
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
@@ -564,8 +619,82 @@ class Factory:
         self.store.record(key, 'verified', sha, state='verified', feedback='')
         bugs.resolve_bugs_for_job(self.store, key, sha)
 
+    def _coordinator_effort(self, profile, attempt, has_replan_context):
+        if attempt <= 1 and not has_replan_context:
+            return None
+        config = providers.for_role(profile, 'coordinator')
+        escalated = providers.escalate_effort(config['provider'], config['effort'])
+        return escalated if escalated != config['effort'] else None
+
+    @staticmethod
+    def _sanitize_plan_draft(draft):
+        try:
+            copied = json.loads(json.dumps(draft, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return draft
+        if not isinstance(copied, dict):
+            return copied
+        for field in ('proofs', 'recreated_journeys'):
+            rows = copied.get(field)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get('command'), list):
+                    row['command'] = [
+                        (arg[:600] + f'...<truncated {len(arg)} chars>')
+                        if isinstance(arg, str) and len(arg) > 600
+                        else arg
+                        for arg in row['command']
+                    ]
+        return copied
+
+    def _validate_and_finalize_plan(self, candidate, profile, memory, job, bare, folder, deadline, lock_fd):
+        validate_plan(candidate, profile['max_tasks'], profile['protected'])
+        if candidate['question'].strip():
+            return candidate
+        proof_version = profile.get('proof_version', 0)
+        if proof_version >= 2:
+            validate_proofs(candidate, require_all=False, max_command_chars=MAX_PROOF_COMMAND_CHARS)
+        elif proof_version or 'proofs' in candidate:
+            validate_proofs(candidate, require_all=True)
+        validate_checks(profile['checks'] or candidate.get('checks'))
+        return freeze_regressions(candidate, memory, self.store, job, bare, folder, deadline, lock_fd)
+
+    def _finalize_plan_with_repair(self, key, plan, profile, memory, job, bare, workspace, folder, deadline, lock_fd):
+        try:
+            return self._validate_and_finalize_plan(plan, profile, memory, job, bare, folder, deadline, lock_fd)
+        except FactoryError as exc:
+            if not isinstance(plan, dict) or (isinstance(plan.get('question'), str) and plan['question'].strip()):
+                raise
+            self.store.record(key, 'plan_validation_failed', str(exc))
+            draft = self._sanitize_plan_draft(plan)
+            repair_prompt = (
+                'Your previous SoftwareFactory JSON plan failed controller validation. '
+                'Do NOT re-explore the repository or run shell commands. '
+                'Fix ONLY the validation error below in the draft JSON and return the full corrected plan immediately. '
+                'If the error is an oversized inline proof command, remove that inline proof from proofs and rely on '
+                'native repository tests in checks instead. '
+                'If the error is a recreated_journeys failure on an optional journey, leave recreated_journeys empty [].\n'
+                f'Validation error: {exc}\n'
+                f'Protected paths: {json.dumps(profile["protected"], ensure_ascii=False)}\n'
+                f'Max tasks: {profile["max_tasks"]}\n'
+                'Draft plan:\n' + json.dumps(draft, ensure_ascii=False)
+            )
+            try:
+                repaired = self._invoke(
+                    key, 'coordinator-repair', '', repair_prompt, workspace, folder / 'coordinator-repair',
+                    deadline, lock_fd, profile['model'], effort_override='low',
+                )
+            except (FactoryError, ValueError, OSError):
+                raise exc from None
+            if not isinstance(repaired, dict) or 'question' not in repaired or repaired == plan:
+                raise exc from None
+            finalized = self._validate_and_finalize_plan(repaired, profile, memory, job, bare, folder, deadline, lock_fd)
+            self.store.record(key, 'plan_repaired', str(exc))
+            return finalized
+
     def _repair(self, error, plan, job, checkout, folder, deadline, lock_fd):
-        if not plan.get('proofs'):
+        if not plan.get('proofs') and job['profile'].get('proof_version', 0) < 2:
             raise error
         if job['attempt'] >= job['profile']['attempts']:
             raise RepairNeeded([], str(error))
@@ -585,6 +714,7 @@ class Factory:
         self.store.record(job, 'worker_started', name)
         prompt = (
             'Implement the assigned task in this checkout. Work only on the listed files. '
+            'Use any hints in the assignment to jump straight to relevant symbols and line ranges instead of broadly re-exploring the repository. '
             'Inspect existing changes when repairing a failed attempt or applying human PR revisions in revisions/feedback. '
             'The controller commits changes. '
             'Leave edits in this checkout, do not push or launch other agents. '
@@ -611,7 +741,7 @@ class Factory:
             publish_pending(self.store, job, name)
         return commit
 
-    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model, *, images=()):
+    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model, *, images=(), effort_override=None):
         identity = {'role': role, 'task': task}
 
         def spawned(pid):
@@ -621,7 +751,7 @@ class Factory:
             profile = self.store.job(job)['profile']
             config = providers.for_role(profile, role)
             args = (role, prompt, tree, output, deadline, lock_fd, config['model'])
-            agent = self.agent if self.agent is not None else providers.adapter(profile, role)
+            agent = self.agent if self.agent is not None else providers.adapter(profile, role, effort_override=effort_override)
             if type(agent) in providers.ADAPTERS.values():
                 if role in ('coordinator', 'worker'):
                     policy = profile.get('design', {})

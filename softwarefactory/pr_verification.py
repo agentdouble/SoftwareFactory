@@ -57,8 +57,18 @@ def merge_revision(repo, bare, url, slug, pr):
     return dict(number=number, base=info['baseRefOid'], head=pr['head'], merge=sha)
 
 
+def has_verifiable_plan(job):
+    plan = job.get('plan')
+    if not isinstance(plan, dict) or not plan:
+        return False
+    if plan.get('proofs') or plan.get('regressions'):
+        return True
+    profile = job.get('profile') or {}
+    return profile.get('proof_version', 0) >= 2 and bool(profile.get('checks') or plan.get('checks'))
+
+
 def applicable_proofs(job, task):
-    proofs = job['plan']['proofs']
+    proofs = (job.get('plan') or {}).get('proofs') or []
     if task is not None:
         owners = {''}
         pending = [task]
@@ -139,7 +149,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
 
 
 def verify_pull_requests(store, job, lock_fd, *, force=False, task=None):
-    if job['state'] not in ('verified', 'approved', 'pr_opened') or not (job.get('plan') or {}).get('proofs'):
+    if job['state'] not in ('verified', 'approved', 'pr_opened') or not has_verifiable_plan(job):
         return []
     results = []
     bare = store.directory(job['id']) / 'objects.git'

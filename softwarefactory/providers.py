@@ -36,6 +36,7 @@ ROLE_SHORT_LABELS = {
 }
 ROLE_GROUPS = {
     'coordinator': 'coordinator',
+    'coordinator-repair': 'coordinator',
     'conversation': 'coordinator',
     'worker': 'worker',
     'reviewer': 'reviewer',
@@ -234,9 +235,18 @@ def for_role(profile, role=None):
     return {'provider': provider, 'effort': effort, 'model': model}
 
 
-def adapter(profile, role=None):
+def escalate_effort(provider, effort):
+    step_up = {'low': 'medium', 'medium': 'high'}
+    candidate = step_up.get(effort, effort)
+    allowed = EFFORTS.get(provider, COMMON_EFFORTS)
+    return candidate if candidate in allowed else effort
+
+
+def adapter(profile, role=None, *, effort_override=None):
     config = for_role(profile, role)
-    return ADAPTERS[config['provider']](config['effort'])
+    effort = effort_override or config['effort']
+    validate(config['provider'], effort, config['model'])
+    return ADAPTERS[config['provider']](effort)
 
 
 def format_config(config):
