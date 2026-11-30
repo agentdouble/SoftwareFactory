@@ -1,6 +1,10 @@
 import json
+import os
+from pathlib import Path
 import re
 import shutil
+import sys
+import tempfile
 from tempfile import NamedTemporaryFile
 
 from .process import execute, git
@@ -37,17 +41,85 @@ def validate_checks(checks, *, required=True):
             raise FactoryError('commande de vérification invalide')
 
 
+_SAFE_WRITE_DEVICES = (
+    '/dev/null',
+    '/dev/zero',
+    '/dev/tty',
+    '/dev/dtracehelper',
+    '/dev/random',
+    '/dev/urandom',
+)
+
+
+def _sbpl_quote(value):
+    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _seatbelt_profile(checkout, env=None):
+    root = Path(checkout).resolve()
+    candidates = [root, Path('/tmp'), Path('/private/tmp')]
+    tmpdir = env.get('TMPDIR') if env else None
+    if tmpdir:
+        candidates.append(Path(tmpdir).resolve())
+    candidates.append(Path(tempfile.gettempdir()).resolve())
+    writable_roots = []
+    seen = set()
+    for candidate in candidates:
+        text = str(candidate)
+        if text not in seen:
+            seen.add(text)
+            writable_roots.append(text)
+    write_rules = [f'  (subpath {_sbpl_quote(path)})' for path in writable_roots]
+    write_rules.extend(f'  (literal {_sbpl_quote(device)})' for device in _SAFE_WRITE_DEVICES)
+    write_rules.append('  (regex #"^/dev/fd/")')
+    git_path = _sbpl_quote(root / '.git')
+    return '\n'.join([
+        '(version 1)',
+        '(allow default)',
+        '(deny file-write*)',
+        '(allow file-write*',
+        *write_rules,
+        ')',
+        '(deny file-write*',
+        f'  (literal {git_path})',
+        f'  (subpath {git_path})',
+        ')',
+        '(deny network*)',
+        '(allow system-socket (socket-domain AF_UNIX))',
+        '(allow network-bind (local ip "*:*"))',
+        '(allow network-inbound (local ip "localhost:*"))',
+        '(allow network-outbound (remote ip "localhost:*"))',
+        '(allow network-bind (local unix-socket))',
+        '(allow network-inbound (local unix-socket))',
+        '(allow network-outbound (remote unix-socket))',
+    ])
+
+
+def _sandbox_exec_path():
+    if sys.platform != 'darwin':
+        return None
+    default = Path('/usr/bin/sandbox-exec')
+    if default.is_file() and os.access(default, os.X_OK):
+        return str(default)
+    return shutil.which('sandbox-exec')
+
+
 def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None):
     normalized = normalize_command(check)
     with prepared_sandbox(checkout, repo=repo) as env:
+        sandbox_exec = _sandbox_exec_path()
+        if sandbox_exec:
+            command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
+            execute(command, checkout, log, deadline, lock_fd, env=env)
+            return
         if shutil.which('codex'):
             command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
             execute(command, checkout, log, deadline, lock_fd, env=env)
             return
         if not shutil.which('srt'):
             raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
-        policy = dict(network=dict(allowedDomains=[], deniedDomains=[]),
-                      filesystem=dict(denyRead=[], allowWrite=[str(checkout.resolve())], denyWrite=['.git']))
+        policy = dict(network=dict(allowedDomains=[], deniedDomains=[], allowLocalBinding=True),
+                      filesystem=dict(denyRead=[], allowWrite=[str(Path(checkout).resolve())], denyWrite=['.git']))
         with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
             json.dump(policy, settings)
             settings.flush()

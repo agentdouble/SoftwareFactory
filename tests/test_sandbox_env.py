@@ -4,9 +4,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from softwarefactory import Factory
-from softwarefactory.checks import sandbox_check
+from softwarefactory.checks import _sbpl_quote, _seatbelt_profile, sandbox_check
 from softwarefactory.process import git
 from softwarefactory.sandbox_env import local_node_modules, normalize_command, prepared_sandbox
 
@@ -185,6 +186,170 @@ class SandboxEnvTest(unittest.TestCase):
         result = factory.run(factory.submit('node-app', 'Corriger la valeur', 'node-1'))
         self.assertEqual('verified', result['state'], result['feedback'])
         self.assertEqual(['passed', 'passed'], [p['state'] for p in result['proofs']])
+
+    def test_seatbelt_profile_quotes_paths_protects_git_and_allows_loopback(self):
+        self.assertEqual(r'"/tmp/a \"b\" \\c"', _sbpl_quote('/tmp/a "b" \\c'))
+        special = self.root / 'repo "quoted" \\dir'
+        special.mkdir()
+        resolved = special.resolve()
+        profile = _seatbelt_profile(special, {'TMPDIR': str(self.root)})
+
+        self.assertIn('(version 1)', profile)
+        self.assertIn('(allow default)', profile)
+        self.assertIn('(deny file-write*)', profile)
+        quoted_root = _sbpl_quote(resolved)
+        quoted_git = _sbpl_quote(resolved / '.git')
+        self.assertIn(f'(subpath {quoted_root})', profile)
+        self.assertIn('(subpath "/tmp")', profile)
+        self.assertIn('(subpath "/private/tmp")', profile)
+        self.assertEqual(1, profile.count(f'(subpath {_sbpl_quote(self.root.resolve())})'))
+        self.assertEqual(1, profile.count(f'(subpath {_sbpl_quote(Path(tempfile.gettempdir()).resolve())})'))
+        dedup_profile = _seatbelt_profile(special, {'TMPDIR': tempfile.gettempdir()})
+        self.assertEqual(1, dedup_profile.count(f'(subpath {_sbpl_quote(Path(tempfile.gettempdir()).resolve())})'))
+        for device in ('/dev/null', '/dev/zero', '/dev/tty', '/dev/dtracehelper', '/dev/random', '/dev/urandom'):
+            self.assertIn(f'(literal "{device}")', profile)
+        self.assertIn('(regex #"^/dev/fd/")', profile)
+
+        allow_write_idx = profile.index('(allow file-write*')
+        deny_git_block = f'(deny file-write*\n  (literal {quoted_git})\n  (subpath {quoted_git})\n)'
+        self.assertIn(deny_git_block, profile)
+        self.assertGreater(profile.index(deny_git_block), allow_write_idx)
+
+        deny_net_idx = profile.index('(deny network*)')
+        for rule in (
+            '(allow system-socket (socket-domain AF_UNIX))',
+            '(allow network-bind (local ip "*:*"))',
+            '(allow network-inbound (local ip "localhost:*"))',
+            '(allow network-outbound (remote ip "localhost:*"))',
+            '(allow network-bind (local unix-socket))',
+            '(allow network-inbound (local unix-socket))',
+            '(allow network-outbound (remote unix-socket))',
+        ):
+            self.assertIn(rule, profile)
+            self.assertGreater(profile.index(rule), deny_net_idx)
+
+    def test_sandbox_check_dispatch_prefers_seatbelt_on_macos_and_sets_srt_local_binding(self):
+        log = self.root / 'dispatch.log'
+        with (self.root / 'lock').open('a') as lock:
+            captured = []
+
+            def fake_execute(command, cwd, logfile, deadline, lock_fd, env=None):
+                entry = {'command': command, 'cwd': cwd, 'env': env}
+                if command[0] == 'srt':
+                    entry['srt_policy'] = json.loads(Path(command[2]).read_text())
+                captured.append(entry)
+
+            with patch('softwarefactory.checks.execute', side_effect=fake_execute):
+                with patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                        patch('softwarefactory.checks.shutil.which', return_value='/usr/local/bin/codex'):
+                    sandbox_check(self.repo, ['go', 'test', './...'], log, None, lock.fileno())
+                self.assertEqual('/usr/bin/sandbox-exec', captured[-1]['command'][0])
+                self.assertEqual('-p', captured[-1]['command'][1])
+                self.assertEqual(['--', 'go', 'test', './...'], captured[-1]['command'][3:])
+
+                with patch('softwarefactory.checks._sandbox_exec_path', return_value=None), \
+                        patch('softwarefactory.checks.shutil.which', side_effect=lambda name: '/usr/bin/codex' if name == 'codex' else None):
+                    sandbox_check(self.repo, ['go', 'test', './...'], log, None, lock.fileno())
+                self.assertEqual(['codex', 'sandbox', '-P', ':workspace', '-C', str(self.repo), '--', 'go', 'test', './...'],
+                                 captured[-1]['command'])
+
+                with patch('softwarefactory.checks._sandbox_exec_path', return_value=None), \
+                        patch('softwarefactory.checks.shutil.which', side_effect=lambda name: '/usr/bin/srt' if name == 'srt' else None):
+                    sandbox_check(self.repo, ['go', 'test', './...'], log, None, lock.fileno())
+                self.assertEqual('srt', captured[-1]['command'][0])
+                self.assertEqual(
+                    {'allowedDomains': [], 'deniedDomains': [], 'allowLocalBinding': True},
+                    captured[-1]['srt_policy']['network'],
+                )
+                self.assertEqual(['.git'], captured[-1]['srt_policy']['filesystem']['denyWrite'])
+
+    def test_sandbox_check_allows_local_loopback_http_server(self):
+        (self.repo / 'README.md').write_text('ok\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        log = self.root / 'loopback.log'
+        script = (
+            'import http.client, http.server, threading\n'
+            'class Handler(http.server.BaseHTTPRequestHandler):\n'
+            '    def do_GET(self):\n'
+            '        payload = b"loopback-ok"\n'
+            '        self.send_response(200)\n'
+            '        self.send_header("Content-Length", str(len(payload)))\n'
+            '        self.end_headers()\n'
+            '        self.wfile.write(payload)\n'
+            '    def log_message(self, *args):\n'
+            '        pass\n'
+            'server = http.server.HTTPServer(("127.0.0.1", 0), Handler)\n'
+            'port = server.server_address[1]\n'
+            'thread = threading.Thread(target=server.serve_forever, daemon=True)\n'
+            'thread.start()\n'
+            'try:\n'
+            '    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)\n'
+            '    conn.request("GET", "/ping")\n'
+            '    resp = conn.getresponse()\n'
+            '    body = resp.read()\n'
+            '    conn.close()\n'
+            '    assert resp.status == 200 and body == b"loopback-ok", (resp.status, body)\n'
+            '    print("LOOPBACK_OK")\n'
+            'finally:\n'
+            '    server.shutdown()\n'
+            '    server.server_close()\n'
+            '    thread.join(timeout=5)\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(self.repo, [sys.executable, '-c', script], log, None, lock.fileno(), repo=str(self.repo))
+        self.assertIn('LOOPBACK_OK', log.read_text())
+
+    def test_sandbox_check_denies_git_writes_and_external_network(self):
+        (self.repo / 'README.md').write_text('ok\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        log = self.root / 'security.log'
+        script = (
+            'import errno, pathlib, socket, sys\n'
+            'try:\n'
+            '    pathlib.Path(".git/sf-probe").write_text("blocked")\n'
+            'except PermissionError:\n'
+            '    pass\n'
+            'else:\n'
+            '    raise AssertionError(".git write unexpectedly succeeded")\n'
+            'sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+            'sock.settimeout(2.0)\n'
+            'try:\n'
+            '    sock.connect(("1.1.1.1", 80))\n'
+            'except PermissionError:\n'
+            '    pass\n'
+            'except OSError as exc:\n'
+            '    if sys.platform == "darwin" or exc.errno not in (errno.EPERM, errno.EACCES, errno.ENETUNREACH, errno.EHOSTUNREACH):\n'
+            '        raise\n'
+            'else:\n'
+            '    raise AssertionError("external network connection unexpectedly succeeded")\n'
+            'finally:\n'
+            '    sock.close()\n'
+            'print("SECURITY_OK")\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(self.repo, [sys.executable, '-c', script], log, None, lock.fileno(), repo=str(self.repo))
+        self.assertIn('SECURITY_OK', log.read_text())
+        self.assertFalse((self.repo / '.git' / 'sf-probe').exists())
+
+        checkout = self.root / 'checkout-ro-git'
+        git(self.repo, 'worktree', 'add', '--detach', checkout, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', checkout))
+        worktree_log = self.root / 'worktree-git.log'
+        worktree_script = (
+            'import pathlib\n'
+            'try:\n'
+            '    pathlib.Path(".git").write_text("tampered")\n'
+            'except PermissionError:\n'
+            '    print("WORKTREE_GIT_DENIED")\n'
+            'else:\n'
+            '    raise AssertionError("worktree .git file write unexpectedly succeeded")\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(checkout, [sys.executable, '-c', worktree_script], worktree_log, None, lock.fileno(), repo=str(self.repo))
+        self.assertIn('WORKTREE_GIT_DENIED', worktree_log.read_text())
+        self.assertTrue((checkout / '.git').read_text().startswith('gitdir:'))
 
 
 if __name__ == '__main__':
