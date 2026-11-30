@@ -500,6 +500,225 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(resumed['state'], 'verified')
         self.assertEqual(resumed['attempt'], 2)
 
+    def test_per_job_pause_stops_only_target_pipeline_and_preserves_siblings(self):
+        unblocker.policy(self.factory.store, enabled=True)
+        job_a1 = self.factory.submit('ProjetA', 'Task A1', source='manual:a1')
+        job_a2 = self.factory.submit('ProjetA', 'Task A2', source='manual:a2')
+        job_a3 = self.factory.submit('ProjetA', 'Task A3 failed', source='manual:a3')
+        self.factory.store.record(job_a1, 'running', '2', state='running', attempt=2)
+        self.factory.store.record(job_a1, 'pr_opened', 'https://github.com/org/projeta/pull/10')
+        self.factory.store.record(job_a2, 'running', '1', state='running', attempt=1)
+        self.factory.store.record(job_a2, 'pr_opened', 'https://github.com/org/projeta/pull/11')
+        self.factory.store.record(job_a3, 'failed', 'boom a3', state='failed', feedback='boom a3')
+
+        merge_queue.enqueue(
+            self.factory.store,
+            'org/projeta',
+            [
+                {'number': 10, 'title': 'PR 10', 'head': 'aaa1111', 'base': 'dev'},
+                {'number': 11, 'title': 'PR 11', 'head': 'bbb2222', 'base': 'dev'},
+            ],
+            'agent',
+            'codex',
+            'ProjetA',
+        )
+        with self.factory.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='working' WHERE slug='org/projeta' AND number=10")
+
+        home_str = str(self.factory.store.home.resolve())
+        fake_rows = [
+            (1001, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} run {job_a1}'),
+            (1002, 1001, 'agy --worker-a1'),
+            (2001, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} run {job_a2}'),
+            (3001, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} unblock {job_a1}'),
+            (3002, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} unblock {job_a3}'),
+            (4001, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} merge {self.repo_a} org/projeta'),
+            (5001, 1, f'{sys.executable} -m softwarefactory.desk_tasks {home_str} ideas ProjetA'),
+        ]
+        terminated = []
+
+        def fake_terminate(roots, targets, *, timeout=1.5):
+            terminated.extend(sorted(targets))
+            return sorted(targets)
+
+        p = cli.parser()
+        with mock.patch.object(pause, '_process_table', return_value=fake_rows), \
+                mock.patch.object(pause, '_terminate_pids', side_effect=fake_terminate):
+            res = cli.dispatch(self.factory, p.parse_args(['pause', job_a1, '--reason', 'Pas prioritaire']))
+
+        self.assertTrue(res['paused'])
+        self.assertEqual(res['scope'], 'job')
+        self.assertEqual(res['job_id'], job_a1)
+        # Only job_a1's run (+ its child worker), unblock, and working merge (PR #10) were stopped
+        self.assertEqual(terminated, [1001, 1002, 3001, 4001])
+        self.assertEqual(res['paused_jobs'], [job_a1])
+        self.assertEqual(res['requeued_merges'], [{'slug': 'org/projeta', 'number': 10}])
+
+        # job_a1 is paused & retry with preserved budget; job_a2 is untouched
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetA', job_id=job_a1))
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetA', job_id=job_a2))
+        self.assertEqual(self.factory.store.job(job_a1)['state'], 'retry')
+        self.assertGreaterEqual(self.factory.store.job(job_a1)['profile']['attempts'], 3)
+        self.assertEqual(self.factory.store.job(job_a2)['state'], 'running')
+
+        # Factory.run refuses paused job_a1
+        with self.assertRaises(FactoryError) as ctx:
+            self.factory.run(job_a1)
+        self.assertIn(job_a1, str(ctx.exception))
+
+        # Merge queue skips PR #10 (paused job_a1) and merges PR #11 (active job_a2)
+        merged_nums = []
+        merge_queue.drain(self.factory.store, 'org/projeta', lambda row, fd: merged_nums.append(row['number']) or 'ok')
+        self.assertEqual(merged_nums, [11])
+        rows = {r['number']: r for r in merge_queue.entries(self.factory.store, 'org/projeta')}
+        self.assertEqual(rows[10]['state'], 'queued')
+        self.assertEqual(rows[11]['state'], 'merged')
+
+        # Unblocker skips paused job_a1 even if failed, picking non-paused failed job_a3
+        self.factory.store.record(job_a2, 'verified', 'ok', state='verified')
+        self.factory.store.record(job_a1, 'failed', 'err', state='failed', feedback='err')
+        self.assertEqual(unblocker.run(self.factory, job_id=job_a1, dispatch=False)['state'], 'paused')
+        next_cand = unblocker.find_next_blocked(self.factory.store)
+        self.assertIsNotNone(next_cand)
+        self.assertEqual(next_cand['job_id'], job_a3)
+
+        # Global unpause keeps individually paused job parked unless --include-jobs is given
+        pause.pause_all(self.factory, stop=False, sync_kanban=False)
+        cli.dispatch(self.factory, p.parse_args(['unpause', '--all', '--no-dispatch']))
+        self.assertFalse(pause.is_all_paused(self.factory.store))
+        self.assertTrue(pause.is_job_paused(self.factory.store, job_a1))
+
+        # CLI `sf unpause <job_id>` resumes job_a1
+        un = cli.dispatch(self.factory, p.parse_args(['unpause', job_a1, '--no-dispatch']))
+        self.assertFalse(un['paused'])
+        self.assertTrue(un['was_paused'])
+        self.assertFalse(pause.is_job_paused(self.factory.store, job_a1))
+
+    def test_kanban_per_card_pause_bidirectional_sync_and_unlinked_ticket(self):
+        unblocker.policy(self.factory.store, enabled=True)
+        job_1 = self.factory.submit('ProjetA', 'Card 1 running', source='mimpli:CARD-1')
+        job_2 = self.factory.submit('ProjetA', 'Card 2 queued', source='mimpli:CARD-2')
+        self.factory.store.record(job_1, 'running', '2', state='running', attempt=2)
+
+        board = {
+            'version': 1,
+            'tickets': [
+                {
+                    'id': 'CARD-UNLINKED-PAUSED',
+                    'title': 'Idée en pause dans Todo',
+                    'description': 'Ne doit pas partir',
+                    'status': 'todo',
+                    'project_name': 'ProjetA',
+                    'project_path': str(self.repo_a),
+                    'paused': True,
+                    'created_at': '2026-11-30T00:00:00Z',
+                    'updated_at': '2026-11-30T00:00:00Z',
+                },
+                {
+                    'id': 'CARD-1',
+                    'title': 'Card 1 running',
+                    'description': '',
+                    'status': 'in_progress',
+                    'project_name': 'ProjetA',
+                    'project_path': str(self.repo_a),
+                    'job_id': job_1,
+                    'paused': True,
+                    'created_at': '2026-11-30T00:00:00Z',
+                    'updated_at': '2026-11-30T00:00:00Z',
+                },
+                {
+                    'id': 'CARD-2',
+                    'title': 'Card 2 queued',
+                    'description': '',
+                    'status': 'todo',
+                    'project_name': 'ProjetA',
+                    'project_path': str(self.repo_a),
+                    'job_id': job_2,
+                    'created_at': '2026-11-30T00:00:00Z',
+                    'updated_at': '2026-11-30T00:00:00Z',
+                },
+            ],
+        }
+        kanban.write_board(self.board_file, board)
+
+        # 1. Board pause stops job_1, skips unlinked paused card, and launches sibling job_2
+        launched = []
+        unblocks = []
+        res = kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            max_parallel=2,
+            launcher=launched.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=unblocks.append,
+        )
+        self.assertEqual(res['submitted'], [])
+        self.assertEqual(launched, [job_2])
+        self.assertEqual(unblocks, [])
+        self.assertTrue(pause.is_job_paused(self.factory.store, job_1))
+        self.assertEqual(self.factory.store.job(job_1)['state'], 'retry')
+
+        by_id = {t['id']: t for t in kanban.read_board(self.board_file)['tickets']}
+        self.assertIsNone(by_id['CARD-UNLINKED-PAUSED'].get('job_id'))
+        self.assertEqual(by_id['CARD-UNLINKED-PAUSED'].get('progress'), 'En pause')
+        self.assertTrue(by_id['CARD-UNLINKED-PAUSED'].get('paused'))
+        self.assertEqual(by_id['CARD-1'].get('progress'), 'En pause')
+        self.assertTrue(by_id['CARD-1'].get('paused'))
+        self.assertFalse(by_id['CARD-1'].get('needs_attention', False))
+
+        # 2. Dragging paused CARD-1 to Todo keeps it in Todo without launching
+        doc2 = kanban.read_board(self.board_file)
+        for t in doc2['tickets']:
+            if t['id'] == 'CARD-1':
+                t['status'] = 'todo'
+        kanban.write_board(self.board_file, doc2)
+        launched2 = []
+        kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            max_parallel=4,
+            launcher=launched2.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertNotIn(job_1, launched2)
+        by_id2 = {t['id']: t for t in kanban.read_board(self.board_file)['tickets']}
+        self.assertEqual(by_id2['CARD-1']['status'], 'todo')
+        self.assertEqual(by_id2['CARD-1'].get('progress'), 'En pause')
+
+        # 3. Unpausing CARD-1 and CARD-UNLINKED-PAUSED in Mimpli immediately submits & launches them
+        doc3 = kanban.read_board(self.board_file)
+        for t in doc3['tickets']:
+            t.pop('paused', None)
+        kanban.write_board(self.board_file, doc3)
+        launched3 = []
+        res3 = kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            max_parallel=4,
+            launcher=launched3.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertFalse(pause.is_job_paused(self.factory.store, job_1))
+        self.assertIn(job_1, launched3)
+        self.assertEqual(len(res3['submitted']), 1)
+
+        # 4. SF CLI `pause_job` propagates `paused: True` back to kanban.json, and `unpause_job` clears it
+        pause.pause_job(self.factory, job_1, stop=False, sync_kanban=True)
+        by_id4 = {t['id']: t for t in kanban.read_board(self.board_file)['tickets']}
+        self.assertTrue(by_id4['CARD-1'].get('paused'))
+
+        pause.unpause_job(self.factory, job_1, dispatch=False, sync_kanban=True)
+        by_id5 = {t['id']: t for t in kanban.read_board(self.board_file)['tickets']}
+        self.assertNotIn('paused', by_id5['CARD-1'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -15,7 +16,9 @@ from .storage import Busy, FactoryError
 
 KEY_PAUSE_ALL = 'pause_all'
 KEY_PAUSE_PROJECTS = 'pause_projects'
+KEY_PAUSE_JOBS = 'pause_jobs'
 BACKGROUND_ACTIONS = frozenset({'run', 'merge', 'ideas', 'qa', 'unblock'})
+_PR_URL_RE = re.compile(r'/pull/(\d+)(?:/|$|\?|#)')
 
 
 def _utc_now():
@@ -90,18 +93,72 @@ def _save_projects_map(store, mapping):
         _set_setting(store, KEY_PAUSE_PROJECTS, json.dumps(mapping, ensure_ascii=False, sort_keys=True))
 
 
+def _load_jobs_map(store):
+    raw = _setting(store, KEY_PAUSE_JOBS)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned = {}
+    for job_id, entry in data.items():
+        key = str(job_id or '').strip()
+        if not key:
+            continue
+        if isinstance(entry, dict):
+            raw_prs = entry.get('pr_numbers')
+            pr_numbers = []
+            if isinstance(raw_prs, list):
+                for item in raw_prs:
+                    try:
+                        num = int(item)
+                        if num > 0 and num not in pr_numbers:
+                            pr_numbers.append(num)
+                    except (TypeError, ValueError):
+                        continue
+            cleaned[key] = {
+                'paused_at': str(entry.get('paused_at') or ''),
+                'reason': str(entry.get('reason') or ''),
+                'project': str(entry.get('project') or ''),
+                'repo': str(entry.get('repo') or ''),
+                'pr_numbers': sorted(pr_numbers),
+            }
+        else:
+            cleaned[key] = {'paused_at': '', 'reason': '', 'project': '', 'repo': '', 'pr_numbers': []}
+    return cleaned
+
+
+def _save_jobs_map(store, mapping):
+    if not mapping:
+        _set_setting(store, KEY_PAUSE_JOBS, None)
+    else:
+        _set_setting(store, KEY_PAUSE_JOBS, json.dumps(mapping, ensure_ascii=False, sort_keys=True))
+
+
 def status(store):
     all_entry = _load_all_entry(store)
     projects = _load_projects_map(store)
+    jobs = _load_jobs_map(store)
     return {
         'paused_all': all_entry is not None,
         'all': all_entry,
         'projects': dict(sorted(projects.items(), key=lambda item: item[0].casefold())),
+        'jobs': dict(sorted(jobs.items(), key=lambda item: item[0])),
     }
 
 
 def is_all_paused(store):
     return _load_all_entry(store) is not None
+
+
+def is_job_paused(store, job_id):
+    key = str(job_id or '').strip()
+    if not key:
+        return False
+    return key in _load_jobs_map(store)
 
 
 def _match_project_key(mapping, name):
@@ -144,7 +201,41 @@ def resolve_project_name(store, target):
     raise FactoryError(f'Projet inconnu : {raw}')
 
 
-def pause_info(store, project=None, *, repo=None):
+def _extract_pr_number(url):
+    match = _PR_URL_RE.search(str(url or ''))
+    return int(match.group(1)) if match else None
+
+
+def _job_pr_numbers(store, job_id, extra_prs=None):
+    numbers = set()
+    for raw in extra_prs or ():
+        try:
+            num = int(raw)
+            if num > 0:
+                numbers.add(num)
+        except (TypeError, ValueError):
+            continue
+    jid = str(job_id or '').strip()
+    if jid:
+        try:
+            for pr in store.task_prs(jid):
+                num = _extract_pr_number(pr.get('url'))
+                if num is not None:
+                    numbers.add(num)
+        except FactoryError:
+            pass
+        try:
+            for ev in store.events(jid):
+                if ev['kind'] in ('pr_opened', 'merged', 'task_pr_merged') and ev.get('detail'):
+                    num = _extract_pr_number(ev['detail'])
+                    if num is not None:
+                        numbers.add(num)
+        except FactoryError:
+            pass
+    return sorted(numbers)
+
+
+def pause_info(store, project=None, *, repo=None, job_id=None):
     all_entry = _load_all_entry(store)
     if all_entry is not None:
         return {
@@ -154,62 +245,98 @@ def pause_info(store, project=None, *, repo=None):
             'reason': str(all_entry.get('reason') or ''),
         }
     projects = _load_projects_map(store)
-    if not projects:
-        return None
-    if project:
-        key = _match_project_key(projects, project)
-        if key is not None:
-            entry = projects[key]
-            return {
-                'scope': 'project',
-                'project': key,
-                'paused_at': entry['paused_at'],
-                'reason': entry['reason'],
-            }
-    norm_repo = _norm_path(repo)
-    if norm_repo:
-        for name, entry in projects.items():
-            entry_repo = _norm_path(entry.get('repo'))
-            if entry_repo and entry_repo == norm_repo:
+    if projects:
+        if project:
+            key = _match_project_key(projects, project)
+            if key is not None:
+                entry = projects[key]
                 return {
                     'scope': 'project',
-                    'project': name,
+                    'project': key,
                     'paused_at': entry['paused_at'],
                     'reason': entry['reason'],
                 }
-        for name, profile in store.list_projects():
-            proj_repo = _norm_path((profile or {}).get('repo'))
-            if proj_repo and proj_repo == norm_repo:
-                key = _match_project_key(projects, name)
-                if key is not None:
-                    entry = projects[key]
+        norm_repo = _norm_path(repo)
+        if norm_repo:
+            for name, entry in projects.items():
+                entry_repo = _norm_path(entry.get('repo'))
+                if entry_repo and entry_repo == norm_repo:
                     return {
                         'scope': 'project',
-                        'project': key,
+                        'project': name,
                         'paused_at': entry['paused_at'],
                         'reason': entry['reason'],
                     }
+            for name, profile in store.list_projects():
+                proj_repo = _norm_path((profile or {}).get('repo'))
+                if proj_repo and proj_repo == norm_repo:
+                    key = _match_project_key(projects, name)
+                    if key is not None:
+                        entry = projects[key]
+                        return {
+                            'scope': 'project',
+                            'project': key,
+                            'paused_at': entry['paused_at'],
+                            'reason': entry['reason'],
+                        }
+    jid = str(job_id or '').strip()
+    if jid:
+        jobs = _load_jobs_map(store)
+        entry = jobs.get(jid)
+        if entry is not None:
+            return {
+                'scope': 'job',
+                'job_id': jid,
+                'project': entry.get('project') or project,
+                'paused_at': entry['paused_at'],
+                'reason': entry['reason'],
+            }
     return None
 
 
-def is_paused(store, project=None, *, repo=None):
-    return pause_info(store, project, repo=repo) is not None
+def is_paused(store, project=None, *, repo=None, job_id=None):
+    return pause_info(store, project, repo=repo, job_id=job_id) is not None
 
 
-def paused_message(store, project=None, *, repo=None):
-    info = pause_info(store, project, repo=repo)
+def is_pr_paused(store, slug, number, *, project=None, repo=None):
+    if is_paused(store, project, repo=repo):
+        return True
+    jobs = _load_jobs_map(store)
+    if not jobs:
+        return False
+    try:
+        target_num = int(number)
+    except (TypeError, ValueError):
+        return False
+    proj_cf = str(project or '').strip().casefold()
+    for jid, entry in jobs.items():
+        entry_proj = str(entry.get('project') or '').strip().casefold()
+        if proj_cf and entry_proj and entry_proj != proj_cf:
+            continue
+        if target_num in (entry.get('pr_numbers') or ()):
+            return True
+        if target_num in _job_pr_numbers(store, jid):
+            return True
+    return False
+
+
+def paused_message(store, project=None, *, repo=None, job_id=None):
+    info = pause_info(store, project, repo=repo, job_id=job_id)
     if info is None:
         return ''
     reason = info.get('reason') or ''
     suffix = f' ({reason})' if reason else ''
     if info['scope'] == 'all':
         return f'SoftwareFactory est en pause globale{suffix}. Lancer sf unpause --all pour reprendre.'
+    if info['scope'] == 'job':
+        jid = info.get('job_id') or job_id
+        return f'La tâche {jid} est en pause{suffix}. Lancer sf unpause {jid} pour reprendre.'
     name = info['project'] or project
     return f'Le projet {name} est en pause{suffix}. Lancer sf unpause {name} pour reprendre.'
 
 
-def ensure_not_paused(store, project=None, *, repo=None):
-    msg = paused_message(store, project, repo=repo)
+def ensure_not_paused(store, project=None, *, repo=None, job_id=None):
+    msg = paused_message(store, project, repo=repo, job_id=job_id)
     if msg:
         raise FactoryError(msg)
 
@@ -280,11 +407,56 @@ def _project_repo_and_slug(store, project):
     return repo, slug
 
 
-def _task_matches_scope(store, action, action_args, *, project=None, all_projects=False, target_repo=None, target_slug=None):
+def _task_matches_scope(
+    store,
+    action,
+    action_args,
+    *,
+    project=None,
+    job_id=None,
+    all_projects=False,
+    target_repo=None,
+    target_slug=None,
+    target_pr_numbers=None,
+):
     if action not in BACKGROUND_ACTIONS:
         return False
     if all_projects:
         return True
+    target_job = str(job_id or '').strip()
+    pr_set = {int(n) for n in (target_pr_numbers or ()) if int(n) > 0}
+    if target_job or (target_pr_numbers is not None and not project):
+        if action == 'run' and action_args:
+            return bool(target_job) and action_args[0] == target_job
+        if action == 'unblock':
+            if not target_job:
+                return False
+            if action_args:
+                return action_args[0] == target_job
+            active_path = store.home / 'unblock' / 'active.json'
+            if active_path.is_file():
+                try:
+                    data = json.loads(active_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    data = None
+                if isinstance(data, dict) and data.get('job_id') == target_job:
+                    return True
+            return False
+        if action == 'merge' and len(action_args) >= 2:
+            if not pr_set:
+                return False
+            task_repo = _norm_path(action_args[0])
+            task_slug = str(action_args[1]).strip().casefold()
+            if target_slug and task_slug and task_slug != str(target_slug).strip().casefold():
+                return False
+            if not target_slug and target_repo and task_repo and task_repo != target_repo:
+                return False
+            for row in merge_queue.entries(store, task_slug):
+                if row.get('state') == 'working' and int(row.get('number') or 0) in pr_set:
+                    return True
+            return False
+        return False
+
     target_cf = str(project or '').casefold()
     if action == 'run' and action_args:
         try:
@@ -363,9 +535,49 @@ def _terminate_pids(root_pids, all_pids, *, timeout=1.5):
     return stopped
 
 
-def stop_active(store, *, project=None, all_projects=False, reason='', kill_processes=True):
+def stop_active(
+    store,
+    *,
+    project=None,
+    job_id=None,
+    all_projects=False,
+    reason='',
+    kill_processes=True,
+    target_slug=None,
+    target_pr_numbers=None,
+):
     home_str = _norm_path(store.home)
-    target_repo, target_slug = _project_repo_and_slug(store, project) if (project and not all_projects) else (None, None)
+    target_job = str(job_id or '').strip() or None
+    job_scoped = bool(target_job) or (target_pr_numbers is not None and not all_projects and not project)
+    target_repo = None
+    resolved_slug = str(target_slug or '').strip().casefold() or None
+    pr_nums = set()
+
+    if target_job and not all_projects:
+        job_project = project
+        try:
+            job_data = store.job(target_job)
+            job_project = job_data.get('project') or job_project
+            profile = job_data.get('profile') or {}
+            target_repo = _norm_path(profile.get('repo'))
+            if not resolved_slug:
+                resolved_slug = str(profile.get('github_origin') or '').strip().casefold() or None
+        except FactoryError:
+            pass
+        if (not target_repo or not resolved_slug) and job_project:
+            proj_repo, proj_slug = _project_repo_and_slug(store, job_project)
+            target_repo = target_repo or proj_repo
+            resolved_slug = resolved_slug or proj_slug
+        pr_nums = set(_job_pr_numbers(store, target_job, extra_prs=target_pr_numbers))
+    elif target_pr_numbers is not None:
+        pr_nums = {int(n) for n in target_pr_numbers if int(n) > 0}
+        if project and not all_projects:
+            proj_repo, proj_slug = _project_repo_and_slug(store, project)
+            target_repo = target_repo or proj_repo
+            resolved_slug = resolved_slug or proj_slug
+    elif project and not all_projects:
+        target_repo, resolved_slug = _project_repo_and_slug(store, project)
+
     stopped_pids = []
     signaled_run_jobs = set()
     if kill_processes:
@@ -384,9 +596,11 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
                 action,
                 action_args,
                 project=project,
+                job_id=target_job,
                 all_projects=all_projects,
                 target_repo=target_repo,
-                target_slug=target_slug,
+                target_slug=resolved_slug,
+                target_pr_numbers=sorted(pr_nums) if job_scoped else None,
             ):
                 roots.add(pid)
                 if action == 'run' and action_args:
@@ -407,7 +621,10 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
         is_signaled = row['id'] in signaled_run_jobs
         if row['state'] != 'running' and not (is_signaled and row['state'] == 'retry'):
             continue
-        if not all_projects and str(row['project']).casefold() != target_cf:
+        if job_scoped:
+            if not target_job or row['id'] != target_job:
+                continue
+        elif not all_projects and str(row['project']).casefold() != target_cf:
             continue
         if controller_present(store.home, row['id']):
             continue
@@ -423,7 +640,9 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
                 events = store.events(row['id'])
                 last_kind = next((e['kind'] for e in reversed(events) if e['kind'] != 'duration'), None)
                 detail = str(reason or '').strip() or (
-                    'SoftwareFactory mis en pause globale.' if all_projects else f'Projet {data["project"]} mis en pause.'
+                    'SoftwareFactory mis en pause globale.'
+                    if all_projects
+                    else (f'Tâche {row["id"]} mise en pause.' if job_scoped else f'Projet {data["project"]} mis en pause.')
                 )
                 if data['state'] == 'running' or last_kind != 'paused' or current_attempts < min_attempts:
                     store.record(
@@ -442,7 +661,12 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
     with store.connection() as db:
         working_rows = db.execute("SELECT seq, slug, number, project FROM merge_queue WHERE state='working'").fetchall()
         for row in working_rows:
-            if not all_projects and str(row['project']).casefold() != target_cf:
+            if job_scoped:
+                if not pr_nums or int(row['number']) not in pr_nums:
+                    continue
+                if resolved_slug and str(row['slug']).casefold() != resolved_slug:
+                    continue
+            elif not all_projects and str(row['project']).casefold() != target_cf:
                 continue
             if lock_held(merge_queue.directory(store, row['slug']) / 'lock'):
                 continue
@@ -457,19 +681,30 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
                 continue
             remove_job_state = all_projects
             if not remove_job_state:
-                try:
-                    data = json.loads(state_file.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    data = None
-                if isinstance(data, dict):
-                    if str(data.get('project') or '').casefold() == target_cf:
+                if job_scoped:
+                    if target_job and state_file.stem == target_job:
                         remove_job_state = True
-                    elif data.get('job_id'):
+                    else:
                         try:
-                            if store.job(data['job_id'])['project'].casefold() == target_cf:
-                                remove_job_state = True
-                        except FactoryError:
-                            pass
+                            data = json.loads(state_file.read_text(encoding='utf-8'))
+                        except (OSError, ValueError):
+                            data = None
+                        if isinstance(data, dict) and target_job and data.get('job_id') == target_job:
+                            remove_job_state = True
+                else:
+                    try:
+                        data = json.loads(state_file.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        data = None
+                    if isinstance(data, dict):
+                        if str(data.get('project') or '').casefold() == target_cf:
+                            remove_job_state = True
+                        elif data.get('job_id'):
+                            try:
+                                if store.job(data['job_id'])['project'].casefold() == target_cf:
+                                    remove_job_state = True
+                            except FactoryError:
+                                pass
             if remove_job_state:
                 state_file.unlink(missing_ok=True)
 
@@ -483,7 +718,10 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
             except (OSError, ValueError):
                 data = None
             if isinstance(data, dict):
-                if str(data.get('project') or '').casefold() == target_cf:
+                if job_scoped:
+                    if target_job and data.get('job_id') == target_job:
+                        remove_active = True
+                elif str(data.get('project') or '').casefold() == target_cf:
                     remove_active = True
                 elif data.get('job_id'):
                     try:
@@ -699,7 +937,82 @@ def unpause_project(factory, project, *, dispatch=True):
     }
 
 
-def unpause_all(factory, *, clear_projects=True, dispatch=True):
+def pause_job(factory, job_id, *, reason='', stop=True, sync_kanban=True, pr_numbers=None):
+    store = factory.store
+    jid = str(job_id or '').strip()
+    if not jid:
+        raise FactoryError('Identifiant de tâche requis.')
+    job_data = store.job(jid)
+    cleaned_reason = str(reason or '').strip()
+    profile = job_data.get('profile') or {}
+    repo = _norm_path(profile.get('repo')) or _resolved_repo_for_project(store, job_data['project'])
+    all_prs = _job_pr_numbers(store, jid, extra_prs=pr_numbers)
+    jobs = _load_jobs_map(store)
+    jobs[jid] = {
+        'paused_at': _utc_now(),
+        'reason': cleaned_reason,
+        'project': job_data['project'],
+        'repo': repo,
+        'pr_numbers': all_prs,
+    }
+    _save_jobs_map(store, jobs)
+
+    stopped = (
+        stop_active(store, job_id=jid, reason=cleaned_reason, target_pr_numbers=all_prs)
+        if stop
+        else {'stopped_pids': [], 'paused_jobs': [], 'requeued_merges': []}
+    )
+    if sync_kanban:
+        _sync_board_if_configured(factory, launch=False)
+    return {
+        'paused': True,
+        'scope': 'job',
+        'job_id': jid,
+        'project': job_data['project'],
+        'reason': cleaned_reason,
+        **stopped,
+        'status': status(store),
+    }
+
+
+def unpause_job(factory, job_id, *, dispatch=True, sync_kanban=True):
+    store = factory.store
+    jid = str(job_id or '').strip()
+    if not jid:
+        raise FactoryError('Identifiant de tâche requis.')
+    jobs = _load_jobs_map(store)
+    was_paused = jid in jobs
+    entry = jobs.pop(jid, None)
+    if was_paused:
+        _save_jobs_map(store, jobs)
+    project = (entry or {}).get('project') or ''
+    repo = (entry or {}).get('repo') or ''
+    if not project:
+        try:
+            job_data = store.job(jid)
+            project = job_data['project']
+            repo = (job_data.get('profile') or {}).get('repo') or ''
+        except FactoryError:
+            pass
+    dispatched = None
+    if dispatch:
+        dispatched = _sync_board_if_configured(factory, launch=True)
+    elif sync_kanban:
+        dispatched = _sync_board_if_configured(factory, launch=False)
+    return {
+        'paused': False,
+        'scope': 'job',
+        'job_id': jid,
+        'project': project or None,
+        'was_paused': was_paused,
+        'still_paused_globally': is_all_paused(store),
+        'still_paused_project': bool(project and is_paused(store, project, repo=repo)),
+        'dispatched': dispatched,
+        'status': status(store),
+    }
+
+
+def unpause_all(factory, *, clear_projects=True, clear_jobs=False, dispatch=True):
     store = factory.store
     was_all = is_all_paused(store)
     _set_setting(store, KEY_PAUSE_ALL, None)
@@ -708,12 +1021,18 @@ def unpause_all(factory, *, clear_projects=True, dispatch=True):
         projects = _load_projects_map(store)
         cleared_projects = sorted(projects.keys(), key=str.casefold)
         _save_projects_map(store, {})
+    cleared_jobs = []
+    if clear_jobs:
+        jobs = _load_jobs_map(store)
+        cleared_jobs = sorted(jobs.keys())
+        _save_jobs_map(store, {})
     dispatched = _sync_board_if_configured(factory, launch=True) if dispatch else None
     return {
         'paused': False,
         'scope': 'all',
-        'was_paused': was_all or bool(cleared_projects),
+        'was_paused': was_all or bool(cleared_projects) or bool(cleared_jobs),
         'cleared_projects': cleared_projects,
+        'cleared_jobs': cleared_jobs,
         'dispatched': dispatched,
         'status': status(store),
     }

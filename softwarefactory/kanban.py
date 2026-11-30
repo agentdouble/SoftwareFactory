@@ -27,6 +27,7 @@ KEY_FILE = 'kanban_file'
 KEY_MAX_PARALLEL = 'kanban_max_parallel'
 KEY_TRIGGER_STATUS = 'kanban_trigger_status'
 KEY_PAUSE_SNAPSHOT = 'kanban_pause_snapshot'
+KEY_PAUSE_JOBS_SNAPSHOT = 'kanban_pause_jobs_snapshot'
 
 SYNC_EVENTS = frozenset({
     'queued',
@@ -355,7 +356,7 @@ def _latest_run_events(events):
     return events[start:]
 
 
-def job_projection(store, job_data, *, running_count=0):
+def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
     job_id = job_data['id']
     events = store.events(job_id)
     pr_urls, branch, task_prs = _job_prs_and_branch(store, job_data, events)
@@ -435,12 +436,13 @@ def job_projection(store, job_data, *, running_count=0):
         needs_attention = False
         error = None
 
-    project_paused = pause.is_paused(
+    task_paused = bool(ticket_paused) or pause.is_paused(
         store,
         job_data.get('project'),
         repo=(job_data.get('profile') or {}).get('repo'),
+        job_id=job_id,
     )
-    if project_paused and not live:
+    if task_paused and not live:
         if state in ('queued', 'retry', 'design_resume', 'verify_resume', 'running'):
             progress = 'En pause'
             needs_attention = False
@@ -549,7 +551,7 @@ def sync_job(store, job_id, *, create_if_missing=False, kanban_file=None):
         if ticket is not None:
             if link is None:
                 _save_link(store, job_id, ticket.get('id') or str(uuid.uuid4()).upper(), 'kanban')
-            projection = job_projection(store, job_data)
+            projection = job_projection(store, job_data, ticket_paused=bool(ticket.get('paused')))
             if controller_present(store.home, job_id) and str(ticket.get('review_feedback') or '').strip():
                 base_progress = projection.get('progress') or 'En cours'
                 projection['progress'] = _clean_text(f'{base_progress} · Retour en file', limit=140)
@@ -816,7 +818,29 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
         ticket['updated_at'] = _utc_now()
         return
 
-    if pause.is_paused(store, project, repo=repo_root):
+    ticket_paused = bool(ticket.get('paused')) or pause.is_paused(
+        store,
+        project,
+        repo=repo_root,
+        job_id=job_id,
+    )
+    if ticket_paused:
+        if not job_id and pr_numbers:
+            working_unlinked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'working']
+            if working_unlinked:
+                pause.stop_active(
+                    store,
+                    target_slug=slug,
+                    target_pr_numbers=working_unlinked,
+                    reason='Pause depuis le Kanban',
+                )
+                entries = {row['number']: row for row in merge_queue.entries(store, slug)}
+            cancellable = [num for num in pr_numbers if num in entries and entries[num]['state'] in ('queued', 'blocked')]
+            if cancellable:
+                try:
+                    merge_queue.cancel_prs(store, slug, cancellable)
+                except FactoryError:
+                    pass
         if ticket.get('progress') != 'En pause · Fusion':
             ticket['progress'] = 'En pause · Fusion'
             ticket['updated_at'] = _utc_now()
@@ -1094,6 +1118,61 @@ def _sync_pause_state(factory, doc):
     _set_setting(store, KEY_PAUSE_SNAPSHOT, json.dumps(sf_state, ensure_ascii=False, sort_keys=True))
 
 
+def _sync_ticket_pause_state(factory, doc):
+    store = factory.store
+    tickets = doc.get('tickets') or []
+    sf_paused = set(pause.status(store).get('jobs', {}).keys())
+
+    raw_last = _setting(store, KEY_PAUSE_JOBS_SNAPSHOT)
+    last_synced = set()
+    if raw_last:
+        try:
+            parsed = json.loads(raw_last)
+            if isinstance(parsed, list):
+                last_synced = {str(item).strip() for item in parsed if str(item).strip()}
+        except ValueError:
+            last_synced = set()
+
+    for ticket in tickets:
+        if not isinstance(ticket, dict):
+            continue
+        if 'paused' in ticket and not bool(ticket.get('paused')):
+            ticket.pop('paused', None)
+        job_id = str(ticket.get('job_id') or '').strip()
+        if not job_id:
+            continue
+        in_board = bool(ticket.get('paused'))
+        in_sf = job_id in sf_paused
+        in_last = job_id in last_synced
+
+        if in_board == in_sf:
+            continue
+        if in_sf != in_last:
+            _set_optional(ticket, 'paused', True if in_sf else None)
+            ticket['updated_at'] = _utc_now()
+        else:
+            if in_board:
+                try:
+                    pause.pause_job(
+                        factory,
+                        job_id,
+                        reason='Pause depuis le Kanban',
+                        stop=True,
+                        sync_kanban=False,
+                        pr_numbers=_ticket_pr_numbers(store, ticket),
+                    )
+                except FactoryError:
+                    pass
+            else:
+                try:
+                    pause.unpause_job(factory, job_id, dispatch=False, sync_kanban=False)
+                except FactoryError:
+                    pass
+
+    updated_sf_paused = sorted(pause.status(store).get('jobs', {}).keys())
+    _set_setting(store, KEY_PAUSE_JOBS_SNAPSHOT, json.dumps(updated_sf_paused, ensure_ascii=False))
+
+
 def sync_board(
     factory,
     *,
@@ -1141,6 +1220,7 @@ def sync_board(
             doc = read_board(path)
             before = _serialize_board(doc)
             _sync_pause_state(factory, doc)
+            _sync_ticket_pause_state(factory, doc)
             tickets = doc['tickets']
 
             # Step A: Ingest new tickets linked to a project
@@ -1164,7 +1244,7 @@ def sync_board(
                 if status not in trigger_statuses or not raw_project_path:
                     continue
 
-                if _ticket_project_paused(store, ticket):
+                if bool(ticket.get('paused')) or _ticket_project_paused(store, ticket):
                     if ticket.get('progress') != 'En pause':
                         ticket['progress'] = 'En pause'
                         ticket['updated_at'] = _utc_now()
@@ -1260,12 +1340,13 @@ def sync_board(
                         feedback_error_ids.add(job_id)
                         errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
                     continue
-                project_paused = pause.is_paused(
+                task_paused = bool(ticket.get('paused')) or pause.is_paused(
                     store,
                     job_data['project'],
                     repo=(job_data.get('profile') or {}).get('repo'),
+                    job_id=job_id,
                 )
-                if not project_paused and _needs_resume_from_kanban(ticket, job_data, live):
+                if not task_paused and _needs_resume_from_kanban(ticket, job_data, live):
                     if job_data['state'] == 'failed':
                         try:
                             factory.resume(job_id)
@@ -1317,14 +1398,15 @@ def sync_board(
                     link = {'job': job_id, 'ticket_id': ticket_id, 'origin': origin}
 
                 live = job_id in running_ids
-                project_paused = pause.is_paused(
+                task_paused = bool(ticket.get('paused')) or pause.is_paused(
                     store,
                     job_data['project'],
                     repo=(job_data.get('profile') or {}).get('repo'),
+                    job_id=job_id,
                 )
                 should_launch = (
                     launch
-                    and not project_paused
+                    and not task_paused
                     and job_id not in to_launch
                     and (
                         job_id in resumed_set
@@ -1357,15 +1439,26 @@ def sync_board(
                     projection['error'] = None
                     _apply_projection(ticket, job_data, projection, force_status='todo')
                 else:
-                    projection = job_projection(store, job_data, running_count=running_count)
+                    projection = job_projection(
+                        store,
+                        job_data,
+                        running_count=running_count,
+                        ticket_paused=bool(ticket.get('paused')),
+                    )
                     if live and str(ticket.get('review_feedback') or '').strip():
                         base_progress = projection.get('progress') or 'En cours'
                         projection['progress'] = _clean_text(f'{base_progress} · Retour en file', limit=140)
-                    keep_status = (
-                        'in_progress'
-                        if (project_paused and not live and ticket.get('status') == 'in_progress' and job_data['state'] == 'queued')
-                        else None
-                    )
+                    current_status = ticket.get('status')
+                    keep_status = None
+                    if task_paused and not live:
+                        if current_status == 'in_progress' and job_data['state'] == 'queued':
+                            keep_status = 'in_progress'
+                        elif current_status in ('todo', 'ideas') and job_data['state'] in (
+                            'retry',
+                            'design_resume',
+                            'verify_resume',
+                        ):
+                            keep_status = current_status
                     _apply_projection(ticket, job_data, projection, force_status=keep_status)
 
             # Step E: Handle Merge column (enqueue & track merger agent) and clean up abandoned blocked merges

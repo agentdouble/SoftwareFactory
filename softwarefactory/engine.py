@@ -240,6 +240,7 @@ class Factory:
                 self.store,
                 snapshot['project'],
                 repo=(snapshot.get('profile') or {}).get('repo'),
+                job_id=job,
             )
         with self.store.claim(job) as lock_fd:
             publish_pending(self.store, job)
@@ -267,6 +268,7 @@ class Factory:
                     self.store,
                     data['project'],
                     repo=(profile or {}).get('repo'),
+                    job_id=job,
                 ):
                     self.store.record(
                         job,
@@ -275,6 +277,7 @@ class Factory:
                             self.store,
                             data['project'],
                             repo=(profile or {}).get('repo'),
+                            job_id=job,
                         ),
                         state='retry',
                     )
@@ -318,16 +321,19 @@ class Factory:
                         self.store,
                         data['project'],
                         repo=updated_profile.get('repo'),
+                        job_id=job,
                     ):
                         info = pause.pause_info(
                             self.store,
                             data['project'],
                             repo=updated_profile.get('repo'),
+                            job_id=job,
                         )
                         detail = str((info or {}).get('reason') or '').strip() or pause.paused_message(
                             self.store,
                             data['project'],
                             repo=updated_profile.get('repo'),
+                            job_id=job,
                         )
                         self.store.record(
                             job,

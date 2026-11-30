@@ -209,4 +209,5 @@ def service_status(store, *, plist_dir=None):
         'tickets': tickets,
         'paused_all': pause_state['paused_all'],
         'paused_projects': sorted(pause_state['projects'].keys(), key=str.casefold),
+        'paused_jobs': sorted(pause_state['jobs'].keys()),
     }

@@ -60,7 +60,10 @@ def drain(store, slug, merge):
                                     ORDER BY seq""",
                     (slug.casefold(),),
                 ).fetchall()
-                row = next((r for r in rows if not pause.is_paused(store, r['project'])), None)
+                row = next(
+                    (r for r in rows if not pause.is_pr_paused(store, r['slug'], r['number'], project=r['project'])),
+                    None,
+                )
                 if row is None:
                     return
                 db.execute("UPDATE merge_queue SET state='working' WHERE seq=?", (row['seq'],))

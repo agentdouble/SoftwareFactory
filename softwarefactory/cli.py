@@ -217,7 +217,7 @@ def dispatch(factory, args):
     while True:
         for job in factory.store.list():
             if job['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume'):
-                if pause.is_paused(factory.store, job['project']):
+                if pause.is_paused(factory.store, job['project'], job_id=job['id']):
                     continue
                 try:
                     result = factory.run(job['id'])

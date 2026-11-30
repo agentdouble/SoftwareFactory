@@ -363,6 +363,7 @@ def blocked_candidates(store, tickets=None):
                         'fingerprint': failure_fingerprint(job_id, 'merge_blocked', merge_info['detail']),
                         'merge_info': merge_info,
                         'ticket_id': ticket.get('id'),
+                        'paused': bool(ticket.get('paused')),
                     })
 
     jobs_to_scan = list(ticket_by_job.keys()) if tickets is not None else [row['id'] for row in store.list()]
@@ -392,6 +393,7 @@ def blocked_candidates(store, tickets=None):
                 'fingerprint': failure_fingerprint(job_id, 'failed', detail),
                 'merge_info': None,
                 'ticket_id': ticket.get('id') if ticket else None,
+                'paused': bool(ticket.get('paused')) if ticket else False,
             })
         elif state == 'running':
             detail = 'Exécution interrompue (contrôleur absent)'
@@ -403,6 +405,7 @@ def blocked_candidates(store, tickets=None):
                 'fingerprint': failure_fingerprint(job_id, 'interrupted', detail),
                 'merge_info': None,
                 'ticket_id': ticket.get('id') if ticket else None,
+                'paused': bool(ticket.get('paused')) if ticket else False,
             })
     return candidates
 
@@ -487,9 +490,9 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     settings = cfg if cfg is not None else policy(store)
     if not settings['enabled']:
         return False
-    if pause.is_paused(store, candidate.get('project')):
-        return False
     job_id = candidate['job_id']
+    if candidate.get('paused') or pause.is_paused(store, candidate.get('project'), job_id=job_id):
+        return False
     if is_job_running(store, job_id):
         return False
     if not has_capacity(store, cfg=settings):
@@ -988,6 +991,7 @@ def _resume_target_jobs(factory, job_ids, feedback, *, ignore_pause=False):
             store,
             job_data['project'],
             repo=(job_data.get('profile') or {}).get('repo'),
+            job_id=jid,
         ):
             continue
         if controller_present(store.home, jid):
@@ -1076,7 +1080,11 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
     else:
         if force:
             candidate = next(
-                (c for c in all_candidates if not pause.is_paused(store, c.get('project'))),
+                (
+                    c
+                    for c in all_candidates
+                    if not c.get('paused') and not pause.is_paused(store, c.get('project'), job_id=c['job_id'])
+                ),
                 None,
             )
         else:
@@ -1088,11 +1096,12 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 'resumed_jobs': [],
             }
 
-    if not force and pause.is_paused(store, candidate.get('project')):
+    if not force and (candidate.get('paused') or pause.is_paused(store, candidate.get('project'), job_id=candidate['job_id'])):
         return {
             'state': 'paused',
             'job_id': candidate['job_id'],
-            'summary': pause.paused_message(store, candidate.get('project')),
+            'summary': pause.paused_message(store, candidate.get('project'), job_id=candidate['job_id'])
+            or f"La tâche {candidate['job_id']} est en pause.",
             'resumed_jobs': [],
         }
 

@@ -102,7 +102,12 @@ def main(home, action, *args):
 
         try:
             job = factory.store.job(args[0])
-            if not pause.is_paused(factory.store, job['project'], repo=(job.get('profile') or {}).get('repo')):
+            if not pause.is_paused(
+                factory.store,
+                job['project'],
+                repo=(job.get('profile') or {}).get('repo'),
+                job_id=args[0],
+            ):
                 factory.run(args[0])
         except (Busy, FactoryError):
             pass
@@ -158,6 +163,7 @@ def main(home, action, *args):
                     factory.store,
                     job['project'],
                     repo=(job.get('profile') or {}).get('repo'),
+                    job_id=target_job,
                 ):
                     return
             elif pause.is_all_paused(factory.store):
