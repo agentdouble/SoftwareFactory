@@ -14,12 +14,14 @@ from test_proofs import DensityTeam
 class LabelTeam:
     criterion = 'Le libellé large est Large'
 
-    def __init__(self, break_compact=False, replacement_case=None, reject=False):
+    def __init__(self, break_compact=False, replacement_case=None, reject=False, reject_once=False):
         self.break_compact = break_compact
         self.replacement_case = replacement_case
         self.reject = reject
+        self.reject_once = reject_once
         self.memory = []
         self.workers = 0
+        self.reviewer_prompts = []
 
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
         if role == 'coordinator':
@@ -43,7 +45,9 @@ class LabelTeam:
             return 'ok'
         if role == 'diagnostician':
             return dict(tasks=['format'], reason='Réparer le libellé compact')
-        return dict(results=[dict(criterion=self.criterion, passed=not self.reject, evidence='Libellé mesuré')])
+        self.reviewer_prompts.append(prompt)
+        should_reject = self.reject or (self.reject_once and len(self.reviewer_prompts) == 1)
+        return dict(results=[dict(criterion=self.criterion, passed=not should_reject, evidence='Libellé mesuré')])
 
 
 class ProjectMemoryTest(unittest.TestCase):
@@ -170,3 +174,38 @@ class ProjectMemoryTest(unittest.TestCase):
         self.assertEqual(2, len(result['plan']['pending_journeys']))
         self.assertTrue(any(p['stage'] == 'memory-recreation' and p['state'] == 'failed'
                             for p in result['proofs']))
+
+    def test_reviewer_context_tracks_recreated_journey_ids_and_scopes_historical_regression_audit(self):
+        self.integrate()
+        unchanged_team = LabelTeam()
+        unchanged = self.run_next(unchanged_team, 'unchanged-regressions')
+        self.assertEqual('verified', unchanged['state'], unchanged['feedback'])
+        self.assertEqual(1, len(unchanged_team.reviewer_prompts))
+        unchanged_prompt = unchanged_team.reviewer_prompts[0]
+        unchanged_ctx = json.loads(unchanged_prompt.splitlines()[-1])
+        self.assertEqual([], unchanged_ctx['recreated_journey_ids'])
+        self.assertIn('stage == "candidate"', unchanged_prompt)
+        self.assertIn('id in recreated_journey_ids', unchanged_prompt)
+        self.assertIn('Do NOT fail criteria, emit blocking (critical/high) findings', unchanged_prompt)
+        self.assertIn('stage == "regression" with id NOT in recreated_journey_ids', unchanged_prompt)
+        self.assertIn('freezes them verbatim from project_memory and forbids this job from modifying them', unchanged_prompt)
+        self.assertIn('introduced or exposed by the current candidate diff (base..sha)', unchanged_prompt)
+
+        git(self.repo, 'mv', 'probe.py', 'new_probe.py')
+        (self.repo / 'probe.py').write_text("print('SFACTORY_OBSERVED compact')\n")
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'déplacer probe pour recréation')
+        recreated_team = LabelTeam(replacement_case='persist', reject_once=True)
+        recreated = self.run_next(recreated_team, 'recreated-regression')
+        self.assertEqual('verified', recreated['state'], recreated['feedback'])
+        self.assertEqual(2, len(recreated_team.reviewer_prompts))
+        regenerated, = [p for p in recreated['proofs'] if p['stage'] == 'memory-recreation']
+        for review_prompt in recreated_team.reviewer_prompts:
+            recreated_ctx = json.loads(review_prompt.splitlines()[-1])
+            self.assertEqual([regenerated['id']], recreated_ctx['recreated_journey_ids'])
+
+        later_team = LabelTeam()
+        later = self.run_next(later_team, 'after-recreation')
+        self.assertEqual('verified', later['state'], later['feedback'])
+        later_ctx = json.loads(later_team.reviewer_prompts[-1].splitlines()[-1])
+        self.assertEqual([], later_ctx['recreated_journey_ids'])

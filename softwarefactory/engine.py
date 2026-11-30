@@ -463,19 +463,6 @@ class Factory:
             'project': job['project'],
             'target_branch': profile['branch'],
         }, ensure_ascii=False)
-        reviewer_context = json.dumps({
-            'project_memory': compact_memory,
-            'project_bugs': guardrails,
-            'design': design_summary,
-            'signals': signals,
-            'clarifications': clarifications,
-            'user_notes': user_notes,
-            'revisions': revisions,
-            'feedback': job['feedback'],
-            'project': job['project'],
-            'target_branch': profile['branch'],
-            'base_commit': job['base'],
-        }, ensure_ascii=False)
         if plan is None:
             coordinator_payload = {
                 'repo_digest': build_repo_digest(workspace),
@@ -740,6 +727,24 @@ class Factory:
                 'requested behavior (still fail if the implementation is actually missing, broken, or has '
                 'critical/high findings). '
             )
+        recreated_journey_ids = sorted(
+            p['id'] for p in (plan.get('regressions') or [])
+            if isinstance(p, dict) and p.get('recreated_from') and p.get('id')
+        )
+        reviewer_context = json.dumps({
+            'project_memory': compact_memory,
+            'recreated_journey_ids': recreated_journey_ids,
+            'project_bugs': guardrails,
+            'design': design_summary,
+            'signals': signals,
+            'clarifications': clarifications,
+            'user_notes': user_notes,
+            'revisions': revisions,
+            'feedback': job['feedback'],
+            'project': job['project'],
+            'target_branch': profile['branch'],
+            'base_commit': job['base'],
+        }, ensure_ascii=False)
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. {inspection} '
             'The controller already executed all checks and proofs below — do NOT re-run test suites or builds. '
@@ -748,14 +753,22 @@ class Factory:
             'passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             + design_review_instructions +
-            'Inspect the frozen proof commands. Reject hardcoded observations, masked setup failures, missing '
-            'regression reproductions and probes that ignore the real entry point of the requested behavior. '
-            'Check that each documented journey step is exercised by its command. '
-            'For recreated journeys compare the new commands to the original steps and expected observations '
-            'in project_memory. Reject any weakening of a historical scenario in your verdict. '
+            'Inspect the frozen proof commands ONLY for current-job candidate proofs (stage == "candidate") and '
+            'historical regression journeys recreated in this job (id in recreated_journey_ids). For those proofs, '
+            'reject hardcoded observations, masked setup failures, missing regression reproductions and probes that '
+            'ignore the real entry point of the requested behavior, and check that each documented journey step is '
+            'exercised by its command. '
+            'For recreated journeys (id in recreated_journey_ids), compare the new commands to the original steps '
+            'and expected observations in project_memory and reject any weakening of a historical scenario in your verdict. '
+            'Do NOT fail criteria, emit blocking (critical/high) findings, or audit probe implementation quality for '
+            'unchanged pre-existing historical regression journeys (stage == "regression" with id NOT in '
+            'recreated_journey_ids) that passed on the candidate — the controller freezes them verbatim from '
+            'project_memory and forbids this job from modifying them. '
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
             '(including any check marked warning=zero_tests_detected) when they leave the requested behavior unverified. '
-            'ALSO act as an adversarial bug hunter: actively hunt real bugs OUTSIDE the stated criteria '
+            'ALSO act as an adversarial bug hunter: actively hunt real bugs OUTSIDE the stated criteria that are '
+            'introduced or exposed by the current candidate diff (base..sha) and its acceptance criteria — not '
+            'pre-existing untouched historical regression probe definitions in unrelated files '
             '(logic errors, edge cases, null/empty/boundary states, unhandled or swallowed errors, race conditions, '
             'broken API or state contracts, security flaws, UI runtime defects, regressions against project_bugs '
             'guardrails, or missing durable regression tests in the repository). Report every concrete bug in '
