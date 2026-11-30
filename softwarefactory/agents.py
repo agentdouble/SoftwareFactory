@@ -8,6 +8,10 @@ from .process import execute
 from .storage import FactoryError
 
 
+class ReviewFormatError(FactoryError):
+    pass
+
+
 def obj(properties):
     return {'type': 'object', 'properties': properties, 'required': list(properties),
             'additionalProperties': False}
@@ -32,7 +36,7 @@ PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': arra
 RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_files': array(STRING)})
 DESIGN_REVIEW = obj({'copy': array(obj({'id': STRING, 'decision': {'type': 'string', 'enum': [
     'useful', 'decorative', 'ambiguous']}, 'reason': STRING})), 'visualIssues': array(STRING)})
-DIAGNOSIS = obj({'tasks': array(STRING), 'reason': STRING})
+DIAGNOSIS = obj({'tasks': array(STRING), 'replan': {'type': 'boolean'}, 'reason': STRING})
 REVISION_ROUTE = obj({'tasks': array(STRING), 'replan': {'type': 'boolean'}, 'reason': STRING})
 FINDING = obj({
     'severity': {'type': 'string', 'enum': list(SEVERITIES)},
@@ -97,9 +101,9 @@ UNBLOCK_SF_FIX = obj({
 WRITE_ROLES = frozenset({'worker', 'merge-resolver', 'unblocker-fixer'})
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
-           'coordinator': PLAN, 'coordinator-repair': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS,
-           'revision-router': REVISION_ROUTE, 'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT,
-           'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS,
+           'coordinator': PLAN, 'coordinator-repair': PLAN, 'reviewer': REVIEW, 'reviewer-repair': REVIEW,
+           'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE, 'design-reviewer': DESIGN_REVIEW,
+           'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS,
            'merge-resolver': MERGE_CONFLICT, 'unblocker': UNBLOCK_DIAGNOSIS, 'unblocker-fixer': UNBLOCK_SF_FIX}
 
 
@@ -200,18 +204,21 @@ def validate_findings(raw, *, allow_probe=False):
 def verdict(review, criteria):
     rows = review.get('results') if isinstance(review, dict) else None
     if not isinstance(rows, list) or len(rows) != len(criteria):
-        raise FactoryError('revue incomplète')
+        raise ReviewFormatError('revue incomplète')
     seen = set()
     failures = []
     for row in rows:
         if not isinstance(row, dict) or row.get('criterion') not in criteria or row['criterion'] in seen:
-            raise FactoryError('résultat de revue sans critère unique')
+            raise ReviewFormatError('résultat de revue sans critère unique')
         if type(row.get('passed')) is not bool or not isinstance(row.get('evidence'), str) or not row['evidence'].strip():
-            raise FactoryError('preuve de revue manquante')
+            raise ReviewFormatError('preuve de revue manquante')
         seen.add(row['criterion'])
         if not row['passed']:
             failures.append(row['evidence'])
-    findings = validate_findings(review.get('findings'))
+    try:
+        findings = validate_findings(review.get('findings'))
+    except FactoryError as exc:
+        raise ReviewFormatError(str(exc)) from exc
     for finding in findings:
         if finding['severity'] in BLOCKING_SEVERITIES:
             loc = f" ({finding['file']})" if finding['file'] else ''

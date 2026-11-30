@@ -29,7 +29,10 @@ def event_message(event):
         row = json.loads(detail)
         return f"Preuve · {row['id']} · {row['stage']} · {row['state']} · {row['sha'][:12]}"
     if kind == 'repair':
-        return 'Correction · ' + ', '.join(json.loads(detail)['tasks'])
+        payload = json.loads(detail)
+        if payload.get('replan'):
+            return 'Correction · replanification'
+        return 'Correction · ' + ', '.join(payload['tasks'])
     if kind == 'pr_verification':
         result = json.loads(detail)
         return f"Vérification PR · {result['state']} · {result.get('report') or result['url']}"

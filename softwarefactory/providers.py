@@ -41,6 +41,7 @@ ROLE_GROUPS = {
     'conversation': 'coordinator',
     'worker': 'worker',
     'reviewer': 'reviewer',
+    'reviewer-repair': 'reviewer',
     'design-reviewer': 'reviewer',
     'diagnostician': 'reviewer',
     'revision-router': 'reviewer',
@@ -226,6 +227,7 @@ _AGY_MODEL_TIER_RE = re.compile(r'^(?P<base>.+)-(?P<tier>minimal|low|medium|high
 
 LIGHT_ROLE_EFFORTS = {
     'coordinator-repair': 'low',
+    'reviewer-repair': 'low',
     'revision-router': 'low',
     'screenshot-locator': 'low',
     'diagnostician': 'medium',

@@ -13,6 +13,7 @@ ROLES = {
     'coordinator': 'Coordinateur · prépare le plan',
     'coordinator-repair': 'Coordinateur · corrige le plan',
     'reviewer': 'Vérificateur · relit le candidat',
+    'reviewer-repair': 'Vérificateur · corrige la revue',
     'design-reviewer': 'Revue design · examine les captures',
     'bug-hunter': 'Chasseur de bugs · tente de casser le candidat',
     'qa-auditor': 'Audit QA · explore le projet',

@@ -301,7 +301,7 @@ class ProviderTest(unittest.TestCase):
             {'provider': 'claude', 'effort': 'medium', 'model': None},
             providers.for_role(pinned, 'worker'),
         )
-        for review_role in ('reviewer', 'design-reviewer', 'merge-reviewer', 'diagnostician', 'screenshot-locator', 'bug-hunter', 'qa-auditor'):
+        for review_role in ('reviewer', 'reviewer-repair', 'design-reviewer', 'merge-reviewer', 'diagnostician', 'screenshot-locator', 'bug-hunter', 'qa-auditor'):
             self.assertEqual(
                 {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
                 providers.for_role(pinned, review_role),

@@ -135,7 +135,10 @@ def run_proofs(store, job, bare, folder, stage, sha, proofs, deadline, lock_fd, 
 def retry_owners(events):
     for event in reversed(events):
         if event['kind'] == 'repair':
-            return json.loads(event['detail'])['tasks']
-        if event['kind'] in ('integrated', 'retry', 'interrupted', 'resumed', 'revision_requested'):
+            payload = json.loads(event['detail'])
+            if payload.get('replan'):
+                return None
+            return payload['tasks']
+        if event['kind'] in ('planned', 'integrated', 'retry', 'interrupted', 'resumed', 'revision_requested'):
             break
     return None

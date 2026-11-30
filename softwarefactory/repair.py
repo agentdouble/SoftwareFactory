@@ -5,8 +5,9 @@ from .storage import FactoryError
 
 
 class RepairNeeded(FactoryError):
-    def __init__(self, tasks, reason):
+    def __init__(self, tasks, reason, *, replan=False):
         self.tasks = tasks
+        self.replan = bool(replan)
         super().__init__(reason)
 
 
@@ -16,10 +17,16 @@ def request_repair(error, plan, diagnose):
             raise error
         if all(r['state'] == 'failed' and r['owner'] for r in error.failures):
             raise RepairNeeded(sorted({r['owner'] for r in error.failures}), str(error))
-    prompt = ('Diagnose the verification failure in this checkout. Inspect the code, plan and failure. '
-              'Return only the task IDs whose allowed files need repair. For an environmental or '
-              'untestable failure, return no tasks and explain the blocker. Do not edit files.\n'
-              + json.dumps(plan, ensure_ascii=False) + '\n' + str(error))
+    prompt = (
+        'Diagnose the verification failure in this checkout. Inspect the code, plan and failure. '
+        'Choose targeted task repair (replan: false, non-empty tasks) ONLY when fixing the failure or review finding '
+        'fits strictly inside the existing allowed files of those tasks. '
+        'Choose replan: true (tasks: []) when fixing the failure or review finding requires editing files outside '
+        'the existing tasks\' allowed files (or modifying acceptance criteria / frozen proofs). '
+        'For an environmental or untestable blocker, return replan: false with tasks: [] and explain the blocker. '
+        'Do not edit files.\n'
+        + json.dumps(plan, ensure_ascii=False) + '\n' + str(error)
+    )
     try:
         decision = diagnose(prompt)
     except (FactoryError, ValueError, OSError) as exc:
@@ -27,10 +34,15 @@ def request_repair(error, plan, diagnose):
     known = {task['id'] for task in plan['tasks']}
     if not isinstance(decision, dict) or not isinstance(decision.get('tasks'), list):
         raise RepairNeeded([], f'{error}\nDiagnostic invalide')
+    replan = decision.get('replan', False)
+    if not isinstance(replan, bool):
+        raise RepairNeeded([], f'{error}\nDiagnostic de correction invalide')
     tasks = decision['tasks']
     reason = decision.get('reason')
     if not isinstance(reason, str) or not reason.strip() or not all(isinstance(t, str) and t in known for t in tasks):
         raise RepairNeeded([], f'{error}\nDiagnostic de correction invalide')
+    if replan:
+        raise RepairNeeded([], f'{error}\n{reason}', replan=True)
     raise RepairNeeded(sorted(set(tasks)), f'{error}\n{reason}')
 
 

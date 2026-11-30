@@ -126,7 +126,7 @@ class Agy(CommandAgent):
             deny.append('write_file(*)')
         if role in READONLY_EXEC_DENIED_ROLES:
             deny.extend(COORDINATOR_DENIED_COMMANDS)
-        elif role == 'coordinator-repair':
+        elif role in ('coordinator-repair', 'reviewer-repair'):
             deny.append('command(*)')
         if images:
             folder = (output / 'evidence').resolve()

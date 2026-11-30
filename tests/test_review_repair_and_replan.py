@@ -1,0 +1,517 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from softwarefactory import Factory, FactoryError, providers
+from softwarefactory.agents import DIAGNOSIS, REVIEW, SCHEMAS, ReviewFormatError, verdict
+from softwarefactory.agy import Agy
+from softwarefactory.events import event_message
+from softwarefactory.process import execute, git
+from softwarefactory.proofs import retry_owners
+from softwarefactory.repair import RepairNeeded, request_repair
+
+
+def _direct_sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None):
+    execute(list(check), checkout, log, deadline, lock_fd)
+
+
+def _init_repo(path: Path, files: dict[str, str]):
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, 'init', '-b', 'dev')
+    git(path, 'config', 'user.name', 'Test')
+    git(path, 'config', 'user.email', 'test@example.invalid')
+    for rel, content in files.items():
+        target = path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding='utf-8')
+    git(path, 'add', '-A')
+    git(path, 'commit', '-m', 'base')
+    return path.resolve()
+
+
+class ReviewRepairAndReplanTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = _init_repo(
+            self.root / 'repo',
+            {
+                'files.txt': 'unsafe\n',
+                'dossier.txt': 'unsafe\n',
+            },
+        )
+
+    def test_verdict_distinguishes_review_format_error_from_blocking_failure(self):
+        criteria = ['Critère A', 'Critère B']
+        # Missing criterion -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict({'results': [{'criterion': 'Critère A', 'passed': True, 'evidence': 'ok'}], 'findings': []}, criteria)
+        self.assertIn('revue incomplète', str(ctx.exception))
+
+        # Unknown / duplicate criterion -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Critère A', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'Critère A', 'passed': True, 'evidence': 'dup'},
+                    ],
+                    'findings': [],
+                },
+                criteria,
+            )
+        self.assertIn('critère unique', str(ctx.exception))
+
+        # Missing evidence -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Critère A', 'passed': True, 'evidence': '   '},
+                        {'criterion': 'Critère B', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                criteria,
+            )
+        self.assertIn('preuve de revue manquante', str(ctx.exception))
+
+        # Invalid findings schema -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError):
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Critère A', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'Critère B', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [{'severity': 'bogus', 'category': 'logic', 'title': 'x', 'detail': 'y'}],
+                },
+                criteria,
+            )
+
+        # Failed criterion -> plain FactoryError (NOT ReviewFormatError)
+        with self.assertRaises(FactoryError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Critère A', 'passed': False, 'evidence': 'manquant'},
+                        {'criterion': 'Critère B', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                criteria,
+            )
+        self.assertNotIsInstance(ctx.exception, ReviewFormatError)
+        self.assertIn('revue en échec', str(ctx.exception))
+
+        # Blocking finding -> plain FactoryError (NOT ReviewFormatError)
+        with self.assertRaises(FactoryError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Critère A', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'Critère B', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [{
+                        'severity': 'high',
+                        'category': 'security',
+                        'file': 'dossier.txt',
+                        'title': 'Symlink escape',
+                        'detail': 'os.ReadFile follows symlink',
+                        'reproduction': 'ln -s /etc/passwd dossier.txt',
+                    }],
+                },
+                criteria,
+            )
+        self.assertNotIsInstance(ctx.exception, ReviewFormatError)
+        self.assertIn('revue en échec', str(ctx.exception))
+
+    def test_reviewer_repair_schema_provider_routing_and_agy_permissions(self):
+        self.assertIs(REVIEW, SCHEMAS['reviewer-repair'])
+        self.assertEqual({'type': 'boolean'}, DIAGNOSIS['properties']['replan'])
+        self.assertIn('replan', DIAGNOSIS['required'])
+        self.assertEqual('reviewer', providers.role_group('reviewer-repair'))
+        self.assertEqual('low', providers.LIGHT_ROLE_EFFORTS['reviewer-repair'])
+
+        profile = {
+            'provider': 'agy',
+            'effort': 'high',
+            'model': 'gemini-4-neon-high',
+            'roles': {
+                'coordinator': {'provider': 'agy', 'effort': 'high', 'model': 'gemini-4-neon-high'},
+                'worker': {'provider': 'agy', 'effort': 'high', 'model': 'gemini-4-neon-medium'},
+                'reviewer': {'provider': 'agy', 'effort': 'high', 'model': 'gemini-4-carbon-high'},
+            },
+        }
+        cfg = providers.for_role(profile, 'reviewer-repair', effort_override=providers.LIGHT_ROLE_EFFORTS['reviewer-repair'])
+        self.assertEqual({'provider': 'agy', 'effort': 'low', 'model': 'gemini-4-carbon-low'}, cfg)
+
+        def fake_agy(command, cwd, log, *args, **kwargs):
+            log.write_text(json.dumps({
+                'event': 'result',
+                'result': {'status': 'SUCCESS', 'structured_output': {'results': [], 'findings': []}},
+            }) + '\n')
+
+        with patch('softwarefactory.agy.execute', side_effect=fake_agy) as call:
+            Agy('low').invoke('reviewer-repair', 'fix review', self.repo, self.root / 'rev-fix', None, 1, None)
+        cmd = call.call_args.args[0]
+        settings = json.loads(cmd[cmd.index('--settings') + 1])
+        self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertIn('write_file(*)', settings['permissions']['deny'])
+        self.assertIn('--json-schema', cmd)
+
+    def test_request_repair_supports_replan_and_keeps_backwards_compatibility(self):
+        plan = {
+            'criteria': ['c1'],
+            'tasks': [{'id': 'symlinks', 'instructions': 'fix', 'files': ['files.txt'], 'depends_on': []}],
+        }
+        seen_prompts = []
+
+        # replan: true -> RepairNeeded([], ..., replan=True)
+        with self.assertRaises(RepairNeeded) as ctx:
+            request_repair(
+                FactoryError('revue en échec: dossier.txt'),
+                plan,
+                lambda p: (seen_prompts.append(p) or {'tasks': [], 'replan': True, 'reason': 'dossier.txt hors périmètre'}),
+            )
+        self.assertTrue(ctx.exception.replan)
+        self.assertEqual([], ctx.exception.tasks)
+        self.assertIn('dossier.txt hors périmètre', str(ctx.exception))
+        self.assertIn('replan: true', seen_prompts[0])
+        self.assertIn('replan: false', seen_prompts[0])
+
+        # replan omitted -> backwards compatible default False
+        with self.assertRaises(RepairNeeded) as ctx:
+            request_repair(
+                FactoryError('boom'),
+                plan,
+                lambda p: {'tasks': ['symlinks'], 'reason': 'Corriger files.txt'},
+            )
+        self.assertFalse(ctx.exception.replan)
+        self.assertEqual(['symlinks'], ctx.exception.tasks)
+
+        # replan: false with empty tasks -> blocker
+        with self.assertRaises(RepairNeeded) as ctx:
+            request_repair(
+                FactoryError('env missing'),
+                plan,
+                lambda p: {'tasks': [], 'replan': False, 'reason': 'Environnement indisponible'},
+            )
+        self.assertFalse(ctx.exception.replan)
+        self.assertEqual([], ctx.exception.tasks)
+
+        # invalid non-bool replan -> invalid diagnosis, replan=False
+        with self.assertRaises(RepairNeeded) as ctx:
+            request_repair(
+                FactoryError('boom'),
+                plan,
+                lambda p: {'tasks': [], 'replan': 'yes', 'reason': 'Bad type'},
+            )
+        self.assertFalse(ctx.exception.replan)
+        self.assertEqual([], ctx.exception.tasks)
+        self.assertIn('invalide', str(ctx.exception))
+
+        # retry_owners ignores replan repair events and stops at planned
+        self.assertIsNone(retry_owners([{'kind': 'repair', 'detail': json.dumps({'tasks': [], 'replan': True})}]))
+        self.assertIsNone(retry_owners([
+            {'kind': 'repair', 'detail': json.dumps({'tasks': ['symlinks']})},
+            {'kind': 'planned', 'detail': 'symlinks'},
+        ]))
+        self.assertEqual(['symlinks'], retry_owners([{'kind': 'repair', 'detail': json.dumps({'tasks': ['symlinks']})}]))
+        self.assertEqual(
+            'Correction · replanification',
+            event_message({'kind': 'repair', 'detail': json.dumps({'tasks': [], 'replan': True})}),
+        )
+
+    def test_review_format_error_triggers_reviewer_repair_and_succeeds(self):
+        class RepairableReviewTeam:
+            def __init__(self):
+                self.roles = []
+                self.repair_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': ['files.txt est sécurisé', 'dossier.txt est intact'],
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    # Drops second criterion AND has invalid finding -> triggers reviewer-repair
+                    return {
+                        'results': [{'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'}],
+                        'findings': [{'severity': 'not-a-severity', 'category': 'logic', 'title': 'x', 'detail': 'y'}],
+                    }
+                if role == 'reviewer-repair':
+                    self.repair_prompt = prompt
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'files.txt vaut safe'},
+                            {'criterion': 'dossier.txt est intact', 'passed': True, 'evidence': 'dossier.txt non altéré'},
+                        ],
+                        'findings': [{
+                            'severity': 'low',
+                            'category': 'missing-test',
+                            'file': 'files.txt',
+                            'title': 'Ajouter un test unitaire dédié',
+                            'detail': 'Un test unitaire supplémentaire serait utile',
+                            'reproduction': '',
+                        }],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = RepairableReviewTeam()
+        factory = Factory(self.root / 'state-rev-ok', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-repair-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(1, result['attempt'])
+        self.assertEqual(['coordinator', 'worker', 'reviewer', 'reviewer-repair'], team.roles)
+        self.assertNotIn('diagnostician', team.roles)
+        self.assertIn('revue incomplète', team.repair_prompt)
+        self.assertIn('Do NOT re-explore the repository or run shell commands', team.repair_prompt)
+        self.assertIn('dossier.txt est intact', team.repair_prompt)
+        kinds = [e['kind'] for e in result['events']]
+        self.assertIn('review_validation_failed', kinds)
+        self.assertIn('review_repaired', kinds)
+        self.assertEqual(1, len(result['review_findings']))
+        self.assertEqual('low', result['review_findings'][0]['findings'][0]['severity'])
+
+    def test_review_format_error_falling_back_to_verify_resume_never_calls_diagnostician(self):
+        class BrokenRepairThenValidTeam:
+            def __init__(self):
+                self.roles = []
+                self.reviews = 0
+                self.workers = 0
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': ['files.txt est sécurisé', 'aucune régression'],
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    self.workers += 1
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    self.reviews += 1
+                    if self.reviews == 1:
+                        # Paraphrased criterion -> ReviewFormatError('résultat de revue sans critère unique')
+                        return {
+                            'results': [
+                                {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                                {'criterion': 'critère paraphrasé', 'passed': True, 'evidence': 'ok'},
+                            ],
+                            'findings': [],
+                        }
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'files.txt=safe'},
+                            {'criterion': 'aucune régression', 'passed': True, 'evidence': 'checks verts'},
+                        ],
+                        'findings': [],
+                    }
+                if role == 'reviewer-repair':
+                    # Still returns invalid criterion -> must NOT call diagnostician, must transition to verify_resume
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'toujours faux', 'passed': True, 'evidence': 'ok'},
+                        ],
+                        'findings': [],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = BrokenRepairThenValidTeam()
+        factory = Factory(self.root / 'state-rev-fallback', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-fallback-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, result['attempt'])
+        self.assertEqual(1, team.workers)  # Attempt 2 ran in verify_resume and skipped workers!
+        self.assertEqual(2, team.reviews)
+        self.assertEqual(['coordinator', 'worker', 'reviewer', 'reviewer-repair', 'reviewer'], team.roles)
+        self.assertNotIn('diagnostician', team.roles)
+        kinds = [e['kind'] for e in result['events']]
+        self.assertIn('review_validation_failed', kinds)
+        self.assertNotIn('review_repaired', kinds)
+        self.assertNotIn('repair', kinds)
+        self.assertIn('retry', kinds)
+
+    def test_diagnostician_replan_resets_plan_and_expands_file_scope_on_candidate(self):
+        class ReplanOnFindingTeam:
+            def __init__(self):
+                self.roles = []
+                self.coordinator_prompts = []
+                self.coordinator_checkouts = []
+                self.worker_runs = []
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    self.coordinator_prompts.append(prompt)
+                    self.coordinator_checkouts.append((cwd / 'files.txt').read_text(encoding='utf-8').strip())
+                    if len(self.coordinator_prompts) == 1:
+                        return {
+                            'question': '',
+                            'criteria': ['Confinement anti-symlink actif'],
+                            'tasks': [{
+                                'id': 'symlinks',
+                                'instructions': 'Sécuriser files.txt',
+                                'files': ['files.txt'],
+                                'depends_on': [],
+                                'visual': False,
+                                'hints': ['files.txt:1'],
+                            }],
+                            'proofs': [],
+                            'recreated_journeys': [],
+                            'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                        }
+                    # Replanned with expanded file scope including dossier.txt, reusing task ID 'symlinks'
+                    return {
+                        'question': '',
+                        'criteria': ['Confinement anti-symlink actif sur files.txt et dossier.txt'],
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser dossier.txt en conservant files.txt',
+                            'files': ['files.txt', 'dossier.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['dossier.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[
+                            sys.executable, '-c',
+                            "assert open('files.txt').read().strip() == 'safe' and open('dossier.txt').read().strip() == 'safe'",
+                        ]],
+                    }
+                if role == 'worker':
+                    files_before = (cwd / 'files.txt').read_text(encoding='utf-8').strip()
+                    self.worker_runs.append((output.name, files_before))
+                    if len(self.worker_runs) == 1:
+                        (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    else:
+                        (cwd / 'dossier.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    if (cwd / 'dossier.txt').read_text(encoding='utf-8').strip() != 'safe':
+                        # Also exercise reviewer-repair + blocking finding in the same pipeline!
+                        return {
+                            'results': [],
+                            'findings': [{
+                                'severity': 'high',
+                                'category': 'security',
+                                'file': 'dossier.txt',
+                                'title': 'dossier.txt suit encore les liens symboliques',
+                                'detail': 'dossier.txt est hors périmètre de la tâche symlinks et reste vulnérable',
+                                'reproduction': 'ln -s /etc/passwd dossier.txt',
+                            }],
+                        }
+                    return {
+                        'results': [{
+                            'criterion': 'Confinement anti-symlink actif sur files.txt et dossier.txt',
+                            'passed': True,
+                            'evidence': 'files.txt et dossier.txt valent safe',
+                        }],
+                        'findings': [],
+                    }
+                if role == 'reviewer-repair':
+                    return {
+                        'results': [{
+                            'criterion': 'Confinement anti-symlink actif',
+                            'passed': True,
+                            'evidence': 'files.txt vaut safe',
+                        }],
+                        'findings': [{
+                            'severity': 'high',
+                            'category': 'security',
+                            'file': 'dossier.txt',
+                            'title': 'dossier.txt suit encore les liens symboliques',
+                            'detail': 'dossier.txt est hors périmètre de la tâche symlinks et reste vulnérable',
+                            'reproduction': 'ln -s /etc/passwd dossier.txt',
+                        }],
+                    }
+                if role == 'diagnostician':
+                    return {
+                        'tasks': [],
+                        'replan': True,
+                        'reason': 'Corriger dossier.txt exige d’étendre la liste des fichiers autorisés.',
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = ReplanOnFindingTeam()
+        factory = Factory(self.root / 'state-replan', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Bloquer les liens symboliques', 'replan-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, result['attempt'])
+        self.assertEqual(
+            ['coordinator', 'worker', 'reviewer', 'reviewer-repair', 'diagnostician', 'coordinator', 'worker', 'reviewer'],
+            team.roles,
+        )
+        # Attempt 2 coordinator saw candidate checkout (files.txt already 'safe') and existing_task_ids
+        self.assertEqual(['unsafe', 'safe'], team.coordinator_checkouts)
+        second_coord_prompt = team.coordinator_prompts[1]
+        self.assertIn('existing_task_ids', second_coord_prompt)
+        self.assertIn('latest candidate commit', second_coord_prompt)
+        self.assertIn('dossier.txt', second_coord_prompt)
+        context = json.loads(second_coord_prompt.split('Request context:\n', 1)[1])
+        self.assertEqual(['symlinks'], context['existing_task_ids'])
+        self.assertEqual([], context['revisions'])
+
+        # Attempt 2 worker ran on top of attempt 1's candidate commit and preserved files.txt='safe'
+        self.assertEqual([('worker-symlinks', 'unsafe'), ('worker-symlinks', 'safe')], team.worker_runs)
+        bare = self.root / 'state-replan' / 'runs' / job / 'objects.git'
+        self.assertEqual('safe', git(bare, 'show', f"{result['candidate']}:files.txt"))
+        self.assertEqual('safe', git(bare, 'show', f"{result['candidate']}:dossier.txt"))
+
+        # Repair event recorded replan=True and review_findings was not duplicated by reviewer-repair
+        repair_events = [json.loads(e['detail']) for e in result['events'] if e['kind'] == 'repair']
+        self.assertEqual([{'tasks': [], 'replan': True}], repair_events)
+        self.assertEqual(1, len(result['review_findings']))
+        self.assertIn('review_repaired', [e['kind'] for e in result['events']])
+
+
+if __name__ == '__main__':
+    unittest.main()

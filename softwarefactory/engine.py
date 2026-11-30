@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, sandbox_env, usage, web_health
-from .agents import WRITE_ROLES, Agent, validate_findings, validate_plan, verdict
+from .agents import WRITE_ROLES, Agent, ReviewFormatError, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
@@ -320,7 +320,12 @@ class Factory:
                 except RecoveryError as exc:
                     self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except RepairNeeded as exc:
-                    if exc.tasks:
+                    if exc.replan:
+                        self.store.record(
+                            job, 'repair', json.dumps({'tasks': [], 'replan': True}),
+                            state='retry', plan=None, feedback=str(exc),
+                        )
+                    elif exc.tasks:
                         self.store.record(job, 'repair', json.dumps({'tasks': exc.tasks}), state='retry', feedback=str(exc))
                     else:
                         self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
@@ -511,6 +516,15 @@ class Factory:
                     'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
                     '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
                     'Update criteria, tasks, checks and any proofs so they satisfy both the original request and every revision in revisions. '
+                    'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
+                )
+            elif job['candidate']:
+                revision_instructions = (
+                    ' You are replanning on top of an existing candidate after a verification or review failure reported in feedback. '
+                    'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
+                    '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
+                    'Update criteria, tasks (expanding allowed files or adding tasks as needed to fix the reported failure/findings), '
+                    'checks and any proofs so they satisfy the original request and resolve every reported failure. '
                     'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
                 )
             proof_version = profile.get('proof_version', 0)
@@ -753,17 +767,14 @@ class Factory:
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
-        if isinstance(review, dict) and isinstance(review.get('findings'), list) and review['findings']:
-            try:
-                parsed_findings = validate_findings(review['findings'])
-            except FactoryError:
-                parsed_findings = []
-            if parsed_findings:
-                self.store.record(key, 'review_findings',
-                                  json.dumps(dict(sha=sha, findings=parsed_findings), ensure_ascii=False))
-                bugs.record_caught_findings(self.store, job, sha, 'review', parsed_findings)
+        findings_recorded = self._record_review_findings(key, job, sha, review)
         try:
-            verdict(review, plan['criteria'])
+            self._finalize_review_with_repair(
+                key, review, plan['criteria'], profile, job, sha, review_tree, folder, deadline, lock_fd,
+                findings_recorded=findings_recorded,
+            )
+        except ReviewFormatError:
+            raise
         except FactoryError as exc:
             self._repair(exc, plan, job, review_tree, folder, deadline, lock_fd)
         self.store.record(key, 'verified', sha, state='verified', feedback='')
@@ -851,6 +862,64 @@ class Factory:
             finalized = self._validate_and_finalize_plan(repaired, profile, memory, job, bare, folder, deadline, lock_fd)
             self.store.record(key, 'plan_repaired', str(exc))
             return finalized
+
+    def _record_review_findings(self, key, job, sha, review):
+        if isinstance(review, dict) and isinstance(review.get('findings'), list) and review['findings']:
+            try:
+                parsed_findings = validate_findings(review['findings'])
+            except FactoryError:
+                parsed_findings = []
+            if parsed_findings:
+                self.store.record(key, 'review_findings',
+                                  json.dumps(dict(sha=sha, findings=parsed_findings), ensure_ascii=False))
+                bugs.record_caught_findings(self.store, job, sha, 'review', parsed_findings)
+                return True
+        return False
+
+    def _finalize_review_with_repair(
+        self, key, review, criteria, profile, job, sha, review_tree, folder, deadline, lock_fd, *, findings_recorded=False
+    ):
+        try:
+            return verdict(review, criteria)
+        except ReviewFormatError as exc:
+            self.store.record(key, 'review_validation_failed', str(exc))
+            repair_prompt = (
+                'Your previous SoftwareFactory JSON review failed controller format validation. '
+                'Do NOT re-explore the repository or run shell commands. '
+                'Fix ONLY the JSON structure/validation error below using the draft review and return a valid REVIEW JSON immediately. '
+                'Return in results EXACTLY one entry per exact criterion string listed in Expected criteria '
+                '(copy each criterion string verbatim without paraphrasing, omitting, or duplicating any criterion), '
+                'with a boolean passed and a non-empty evidence string. '
+                'Preserve every concrete finding from the draft in findings (or [] if none), ensuring each finding conforms '
+                'to the required schema.\n'
+                f'Validation error: {exc}\n'
+                f'Expected criteria ({len(criteria)}): {json.dumps(criteria, ensure_ascii=False)}\n'
+                'Draft review:\n' + json.dumps(review, ensure_ascii=False)
+            )
+            try:
+                repaired = self._invoke(
+                    key, 'reviewer-repair', '', repair_prompt, review_tree, folder / 'reviewer-repair',
+                    deadline, lock_fd, profile['model'], effort_override=providers.LIGHT_ROLE_EFFORTS['reviewer-repair'],
+                )
+            except (FactoryError, ValueError, OSError):
+                raise exc from None
+            if not isinstance(repaired, dict) or repaired == review:
+                raise exc from None
+            try:
+                findings = verdict(repaired, criteria)
+            except ReviewFormatError:
+                raise
+            except FactoryError:
+                (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': repaired}, ensure_ascii=False, indent=2))
+                self.store.record(key, 'review_repaired', str(exc))
+                if not findings_recorded:
+                    self._record_review_findings(key, job, sha, repaired)
+                raise
+            (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': repaired}, ensure_ascii=False, indent=2))
+            self.store.record(key, 'review_repaired', str(exc))
+            if not findings_recorded:
+                self._record_review_findings(key, job, sha, repaired)
+            return findings
 
     def _repair(self, error, plan, job, checkout, folder, deadline, lock_fd):
         if not plan.get('proofs') and job['profile'].get('proof_version', 0) < 2:
