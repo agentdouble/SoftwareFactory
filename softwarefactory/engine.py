@@ -25,6 +25,21 @@ from .task_tree import RecoveryError, restore_worker
 from .time_budget import can_resume_timeout, deadline_for, legacy_default
 
 
+_COMPACT_REGRESSION_FIELDS = ('id', 'criterion', 'stage', 'state', 'expected', 'observed', 'recreated')
+
+
+def _reviewer_proof_rows(measured):
+    rows = []
+    for row in measured:
+        if row.get('stage') == 'regression' and not row.get('recreated'):
+            compact = {field: row.get(field) for field in _COMPACT_REGRESSION_FIELDS}
+            compact['recreated'] = False
+            rows.append(compact)
+        else:
+            rows.append(dict(row))
+    return rows
+
+
 class Factory:
     def __init__(self, home=None, agent: Agent | None = None):
         self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
@@ -699,9 +714,10 @@ class Factory:
                 f' A prior review already inspected {previous_reviewed_sha[:8]}; check `git diff {previous_reviewed_sha}..{sha}` '
                 'first to verify the targeted fix and check for regressions before re-reading unchanged hunks.'
             )
+        reviewer_measured = _reviewer_proof_rows(measured)
         if providers.for_role(profile, 'reviewer')['provider'] in providers.AGY_PROVIDERS and self.agent is None:
-            patch, measured = agy.review_evidence(
-                folder / 'reviewer', bare, job['base'], sha, measured, previous_sha=previous_reviewed_sha
+            patch, reviewer_measured = agy.review_evidence(
+                folder / 'reviewer', bare, job['base'], sha, reviewer_measured, previous_sha=previous_reviewed_sha
             )
             inc_patch = patch.parent / 'incremental.patch'
             if inc_patch.is_file():
@@ -754,16 +770,17 @@ class Factory:
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             + design_review_instructions +
             'Inspect the frozen proof commands ONLY for current-job candidate proofs (stage == "candidate") and '
-            'historical regression journeys recreated in this job (id in recreated_journey_ids). For those proofs, '
+            'historical regression journeys recreated in this job (recreated=true / id in recreated_journey_ids). For those proofs, '
             'reject hardcoded observations, masked setup failures, missing regression reproductions and probes that '
             'ignore the real entry point of the requested behavior, and check that each documented journey step is '
             'exercised by its command. '
-            'For recreated journeys (id in recreated_journey_ids), compare the new commands to the original steps '
+            'For recreated journeys (recreated=true / id in recreated_journey_ids), compare the new commands to the original steps '
             'and expected observations in project_memory and reject any weakening of a historical scenario in your verdict. '
             'Do NOT fail criteria, emit blocking (critical/high) findings, or audit probe implementation quality for '
             'unchanged pre-existing historical regression journeys (stage == "regression" with id NOT in '
-            'recreated_journey_ids) that passed on the candidate — the controller freezes them verbatim from '
-            'project_memory and forbids this job from modifying them. '
+            'recreated_journey_ids and recreated=false) that passed on the candidate — they are immutable '
+            'project_memory journeys verified on prior jobs; the controller freezes them verbatim from '
+            'project_memory and forbids this job from modifying them (status-only entries without command/log). '
             'Inspect the tests and their output. Reject vacuous checks, skipped coverage or zero collected tests '
             '(including any check marked warning=zero_tests_detected) when they leave the requested behavior unverified. '
             'ALSO act as an adversarial bug hunter: actively hunt real bugs OUTSIDE the stated criteria that are '
@@ -778,7 +795,7 @@ class Factory:
             'fully addressed and covered; fail a criterion or add a high finding if any revision is missing. '
             'If user_notes is non-empty, you MUST also verify that every user precision in user_notes is honored. '
             'Do not change files. Executed checks and output: '
-            + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + reviewer_context)
+            + json.dumps(reports + reviewer_measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + reviewer_context)
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))

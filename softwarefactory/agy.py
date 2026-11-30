@@ -64,8 +64,12 @@ def review_evidence(output, bare, base, candidate, proofs, *, previous_sha=None)
             (folder / 'incremental.patch').write_text(inc, encoding='utf-8')
     rows = []
     for index, row in enumerate(proofs):
+        source_log = row.get('log')
+        if not source_log:
+            rows.append(dict(row))
+            continue
         log = folder / f'proof-{index + 1}.log'
-        shutil.copyfile(row['log'], log)
+        shutil.copyfile(source_log, log)
         rows.append(dict(row, log=str(log)))
     return patch, rows
 

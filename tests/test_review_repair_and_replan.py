@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError, providers
 from softwarefactory.agents import DIAGNOSIS, REVIEW, SCHEMAS, ReviewFormatError, verdict
-from softwarefactory.agy import Agy
+from softwarefactory.agy import Agy, review_evidence
+from softwarefactory.engine import _reviewer_proof_rows
 from softwarefactory.events import event_message
 from softwarefactory.process import execute, git
 from softwarefactory.proofs import retry_owners
@@ -745,6 +746,94 @@ class ReviewRepairAndReplanTest(unittest.TestCase):
             ['files.txt est sécurisé', 'dossier.txt est intact'],
             [r['criterion'] for r in persisted['review']['results']],
         )
+
+    def test_review_evidence_handles_compact_unchanged_regression_rows_without_log(self):
+        base = git(self.repo, 'rev-parse', 'HEAD')
+        (self.repo / 'files.txt').write_text('safe\n', encoding='utf-8')
+        git(self.repo, 'add', 'files.txt')
+        git(self.repo, 'commit', '-m', 'secure files')
+        head = git(self.repo, 'rev-parse', 'HEAD')
+
+        cand_log = self.root / 'cand.log'
+        cand_log.write_text('SFACTORY_OBSERVED safe\n', encoding='utf-8')
+        unchanged_log = self.root / 'unchanged.log'
+        unchanged_log.write_text('SFACTORY_OBSERVED ok\n', encoding='utf-8')
+        recreated_log = self.root / 'recreated.log'
+        recreated_log.write_text('SFACTORY_OBSERVED recreated-ok\n', encoding='utf-8')
+
+        measured = [
+            {
+                'id': 'cand-1',
+                'criterion': 'Critère candidat',
+                'owner': 'symlinks',
+                'command': ['python3', '-c', "print('SFACTORY_OBSERVED safe')"],
+                'steps': ['Exécuter le candidat'],
+                'stage': 'candidate',
+                'sha': head,
+                'expected': 'safe',
+                'observed': 'safe',
+                'state': 'passed',
+                'detail': '',
+                'log': str(cand_log),
+                'pins': {},
+            },
+            {
+                'id': 'journey-unchanged',
+                'criterion': 'Parcours historique inchangé',
+                'owner': '',
+                'command': ['python3', '-c', "print('SFACTORY_OBSERVED ok')"],
+                'steps': ['Étape historique'],
+                'stage': 'regression',
+                'sha': head,
+                'expected': 'ok',
+                'observed': 'ok',
+                'state': 'passed',
+                'detail': '',
+                'log': str(unchanged_log),
+                'pins': {},
+                'recreated': False,
+            },
+            {
+                'id': 'journey-recreated',
+                'criterion': 'Parcours historique recréé',
+                'owner': '',
+                'command': ['python3', '-c', "print('SFACTORY_OBSERVED recreated-ok')"],
+                'steps': ['Étape recréée'],
+                'stage': 'regression',
+                'sha': head,
+                'expected': 'recreated-ok',
+                'observed': 'recreated-ok',
+                'state': 'passed',
+                'detail': '',
+                'log': str(recreated_log),
+                'pins': {},
+                'recreated': True,
+            },
+        ]
+
+        reviewer_measured = _reviewer_proof_rows(measured)
+        self.assertEqual(3, len(reviewer_measured))
+        self.assertEqual(
+            {'id', 'criterion', 'stage', 'state', 'expected', 'observed', 'recreated'},
+            set(reviewer_measured[1]),
+        )
+        self.assertIs(False, reviewer_measured[1]['recreated'])
+        self.assertIn('command', reviewer_measured[0])
+        self.assertIn('log', reviewer_measured[0])
+        self.assertIn('command', reviewer_measured[2])
+        self.assertIn('log', reviewer_measured[2])
+        self.assertIs(True, reviewer_measured[2]['recreated'])
+
+        patch_path, evidence_rows = review_evidence(self.root / 'reviewer-ev', self.repo, base, head, reviewer_measured)
+        self.assertIn('+safe', patch_path.read_text(encoding='utf-8'))
+        self.assertEqual(3, len(evidence_rows))
+        self.assertEqual(cand_log.read_bytes(), Path(evidence_rows[0]['log']).read_bytes())
+        self.assertEqual(reviewer_measured[1], evidence_rows[1])
+        self.assertNotIn('log', evidence_rows[1])
+        self.assertFalse((patch_path.parent / 'proof-2.log').exists())
+        self.assertEqual(recreated_log.read_bytes(), Path(evidence_rows[2]['log']).read_bytes())
+        self.assertIs(True, evidence_rows[2]['recreated'])
+        self.assertEqual(measured[2]['command'], evidence_rows[2]['command'])
 
 
 if __name__ == '__main__':

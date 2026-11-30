@@ -175,8 +175,16 @@ class ProjectMemoryTest(unittest.TestCase):
         self.assertTrue(any(p['stage'] == 'memory-recreation' and p['state'] == 'failed'
                             for p in result['proofs']))
 
+    @staticmethod
+    def _reviewer_executed_rows(prompt):
+        marker = 'Executed checks and output: '
+        after = prompt.split(marker, 1)[1]
+        return json.loads(after.split('\nCriteria: ', 1)[0])
+
     def test_reviewer_context_tracks_recreated_journey_ids_and_scopes_historical_regression_audit(self):
         self.integrate()
+        compact_keys = {'id', 'criterion', 'stage', 'state', 'expected', 'observed', 'recreated'}
+
         unchanged_team = LabelTeam()
         unchanged = self.run_next(unchanged_team, 'unchanged-regressions')
         self.assertEqual('verified', unchanged['state'], unchanged['feedback'])
@@ -186,10 +194,30 @@ class ProjectMemoryTest(unittest.TestCase):
         self.assertEqual([], unchanged_ctx['recreated_journey_ids'])
         self.assertIn('stage == "candidate"', unchanged_prompt)
         self.assertIn('id in recreated_journey_ids', unchanged_prompt)
+        self.assertIn('recreated=true', unchanged_prompt)
+        self.assertIn('recreated=false', unchanged_prompt)
         self.assertIn('Do NOT fail criteria, emit blocking (critical/high) findings', unchanged_prompt)
         self.assertIn('stage == "regression" with id NOT in recreated_journey_ids', unchanged_prompt)
         self.assertIn('freezes them verbatim from project_memory and forbids this job from modifying them', unchanged_prompt)
         self.assertIn('introduced or exposed by the current candidate diff (base..sha)', unchanged_prompt)
+
+        unchanged_rows = self._reviewer_executed_rows(unchanged_prompt)
+        candidate_rows = [r for r in unchanged_rows if r.get('stage') == 'candidate']
+        regression_rows = [r for r in unchanged_rows if r.get('stage') == 'regression']
+        self.assertEqual(1, len(candidate_rows))
+        self.assertIn('command', candidate_rows[0])
+        self.assertIn('log', candidate_rows[0])
+        self.assertIn('steps', candidate_rows[0])
+        self.assertEqual(2, len(regression_rows))
+        for row in regression_rows:
+            self.assertEqual(compact_keys, set(row))
+            self.assertIs(False, row['recreated'])
+            self.assertNotIn('command', row)
+            self.assertNotIn('steps', row)
+            self.assertNotIn('log', row)
+        stored_unchanged_regs = [p for p in unchanged['proofs'] if p['stage'] == 'regression']
+        self.assertEqual(2, len(stored_unchanged_regs))
+        self.assertTrue(all(p['recreated'] is False for p in stored_unchanged_regs))
 
         git(self.repo, 'mv', 'probe.py', 'new_probe.py')
         (self.repo / 'probe.py').write_text("print('SFACTORY_OBSERVED compact')\n")
@@ -203,9 +231,27 @@ class ProjectMemoryTest(unittest.TestCase):
         for review_prompt in recreated_team.reviewer_prompts:
             recreated_ctx = json.loads(review_prompt.splitlines()[-1])
             self.assertEqual([regenerated['id']], recreated_ctx['recreated_journey_ids'])
+            executed_rows = self._reviewer_executed_rows(review_prompt)
+            rec_row, = [r for r in executed_rows if r.get('stage') == 'regression' and r.get('id') == regenerated['id']]
+            self.assertIs(True, rec_row['recreated'])
+            self.assertIn('command', rec_row)
+            self.assertIn('steps', rec_row)
+            self.assertIn('log', rec_row)
+            kept_rows = [r for r in executed_rows if r.get('stage') == 'regression' and r.get('id') != regenerated['id']]
+            self.assertGreaterEqual(len(kept_rows), 1)
+            for kept_row in kept_rows:
+                self.assertEqual(compact_keys, set(kept_row))
+                self.assertIs(False, kept_row['recreated'])
+                self.assertNotIn('command', kept_row)
+                self.assertNotIn('log', kept_row)
 
         later_team = LabelTeam()
         later = self.run_next(later_team, 'after-recreation')
         self.assertEqual('verified', later['state'], later['feedback'])
         later_ctx = json.loads(later_team.reviewer_prompts[-1].splitlines()[-1])
         self.assertEqual([], later_ctx['recreated_journey_ids'])
+        later_reg_rows = [r for r in self._reviewer_executed_rows(later_team.reviewer_prompts[-1]) if r.get('stage') == 'regression']
+        self.assertGreaterEqual(len(later_reg_rows), 2)
+        for row in later_reg_rows:
+            self.assertEqual(compact_keys, set(row))
+            self.assertIs(False, row['recreated'])

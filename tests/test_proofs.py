@@ -8,7 +8,7 @@ from pathlib import Path
 
 from softwarefactory import Factory, FactoryError
 from softwarefactory.process import git
-from softwarefactory.proofs import validate_proofs
+from softwarefactory.proofs import measure, validate_proofs
 
 
 class DensityTeam:
@@ -123,3 +123,39 @@ class CriteriaTest(unittest.TestCase):
         plan['proofs'][0]['test_files'] = ['preferences.py']
         with self.assertRaisesRegex(FactoryError, 'modifiable'):
             validate_proofs(plan)
+
+    def test_measure_sets_recreated_flag_for_regression_stages(self):
+        bare = self.root / 'bare.git'
+        git(self.root, 'clone', '--bare', self.repo, bare)
+        sha = git(bare, 'rev-parse', 'HEAD')
+        base_proof = dict(
+            id='journey-hist',
+            criterion='Observation historique',
+            owner='',
+            expected='ok',
+            baseline=None,
+            steps=['Exécuter le parcours'],
+            test_files=[],
+            command=[sys.executable, '-B', '-c', "print('SFACTORY_OBSERVED ok')"],
+        )
+        with (self.root / 'lock').open('w') as lock:
+            lock_fd = lock.fileno()
+            candidate_row = measure(
+                self.factory.store, self.job, bare, self.root / 'run-cand', 'candidate', sha, base_proof, None, lock_fd
+            )
+            self.assertEqual('passed', candidate_row['state'])
+            self.assertNotIn('recreated', candidate_row)
+
+            for stage in ('regression', 'merge-regression'):
+                unchanged_row = measure(
+                    self.factory.store, self.job, bare, self.root / f'run-{stage}-unchanged', stage, sha, base_proof, None, lock_fd
+                )
+                self.assertEqual('passed', unchanged_row['state'])
+                self.assertIs(False, unchanged_row['recreated'])
+
+                recreated_proof = dict(base_proof, recreated_from=[sys.executable, '-B', '-c', "print('old')"])
+                recreated_row = measure(
+                    self.factory.store, self.job, bare, self.root / f'run-{stage}-recreated', stage, sha, recreated_proof, None, lock_fd
+                )
+                self.assertEqual('passed', recreated_row['state'])
+                self.assertIs(True, recreated_row['recreated'])

@@ -95,6 +95,8 @@ def measure(store, job, bare, folder, stage, sha, proof, deadline, lock_fd):
     row = dict(id=proof['id'], criterion=proof['criterion'], owner=proof['owner'], command=proof['command'],
                steps=proof.get('steps') or [proof['criterion']], stage=stage, sha=sha, expected=expected,
                observed=None, state='inconclusive', detail='', log=str(log), pins={})
+    if stage in ('regression', 'merge-regression'):
+        row['recreated'] = bool(proof.get('recreated_from'))
     try:
         git(bare, 'worktree', 'add', '--detach', checkout, sha)
         job_data = store.job(job)
