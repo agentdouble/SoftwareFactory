@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import kanban, merge_queue, providers, pull_inbox
+from . import kanban, merge_queue, pause, providers, pull_inbox
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
@@ -401,6 +401,8 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     settings = cfg if cfg is not None else policy(store)
     if not settings['enabled']:
         return False
+    if pause.is_paused(store, candidate.get('project')):
+        return False
     if is_running(store):
         return False
     job_id = candidate['job_id']
@@ -425,7 +427,7 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
 
 def find_next_blocked(store, tickets=None, *, now=None):
     cfg = policy(store)
-    if not cfg['enabled'] or is_running(store):
+    if not cfg['enabled'] or is_running(store) or pause.is_all_paused(store):
         return None
     for candidate in blocked_candidates(store, tickets):
         if should_auto_unblock(store, candidate, cfg=cfg, now=now):
@@ -687,7 +689,15 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
     git(bare, 'worktree', 'add', '--detach', str(worktree), sf_head)
 
     try:
-        _write_active(store, {'run_id': run_id, 'job_id': diagnostics['target']['job_id'], 'stage': 'fixing_sf'})
+        _write_active(
+            store,
+            {
+                'run_id': run_id,
+                'job_id': diagnostics['target']['job_id'],
+                'project': diagnostics['target'].get('project', ''),
+                'stage': 'fixing_sf',
+            },
+        )
         fixer_prompt = (
             'You are the SoftwareFactory Unblocker Fixer working inside an isolated Git worktree of SoftwareFactory.\n'
             'A task failed because of a bug in SoftwareFactory itself. Apply a minimal, clean, modular fix '
@@ -740,7 +750,15 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 'error': f"Fichiers hors périmètre autorisé : {', '.join(disallowed)}",
             }
 
-        _write_active(store, {'run_id': run_id, 'job_id': diagnostics['target']['job_id'], 'stage': 'testing_sf'})
+        _write_active(
+            store,
+            {
+                'run_id': run_id,
+                'job_id': diagnostics['target']['job_id'],
+                'project': diagnostics['target'].get('project', ''),
+                'stage': 'testing_sf',
+            },
+        )
         requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
         tests_ok, test_tail = _run_sf_tests(worktree, requested_tests, run_dir / 'sf-tests.log')
         if not tests_ok:
@@ -842,7 +860,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 pass
 
 
-def _resume_target_jobs(factory, job_ids, feedback):
+def _resume_target_jobs(factory, job_ids, feedback, *, ignore_pause=False):
     store = factory.store
     resumed = []
     seen = set()
@@ -854,6 +872,12 @@ def _resume_target_jobs(factory, job_ids, feedback):
         try:
             job_data = store.job(jid)
         except FactoryError:
+            continue
+        if not ignore_pause and pause.is_paused(
+            store,
+            job_data['project'],
+            repo=(job_data.get('profile') or {}).get('repo'),
+        ):
             continue
         if controller_present(store.home, jid):
             continue
@@ -940,7 +964,10 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             raise FactoryError(f"La demande {job_id} n’est pas bloquée (état : {job_data['state']}).")
     else:
         if force:
-            candidate = all_candidates[0] if all_candidates else None
+            candidate = next(
+                (c for c in all_candidates if not pause.is_paused(store, c.get('project'))),
+                None,
+            )
         else:
             candidate = next((c for c in all_candidates if should_auto_unblock(store, c, cfg=cfg)), None)
         if candidate is None:
@@ -949,6 +976,14 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 'summary': 'Aucune tâche bloquée éligible au Débloqueur.',
                 'resumed_jobs': [],
             }
+
+    if not force and pause.is_paused(store, candidate.get('project')):
+        return {
+            'state': 'paused',
+            'job_id': candidate['job_id'],
+            'summary': pause.paused_message(store, candidate.get('project')),
+            'resumed_jobs': [],
+        }
 
     if not force and not should_auto_unblock(store, candidate, cfg=dict(cfg, enabled=True)):
         return {
@@ -975,7 +1010,15 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
         profile = providers.profile_for(store, job_data['profile'])
         deadline = deadline_for(profile)
 
-        _write_active(store, {'run_id': run_id, 'job_id': target_job_id, 'stage': 'diagnosing'})
+        _write_active(
+            store,
+            {
+                'run_id': run_id,
+                'job_id': target_job_id,
+                'project': candidate['project'],
+                'stage': 'diagnosing',
+            },
+        )
         try:
             diagnostics = _collect_diagnostics(store, candidate, all_candidates, resolved_sf_repo)
             inspect_repo = resolved_sf_repo if resolved_sf_repo is not None else Path(profile['repo'])

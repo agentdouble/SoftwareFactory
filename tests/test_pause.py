@@ -1,0 +1,309 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from softwarefactory import (
+    Factory,
+    cli,
+    desk_tasks,
+    ideas,
+    kanban,
+    kanban_launchd,
+    merge_queue,
+    pause,
+    unblocker,
+)
+from softwarefactory.desk_state import Desk
+from softwarefactory.desk_ui import Workspace
+from softwarefactory.storage import FactoryError
+
+
+def _init_repo(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=root, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=root, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=root, check=True)
+    (root / 'README.md').write_text('# Demo\n', encoding='utf-8')
+    subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=root, check=True)
+    subprocess.run(['git', 'branch', 'dev'], cwd=root, check=True)
+    subprocess.run(['git', 'branch', 'prod'], cwd=root, check=True)
+    return root
+
+
+class PauseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.home = base / 'home'
+        self.repo_a = _init_repo(base / 'ProjetA')
+        self.repo_b = _init_repo(base / 'ProjetB')
+        self.board_file = base / 'kanban.json'
+        self.factory = Factory(self.home)
+        self.factory.register('ProjetA', self.repo_a)
+        self.factory.register('ProjetB', self.repo_b)
+        kanban.configure(self.factory.store, self.board_file)
+
+    def test_cli_pause_unpause_per_project_and_global(self):
+        p = cli.parser()
+        # Case-insensitive project pause with reason
+        res = cli.dispatch(self.factory, p.parse_args(['pause', 'projetb', '--reason', 'maintenance', '--no-stop']))
+        self.assertTrue(res['paused'])
+        self.assertEqual(res['project'], 'ProjetB')
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertTrue(pause.is_paused(self.factory.store, 'projetb'))
+        self.assertTrue(pause.is_paused(self.factory.store, repo=self.repo_b))
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetA'))
+        self.assertFalse(pause.is_paused(self.factory.store, repo=self.repo_a))
+
+        # Status check via `sf pause` and `sf kanban status`
+        st = cli.dispatch(self.factory, p.parse_args(['pause']))
+        self.assertFalse(st['paused_all'])
+        self.assertIn('ProjetB', st['projects'])
+        self.assertEqual(st['projects']['ProjetB']['reason'], 'maintenance')
+
+        k_st = kanban_launchd.service_status(self.factory.store, plist_dir=Path(self.tmp.name))
+        self.assertFalse(k_st['paused_all'])
+        self.assertEqual(k_st['paused_projects'], ['ProjetB'])
+
+        # Unpause via `sf unpause` (single paused project auto-detected)
+        un = cli.dispatch(self.factory, p.parse_args(['unpause', '--no-dispatch']))
+        self.assertFalse(un['paused'])
+        self.assertTrue(un['was_paused'])
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetB'))
+
+        # Global pause blocks all projects
+        res_all = cli.dispatch(self.factory, p.parse_args(['pause', '--all', '--no-stop']))
+        self.assertTrue(res_all['paused'])
+        self.assertEqual(res_all['scope'], 'all')
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetA'))
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetB'))
+
+        # Resume all via `sf pause --off --all`
+        un_all = cli.dispatch(self.factory, p.parse_args(['pause', '--off', '--all']))
+        self.assertFalse(un_all['paused'])
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetA'))
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetB'))
+
+    def test_guards_block_run_ideas_unblocker_merge_and_work(self):
+        job_a = self.factory.submit('ProjetA', 'Task A', source='manual:a')
+        job_b = self.factory.submit('ProjetB', 'Task B', source='manual:b')
+        ideas.policy(self.factory.store, 'ProjetB', enabled=True)
+        unblocker.policy(self.factory.store, enabled=True)
+        self.factory.store.record(job_b, 'failed', 'boom', state='failed', feedback='boom')
+        self.factory.store.record(job_a, 'failed', 'boom a', state='failed', feedback='boom a')
+
+        pause.pause_project(self.factory, 'ProjetB', stop=False, sync_kanban=False)
+
+        # Factory.run refuses paused project
+        with self.assertRaises(FactoryError) as ctx:
+            self.factory.run(job_b)
+        self.assertIn('ProjetB', str(ctx.exception))
+        self.assertIn('pause', str(ctx.exception).casefold())
+
+        # Ideas guard
+        profile_b = self.factory.store.profile('ProjetB')
+        self.assertFalse(ideas.should_auto_generate(self.factory.store, 'ProjetB', profile_b, []))
+        with self.assertRaises(FactoryError):
+            ideas.generate(self.factory, 'ProjetB')
+
+        # Unblocker skips paused ProjetB and selects non-paused ProjetA
+        next_cand = unblocker.find_next_blocked(self.factory.store)
+        self.assertIsNotNone(next_cand)
+        self.assertEqual(next_cand['project'], 'ProjetA')
+
+        # Direct unblocker.run on paused job returns state=paused
+        ub_res = unblocker.run(self.factory, job_id=job_b, dispatch=False)
+        self.assertEqual(ub_res['state'], 'paused')
+
+        # Merge queue skips paused ProjetB
+        merge_queue.enqueue(
+            self.factory.store,
+            'org/projetb',
+            [{'number': 7, 'title': 'PR 7', 'head': 'abc1234', 'base': 'dev'}],
+            'agent',
+            'codex',
+            'ProjetB',
+        )
+        called = []
+        merge_queue.drain(self.factory.store, 'org/projetb', lambda row, fd: called.append(row['number']) or 'ok')
+        self.assertEqual(called, [])
+        rows = merge_queue.entries(self.factory.store, 'org/projetb')
+        self.assertEqual(rows[0]['state'], 'queued')
+
+        # `sf work --once` skips paused project
+        job_b2 = self.factory.submit('ProjetB', 'Queued B', source='manual:b2')
+        ran = []
+        with mock.patch.object(self.factory, 'run', side_effect=lambda jid: ran.append(jid) or {'state': 'verified'}):
+            cli.dispatch(self.factory, cli.parser().parse_args(['work', '--once']))
+        self.assertNotIn(job_b2, ran)
+
+    def test_kanban_sync_respects_pause_and_resumes_on_unpause(self):
+        ideas.policy(self.factory.store, 'ProjetB', enabled=True)
+        unblocker.policy(self.factory.store, enabled=True)
+
+        # Existing queued job on ProjetB + failed job on ProjetB + new unlinked todo on ProjetB + queued job on ProjetA
+        job_b_queued = self.factory.submit('ProjetB', 'Queued B', source='manual:qb')
+        job_b_failed = self.factory.submit('ProjetB', 'Failed B', source='manual:fb')
+        self.factory.store.record(job_b_failed, 'failed', 'err', state='failed', feedback='err')
+        job_a_queued = self.factory.submit('ProjetA', 'Queued A', source='manual:qa')
+
+        doc = kanban.read_board(self.board_file)
+        doc['tickets'].append(
+            {
+                'id': 'NEW-TICKET-B',
+                'title': 'Nouvelle carte B',
+                'description': 'Doit attendre la fin de la pause',
+                'status': 'todo',
+                'project_name': 'ProjetB',
+                'project_path': str(self.repo_b),
+                'created_at': '2026-11-30T00:00:00Z',
+                'updated_at': '2026-11-30T00:00:00Z',
+            }
+        )
+        # Ensure ProjetA ticket triggers launch
+        for t in doc['tickets']:
+            if t.get('job_id') == job_a_queued:
+                t['status'] = 'in_progress'
+            if t.get('job_id') == job_b_queued:
+                t['status'] = 'in_progress'
+        kanban.write_board(self.board_file, doc)
+
+        pause.pause_project(self.factory, 'ProjetB', stop=False, sync_kanban=False)
+
+        launched = []
+        ideas_launched = []
+        unblocks_launched = []
+        result = kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            launcher=launched.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=ideas_launched.append,
+            unblock_launcher=unblocks_launched.append,
+        )
+
+        # ProjetA launches, ProjetB is completely paused (no submit, no launch, no ideas, no unblock)
+        self.assertEqual(launched, [job_a_queued])
+        self.assertEqual(result['submitted'], [])
+        self.assertEqual(ideas_launched, [])
+        self.assertEqual(unblocks_launched, [])
+
+        after = kanban.read_board(self.board_file)['tickets']
+        by_id = {t['id']: t for t in after}
+        by_job = {t.get('job_id'): t for t in after if t.get('job_id')}
+        self.assertIsNone(by_id['NEW-TICKET-B'].get('job_id'))
+        self.assertEqual(by_id['NEW-TICKET-B'].get('progress'), 'En pause')
+        self.assertEqual(by_job[job_b_queued].get('progress'), 'En pause')
+        self.assertFalse(by_job[job_b_queued].get('needs_attention', False))
+        self.assertEqual(by_job[job_b_failed].get('progress'), 'En pause · Échec')
+
+        # Unpause ProjetB -> now sync_board ingests new ticket and dispatches ProjetB
+        pause.unpause_project(self.factory, 'ProjetB', dispatch=False)
+        launched2 = []
+        ideas2 = []
+        unblocks2 = []
+        res2 = kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            max_parallel=4,
+            launcher=launched2.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=ideas2.append,
+            unblock_launcher=unblocks2.append,
+        )
+        self.assertEqual(len(res2['submitted']), 1)
+        self.assertEqual(res2['submitted'][0]['project'], 'ProjetB')
+        self.assertIn(job_b_queued, launched2)
+        self.assertIn('ProjetB', ideas2)
+        self.assertEqual(unblocks2, [job_b_failed])
+
+    def test_stop_active_preserves_attempt_budget_requeues_merge_and_kills_child(self):
+        job_b = self.factory.submit('ProjetB', 'Running B', source='manual:runb')
+        # Simulate job running on its final attempt (attempt=2, max attempts=2)
+        self.factory.store.record(job_b, 'running', '2', state='running', attempt=2)
+        merge_queue.enqueue(
+            self.factory.store,
+            'org/projetb',
+            [{'number': 9, 'title': 'PR 9', 'head': 'def5678', 'base': 'dev'}],
+            'agent',
+            'codex',
+            'ProjetB',
+        )
+        with self.factory.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='working' WHERE slug='org/projetb' AND number=9")
+
+        # Also test _terminate_pids on a real dummy sleep process
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            stopped = pause._terminate_pids({proc.pid}, {proc.pid}, timeout=1.0)
+            self.assertIn(proc.pid, stopped)
+            proc.wait(timeout=2)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        # Pause ProjetB with stop=True -> preserves attempt budget & requeues working merge
+        res = pause.pause_project(self.factory, 'ProjetB', reason='stop maintenant', stop=True, sync_kanban=True)
+        self.assertEqual(res['paused_jobs'], [job_b])
+        self.assertEqual(res['requeued_merges'], [{'slug': 'org/projetb', 'number': 9}])
+
+        updated = self.factory.store.job(job_b)
+        self.assertEqual(updated['state'], 'retry')
+        self.assertGreaterEqual(updated['profile']['attempts'], 3)
+        events = self.factory.store.events(job_b)
+        self.assertEqual(events[-1]['kind'], 'paused')
+        self.assertIn('stop maintenant', events[-1]['detail'])
+
+        rows = merge_queue.entries(self.factory.store, 'org/projetb')
+        self.assertEqual(rows[0]['state'], 'queued')
+
+        # Board card shows En pause without red attention error
+        tickets = kanban.read_board(self.board_file)['tickets']
+        card = next(t for t in tickets if t.get('job_id') == job_b)
+        self.assertEqual(card.get('progress'), 'En pause')
+        self.assertFalse(card.get('needs_attention', False))
+        self.assertIsNone(card.get('error'))
+
+    def test_tui_pause_panel_and_slash_commands(self):
+        desk = Desk(self.factory, self.repo_b)
+        ws = Workspace(desk)
+
+        # Open /pause panel
+        ws.editor.text = '/pause'
+        ws.slash_dismissed = True
+        ws.send()
+        self.assertEqual(ws.page, 'pause')
+
+        # Toggle project pause via button handler
+        ws.toggle_project_pause()
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertIn('mis en pause', ws.notice)
+
+        # Sending a message while paused submits without launching desk_tasks
+        ws.show('chat', focus=False)
+        ws.editor.text = 'Nouvelle feature en attente'
+        with mock.patch.object(desk_tasks, 'launch') as launch_mock:
+            ws.send()
+        launch_mock.assert_not_called()
+        self.assertIn('en pause', ws.notice)
+        self.assertIsNotNone(desk.job)
+
+        # Inline /pause off resumes project
+        ws.editor.text = '/pause off'
+        ws.slash_dismissed = True
+        with mock.patch('softwarefactory.kanban.sync_board', return_value=None):
+            ws.send()
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertIn('repris', ws.notice)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -79,7 +79,7 @@ NOTICES = {
     'queued': 'Demande en file', 'answer': 'Réponse reçue', 'verified': 'Candidat vérifié',
     'signal_attached': 'Demande associée', 'approved': 'Candidat approuvé', 'pr_opened': 'PR ouverte',
     'merged': 'PR fusionnée', 'interrupted': 'Tentative interrompue', 'failed': 'Demande en échec',
-    'resumed': 'Demande reprise'
+    'resumed': 'Demande reprise', 'paused': 'Projet mis en pause'
 }
 
 

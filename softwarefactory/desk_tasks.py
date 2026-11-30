@@ -1,14 +1,20 @@
 import fcntl
 import json
+import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from . import merge_queue, providers, pull_inbox
+from . import merge_queue, pause, providers, pull_inbox
 from .engine import Factory
 from .process import git
+from .storage import FactoryError
 from .time_budget import deadline_for
+
+
+def _handle_sigterm(_signum, _frame):
+    raise KeyboardInterrupt()
 
 
 def launch(store, action, *args):
@@ -86,17 +92,25 @@ def discuss(store, key):
 
 
 def main(home, action, *args):
+    if __name__ == '__main__':
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     factory = Factory(home)
+    interrupted = False
     if action == 'run':
         from . import kanban
         from .storage import Busy
 
         try:
-            factory.run(args[0])
-        except Busy:
+            job = factory.store.job(args[0])
+            if not pause.is_paused(factory.store, job['project'], repo=(job.get('profile') or {}).get('repo')):
+                factory.run(args[0])
+        except (Busy, FactoryError):
             pass
+        except KeyboardInterrupt:
+            interrupted = True
         finally:
-            kanban.dispatch_next(factory)
+            if not interrupted:
+                kanban.dispatch_next(factory)
     elif action == 'chat':
         discuss(factory.store, args[0])
     elif action == 'merge':
@@ -105,30 +119,57 @@ def main(home, action, *args):
         repo, slug = args
         try:
             merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+        except KeyboardInterrupt:
+            interrupted = True
         finally:
-            kanban.dispatch_next(factory)
+            if not interrupted:
+                kanban.dispatch_next(factory)
     elif action == 'ideas':
         from . import ideas
         from .storage import Busy
 
         try:
-            ideas.generate(factory, args[0])
-        except Busy:
+            if not pause.is_paused(factory.store, args[0]):
+                ideas.generate(factory, args[0])
+        except (Busy, FactoryError):
+            pass
+        except KeyboardInterrupt:
             pass
     elif action == 'qa':
         from . import qa
 
-        qa.run_audit(factory, args[0], create_jobs=False)
+        try:
+            if not pause.is_paused(factory.store, args[0]):
+                qa.run_audit(factory, args[0], create_jobs=False)
+        except KeyboardInterrupt:
+            pass
     elif action == 'unblock':
         from . import kanban, unblocker
         from .storage import Busy
 
         try:
-            unblocker.run(factory, job_id=args[0] if args else None, dispatch=False)
-        except Busy:
+            target_job = args[0] if args else None
+            if target_job:
+                try:
+                    job = factory.store.job(target_job)
+                except FactoryError:
+                    job = None
+                if job is not None and pause.is_paused(
+                    factory.store,
+                    job['project'],
+                    repo=(job.get('profile') or {}).get('repo'),
+                ):
+                    return
+            elif pause.is_all_paused(factory.store):
+                return
+            unblocker.run(factory, job_id=target_job, dispatch=False)
+        except (Busy, FactoryError):
             pass
+        except KeyboardInterrupt:
+            interrupted = True
         finally:
-            kanban.dispatch_next(factory)
+            if not interrupted:
+                kanban.dispatch_next(factory)
 
 
 if __name__ == '__main__':

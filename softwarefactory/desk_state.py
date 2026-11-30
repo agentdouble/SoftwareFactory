@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import bugs, desk_tasks, ideas, merge_queue, providers, qa, unblocker
+from . import bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -22,7 +22,11 @@ class Desk:
         self.queue = merge_queue.entries(self.store, self.slug) if self.slug else []
         self.job = None
         self.choose(self.project)
-        if self.slug and any(r['state'] in ('queued', 'working') for r in self.queue):
+        if (
+            self.slug
+            and any(r['state'] in ('queued', 'working') for r in self.queue)
+            and not pause.is_paused(self.store, self.project, repo=repo)
+        ):
             desk_tasks.launch(self.store, 'merge', repo, self.slug)
 
     def jobs(self):
@@ -45,7 +49,8 @@ class Desk:
             job = self.store.job(self.job)
             if job['state'] == 'clarify':
                 self.factory.answer(self.job, text)
-                desk_tasks.launch(self.store, 'run', self.job)
+                if not self.is_paused():
+                    desk_tasks.launch(self.store, 'run', self.job)
             else:
                 self.store.record(self.job, 'chat_user', text)
                 desk_tasks.launch(self.store, 'chat', self.job)
@@ -53,10 +58,12 @@ class Desk:
         if self.project not in self.store.projects_for_repo(self.repo):
             self.ensure_registered()
         self.job = self.factory.submit(self.project, text, 'manual:' + uuid.uuid4().hex)
-        desk_tasks.launch(self.store, 'run', self.job)
+        if not self.is_paused():
+            desk_tasks.launch(self.store, 'run', self.job)
 
     def ensure_registered(self):
-        if self.project in self.store.projects_for_repo(self.repo):
+        resolved = self.repo.resolve()
+        if self.project in self.store.projects_for_repo(self.repo) or self.project in self.store.projects_for_repo(resolved):
             return
         try:
             existing = self.store.profile(self.project)
@@ -84,12 +91,36 @@ class Desk:
         self.ensure_registered()
         result = bugs.report_bug(self.factory, self.project, text, observed=text, escaped=True, submit_job=True)
         self.job = result['job_id']
-        desk_tasks.launch(self.store, 'run', self.job)
+        if not self.is_paused():
+            desk_tasks.launch(self.store, 'run', self.job)
         return result['bug']
 
     def start_qa(self):
         self.ensure_registered()
+        pause.ensure_not_paused(self.store, self.project, repo=self.repo)
         desk_tasks.launch(self.store, 'qa', self.project)
+
+    def pause_info(self):
+        return pause.pause_info(self.store, self.project, repo=self.repo)
+
+    def pause_status(self):
+        return pause.status(self.store)
+
+    def is_paused(self):
+        return pause.is_paused(self.store, self.project, repo=self.repo)
+
+    def pause_project(self, reason='', *, stop=True):
+        self.ensure_registered()
+        return pause.pause_project(self.factory, self.project, reason=reason, stop=stop)
+
+    def unpause_project(self, *, dispatch=True):
+        return pause.unpause_project(self.factory, self.project, dispatch=dispatch)
+
+    def pause_all(self, reason='', *, stop=True):
+        return pause.pause_all(self.factory, reason=reason, stop=stop)
+
+    def unpause_all(self, *, dispatch=True):
+        return pause.unpause_all(self.factory, dispatch=dispatch)
 
     def ideas_policy(self):
         try:
@@ -114,6 +145,7 @@ class Desk:
 
     def start_ideas(self):
         self.ensure_registered()
+        pause.ensure_not_paused(self.store, self.project, repo=self.repo)
         desk_tasks.launch(self.store, 'ideas', self.project)
 
     def unblock_policy(self):
@@ -154,6 +186,7 @@ class Desk:
         return f"QA lancé sur {self.project} · détection bugs: {rate_str} · parcours mémoire: {stats['project_memory_journeys']}{latest}"
 
     def resume(self, feedback=''):
+        pause.ensure_not_paused(self.store, self.project, repo=self.repo)
         job = self.store.job(self.job) if self.job else None
         if not job:
             raise FactoryError('Aucune exécution à reprendre.')
@@ -191,7 +224,7 @@ class Desk:
             job_id, feedback = self.job, text
         self.factory.revise(job_id, feedback)
         self.job = job_id
-        if not controller_present(self.store.home, job_id):
+        if not self.is_paused() and not controller_present(self.store.home, job_id):
             desk_tasks.launch(self.store, 'run', job_id)
         return job_id, feedback
 
@@ -208,7 +241,8 @@ class Desk:
             model=merger['model'],
         )
         self.queue = merge_queue.entries(self.store, self.slug)
-        desk_tasks.launch(self.store, 'merge', self.repo, self.slug)
+        if not self.is_paused():
+            desk_tasks.launch(self.store, 'merge', self.repo, self.slug)
 
     def transcript(self):
         if not self.job:
@@ -227,6 +261,8 @@ class Desk:
                 lines.append('Coordinateur · ' + '\n'.join(job['plan'].get('criteria', [])))
             elif kind == 'resumed':
                 lines.append('Reprise · ' + detail)
+            elif kind == 'paused':
+                lines.append('Pause · ' + detail)
             elif kind == 'revision_requested':
                 lines.append('Modification · ' + detail)
             elif kind == 'web_health':

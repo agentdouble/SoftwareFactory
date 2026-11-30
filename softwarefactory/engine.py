@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, bug_hunt, bugs, merge_queue, providers, web_health
+from . import agy, bug_hunt, bugs, merge_queue, pause, providers, web_health
 from .agents import Agent, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
@@ -231,7 +231,14 @@ class Factory:
                 feedback=note,
             )
 
-    def run(self, job):
+    def run(self, job, *, ignore_pause=False):
+        if not ignore_pause:
+            snapshot = self.store.job(job)
+            pause.ensure_not_paused(
+                self.store,
+                snapshot['project'],
+                repo=(snapshot.get('profile') or {}).get('repo'),
+            )
         with self.store.claim(job) as lock_fd:
             publish_pending(self.store, job)
             data = self.store.job(job)
@@ -250,6 +257,22 @@ class Factory:
                                   state='retry', elapsed=data['elapsed'] + age, feedback='Tentative interrompue. Examiner le candidat disponible.')
             while True:
                 data = self.store.job(job)
+                if not ignore_pause and pause.is_paused(
+                    self.store,
+                    data['project'],
+                    repo=(data.get('profile') or {}).get('repo'),
+                ):
+                    self.store.record(
+                        job,
+                        'paused',
+                        pause.paused_message(
+                            self.store,
+                            data['project'],
+                            repo=(data.get('profile') or {}).get('repo'),
+                        ),
+                        state='retry',
+                    )
+                    return self.status(job)
                 started = time.monotonic()
                 deadline = deadline_for(profile, started=started, elapsed=data['elapsed'])
                 attempt = data['attempt'] if resume or data['state'] == 'design_resume' else data['attempt'] + 1

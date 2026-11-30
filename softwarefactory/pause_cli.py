@@ -1,0 +1,60 @@
+from pathlib import Path
+
+from . import pause
+from .storage import FactoryError
+
+
+def commands(parent):
+    p = parent.add_parser('pause', help='mettre en pause un projet ou toute la factory (ou consulter l’état)')
+    p.add_argument('project', nargs='?', help='nom du projet (ou "." pour le dépôt courant) ; vide = consulter l’état')
+    p.add_argument('--all', action='store_true', dest='pause_all', help='mettre toute la factory en pause globale')
+    p.add_argument('--reason', default='', help='motif affiché pour la pause')
+    p.add_argument('--no-stop', action='store_true', help='ne pas interrompre les exécutions déjà en cours')
+    p.add_argument('--off', action='store_true', help='reprendre (équivalent à sf unpause)')
+
+    u = parent.add_parser('unpause', help='reprendre un projet ou toute la factory après une pause')
+    u.add_argument('project', nargs='?', help='nom du projet (ou "." pour le dépôt courant)')
+    u.add_argument('--all', action='store_true', dest='unpause_all', help='lever la pause globale et toutes les pauses projets')
+    u.add_argument('--no-dispatch', action='store_true', help='lever la pause sans relancer immédiatement la file Kanban')
+
+
+def dispatch(factory, args):
+    if args.command == 'pause':
+        if args.off:
+            if args.pause_all:
+                return pause.unpause_all(factory, dispatch=True)
+            if args.project:
+                return pause.unpause_project(factory, args.project, dispatch=True)
+            return pause.unpause_all(factory, dispatch=True)
+        if args.pause_all:
+            if args.project:
+                raise FactoryError('Ne pas combiner --all avec un nom de projet.')
+            return pause.pause_all(factory, reason=args.reason, stop=not args.no_stop)
+        if args.project:
+            return pause.pause_project(factory, args.project, reason=args.reason, stop=not args.no_stop)
+        return pause.status(factory.store)
+
+    if args.command == 'unpause':
+        if args.unpause_all:
+            if args.project:
+                raise FactoryError('Ne pas combiner --all avec un nom de projet.')
+            return pause.unpause_all(factory, dispatch=not args.no_dispatch)
+        if args.project:
+            return pause.unpause_project(factory, args.project, dispatch=not args.no_dispatch)
+        current = pause.status(factory.store)
+        if current['paused_all']:
+            return pause.unpause_all(factory, clear_projects=False, dispatch=not args.no_dispatch)
+        try:
+            cwd_project = pause.resolve_project_name(factory.store, str(Path.cwd()))
+        except FactoryError:
+            cwd_project = None
+        if cwd_project and pause.is_paused(factory.store, cwd_project):
+            return pause.unpause_project(factory, cwd_project, dispatch=not args.no_dispatch)
+        if len(current['projects']) == 1:
+            only = next(iter(current['projects']))
+            return pause.unpause_project(factory, only, dispatch=not args.no_dispatch)
+        if current['projects']:
+            names = ', '.join(current['projects'])
+            raise FactoryError(f'Préciser un projet à reprendre ({names}) ou utiliser --all.')
+        return {'paused': False, 'was_paused': False, 'status': current}
+    return None

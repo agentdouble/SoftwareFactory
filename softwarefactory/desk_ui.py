@@ -52,6 +52,7 @@ SLASH_COMMANDS = (
     ('/qa', 'Lancer un audit QA proactif sur le projet', False),
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
+    ('/pause', 'Mettre en pause ou reprendre ce projet (ou toute la factory)', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
 
@@ -338,9 +339,14 @@ class Workspace:
         self.page, self.choice, self.notice = page, None, ''
         target = self.editor
         if page == 'chat':
+            def _chat_title():
+                info = self.desk.pause_info()
+                suffix = ' · EN PAUSE (globale)' if info and info['scope'] == 'all' else (' · EN PAUSE' if info else '')
+                return f'Coordinateur · {self.state}{suffix}'
+
             self.view = HSplit(
                 [
-                    Frame(self.transcript, title=lambda: 'Coordinateur · ' + self.state),
+                    Frame(self.transcript, title=_chat_title),
                     Frame(self.editor, title='Message'),
                     ConditionalContainer(
                         Frame(self.slash_menu, title='Commandes'),
@@ -448,6 +454,36 @@ class Workspace:
                     ]
                 ),
                 title='Débloqueur',
+            )
+            target = btns
+        elif page == 'pause':
+            st = self.desk.pause_status()
+            proj_paused = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
+            all_paused = st['paused_all']
+            proj_label = 'En pause' if proj_paused else ('En pause (globale)' if all_paused else 'Actif')
+            all_label = 'En pause globale' if all_paused else 'Active'
+            others = [name for name in st['projects'] if name.casefold() != self.desk.project.casefold()]
+            others_label = ', '.join(others) if others else 'Aucun'
+            proj_btn = 'Reprendre ce projet' if proj_paused else 'Mettre ce projet en pause'
+            all_btn = 'Lever pause globale' if all_paused else 'Pause globale'
+            btns = self.buttons(
+                [
+                    (proj_btn, self.toggle_project_pause),
+                    (all_btn, self.toggle_global_pause),
+                    ('Retour', lambda: self.show('chat')),
+                ]
+            )
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label(f'Projet {self.desk.project} · {proj_label}'),
+                        Label(f'Factory globale · {all_label}'),
+                        Label(f'Autres projets en pause · {others_label}'),
+                        btns,
+                        Window(),
+                    ]
+                ),
+                title=f'Pause · {self.desk.project}',
             )
             target = btns
         elif page == 'settings-model-input':
@@ -670,6 +706,41 @@ class Workspace:
         self.show('chat')
         self.notice = f'Débloqueur lancé ({target[:8]})' if target else 'Débloqueur lancé sur la file bloquée'
 
+    def toggle_project_pause(self):
+        st = self.desk.pause_status()
+        proj_paused = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
+        try:
+            if proj_paused:
+                self.desk.unpause_project()
+                msg = f'Projet {self.desk.project} repris'
+            else:
+                res = self.desk.pause_project()
+                stopped = len(res.get('paused_jobs') or []) + len(res.get('stopped_pids') or [])
+                suffix = f' · {stopped} arrêt(s)' if stopped else ''
+                msg = f'Projet {self.desk.project} mis en pause{suffix}'
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('pause')
+        self.notice = msg
+
+    def toggle_global_pause(self):
+        st = self.desk.pause_status()
+        try:
+            if st['paused_all']:
+                self.desk.unpause_all()
+                msg = 'Pause globale levée'
+            else:
+                self.desk.pause_all()
+                msg = 'SoftwareFactory mis en pause globale'
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('pause')
+        self.notice = msg
+
     def _run_slash_command(self, command, draft):
         commands = {
             '/settings': 'settings',
@@ -681,6 +752,7 @@ class Workspace:
             '/qa': 'chat',
             '/ideas': 'ideas',
             '/unblock': 'unblock',
+            '/pause': 'pause',
         }
         if command not in commands:
             self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/modifier [#PR] <consigne>', '/bug <description>'])
@@ -741,6 +813,27 @@ class Workspace:
                 self.update()
                 self.show('chat')
                 self.notice = f"Bug {bug['id']} enregistré · correction lancée"
+            elif command.split()[:1] == ['/pause'] and len(command.split()) > 1:
+                tokens = command.split()[1:]
+                mode = tokens[0].casefold()
+                reason = ' '.join(tokens[1:]).strip()
+                if mode in ('on', 'oui', '1'):
+                    self.desk.pause_project(reason=reason)
+                    msg = f'Projet {self.desk.project} mis en pause'
+                elif mode in ('off', 'non', '0'):
+                    self.desk.unpause_project()
+                    msg = f'Projet {self.desk.project} repris'
+                elif mode in ('all', 'global'):
+                    self.desk.pause_all(reason=reason)
+                    msg = 'SoftwareFactory mis en pause globale'
+                else:
+                    self.desk.pause_project(reason=' '.join(tokens).strip())
+                    msg = f'Projet {self.desk.project} mis en pause'
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = msg
             elif command.split()[:1] == ['/reprendre']:
                 note = command.strip()[len('/reprendre'):].strip()
                 self.desk.resume(note)
@@ -753,7 +846,11 @@ class Workspace:
             elif text.strip():
                 self.desk.message(text.strip())
                 self.editor.text = ''
-                self.notice = ''
+                self.notice = (
+                    f'Demande enregistrée (projet {self.desk.project} en pause)'
+                    if self.desk.is_paused()
+                    else ''
+                )
                 self.update()
         except (FactoryError, OSError, ValueError) as exc:
             self.notice = str(exc)

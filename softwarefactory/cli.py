@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import bug_cli, ideas_cli, kanban_cli, providers, qa_cli, unblock_cli
+from . import bug_cli, ideas_cli, kanban_cli, pause, pause_cli, providers, qa_cli, unblock_cli
 from .branches import DEV
 from .dashboard import PORT, serve
 from .design import cli as design_cli
@@ -29,6 +29,7 @@ def parser():
     kanban_cli.commands(commands)
     ideas_cli.commands(commands)
     unblock_cli.commands(commands)
+    pause_cli.commands(commands)
     bug_cli.commands(commands)
     qa_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
@@ -128,6 +129,8 @@ def dispatch(factory, args):
         return ideas_cli.dispatch(factory, args)
     if args.command == 'unblock':
         return unblock_cli.dispatch(factory, args)
+    if args.command in ('pause', 'unpause'):
+        return pause_cli.dispatch(factory, args)
     if args.command in ('bug', 'metrics'):
         return bug_cli.dispatch(factory, args)
     if args.command == 'qa':
@@ -211,6 +214,8 @@ def dispatch(factory, args):
     while True:
         for job in factory.store.list():
             if job['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume'):
+                if pause.is_paused(factory.store, job['project']):
+                    continue
                 try:
                     result = factory.run(job['id'])
                     print(json.dumps({'id': job['id'], 'state': result['state']}), flush=True)

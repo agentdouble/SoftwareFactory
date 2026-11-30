@@ -47,17 +47,20 @@ def update_head(store, seq, head):
 
 
 def drain(store, slug, merge):
+    from . import pause
+
     root = directory(store, slug)
     root.mkdir(parents=True, exist_ok=True)
     with (root / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         while True:
             with store.connection() as db:
-                row = db.execute(
+                rows = db.execute(
                     """SELECT * FROM merge_queue WHERE slug=? AND state IN ('queued','working')
-                                    ORDER BY seq LIMIT 1""",
+                                    ORDER BY seq""",
                     (slug.casefold(),),
-                ).fetchone()
+                ).fetchall()
+                row = next((r for r in rows if not pause.is_paused(store, r['project'])), None)
                 if row is None:
                     return
                 db.execute("UPDATE merge_queue SET state='working' WHERE seq=?", (row['seq'],))

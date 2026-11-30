@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import bugs, kanban, providers
+from . import bugs, kanban, pause, providers
 from .branches import development_base
 from .monitor import lock_held
 from .process import git
@@ -160,6 +160,8 @@ def should_auto_generate(store, project, profile, tickets, *, now=None):
     if not cfg['enabled']:
         return False
     repo = profile.get('repo')
+    if pause.is_paused(store, project, repo=repo):
+        return False
     if not repo or not Path(repo).is_dir():
         return False
     if count_pending_ideas(tickets, repo, project) > 0:
@@ -257,6 +259,8 @@ def _record_run(store, run_id, project, profile, sha, state, created_count, summ
 def generate(factory, project, *, kanban_file=None, count=None, force=False):
     store = factory.store
     base_profile = store.profile(project)
+    if not force:
+        pause.ensure_not_paused(store, project, repo=base_profile.get('repo'))
     cfg = policy_from_profile(project, base_profile)
     profile = providers.profile_for(store, base_profile)
     repo = profile['repo']
