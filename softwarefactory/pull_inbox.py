@@ -57,6 +57,99 @@ def tracked_job(store, url):
 
 
 CONFLICT_MARKERS = ('<<<<<<<', '=======', '>>>>>>>')
+SF_CONFLICT_EMAIL = 'agent@softwarefactory.local'
+SF_CONFLICT_MARKER = '(conflits résolus par SoftwareFactory)'
+
+
+def _sync_tracked_head(store, url, old_head, new_head):
+    if not url or not old_head or not new_head or old_head == new_head:
+        return False
+    with store.connection() as db:
+        row = db.execute(
+            'SELECT seq, head FROM task_outputs WHERE url=? ORDER BY seq DESC LIMIT 1', (url,)
+        ).fetchone()
+        if row:
+            if row['head'] == old_head:
+                db.execute('UPDATE task_outputs SET head=? WHERE seq=?', (new_head, row['seq']))
+                return True
+            return False
+        ev = db.execute(
+            "SELECT job FROM events WHERE kind='pr_opened' AND detail=? ORDER BY seq DESC LIMIT 1", (url,)
+        ).fetchone()
+        if ev:
+            cur = db.execute(
+                "UPDATE jobs SET candidate=? WHERE id=? AND state='pr_opened' AND candidate=?",
+                (new_head, ev['job'], old_head),
+            )
+            return cur.rowcount > 0
+    return False
+
+
+def _has_commit(git_dir, sha):
+    return (
+        subprocess.run(
+            ['git', 'cat-file', '-e', f'{sha}^{{commit}}'],
+            cwd=git_dir,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _walk_sf_conflict_resolution(git_dir, remote, pr_number, expected, head, *, max_hops=10):
+    if not _has_commit(git_dir, head):
+        if not remote:
+            return False
+        if pr_number is not None:
+            try:
+                git(git_dir, 'fetch', '--no-tags', '--no-write-fetch-head', remote, f'refs/pull/{pr_number}/head')
+            except (FactoryError, OSError):
+                pass
+        if not _has_commit(git_dir, head):
+            try:
+                git(git_dir, 'fetch', '--no-tags', '--no-write-fetch-head', remote, head)
+            except (FactoryError, OSError):
+                return False
+        if not _has_commit(git_dir, head):
+            return False
+    current = head
+    for _ in range(max_hops):
+        try:
+            meta = git(git_dir, 'show', '-s', '--format=%ae%x00%ce%x00%P%x00%s', current)
+        except (FactoryError, OSError):
+            return False
+        parts = meta.split('\0', 3)
+        if len(parts) != 4:
+            return False
+        author_email, committer_email, parents_raw, subject = parts
+        parents = parents_raw.split()
+        if (
+            author_email.strip().casefold() != SF_CONFLICT_EMAIL
+            or committer_email.strip().casefold() != SF_CONFLICT_EMAIL
+            or SF_CONFLICT_MARKER not in subject
+            or len(parents) != 2
+        ):
+            return False
+        first_parent = parents[0]
+        if first_parent == expected:
+            return True
+        current = first_parent
+    return False
+
+
+def _is_sf_conflict_resolution(bare, remote, pr_number, expected, head):
+    if not expected or not head or expected == head:
+        return False
+    bare_path = Path(bare) if bare is not None else None
+    if bare_path is not None and bare_path.exists():
+        return _walk_sf_conflict_resolution(bare_path, remote, pr_number, expected, head)
+    with tempfile.TemporaryDirectory(prefix='sfactory-head-check-') as temp:
+        temp_bare = Path(temp) / 'objects.git'
+        try:
+            git(temp, 'init', '--bare', temp_bare)
+        except (FactoryError, OSError):
+            return False
+        return _walk_sf_conflict_resolution(temp_bare, remote, pr_number, expected, head)
 
 
 def _item_profile(store, repo, item):
@@ -306,11 +399,11 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
             '-c',
             'user.name=SoftwareFactory',
             '-c',
-            'user.email=agent@softwarefactory.local',
+            f'user.email={SF_CONFLICT_EMAIL}',
             'commit',
             '--no-edit',
             '-m',
-            f"Merge dev into {head_ref} (conflits résolus par SoftwareFactory)",
+            f"Merge dev into {head_ref} {SF_CONFLICT_MARKER}",
         )
         new_head = git(tree, 'rev-parse', 'HEAD')
         # Normal non-force push only: preserves history and both contributions
@@ -318,6 +411,7 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
 
     item['head'] = new_head
     merge_queue.update_head(store, item.get('seq'), new_head)
+    _sync_tracked_head(store, pr.get('html_url'), head_sha, new_head)
     path = f"repos/{item['slug']}/pulls/{item['number']}"
     refreshed = api(repo, path)
     for _ in range(6):
@@ -521,13 +615,24 @@ def merge(store, repo, item, lock_fd):
         verified_pr_checks = ()
         if tracked:
             job, task, expected = tracked
-            if not resolved_conflict and (
-                expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged')
-            ):
-                raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+            force_verify = resolved_conflict
+            if not resolved_conflict:
+                if job['state'] not in ('verified', 'approved', 'pr_opened', 'merged'):
+                    raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+                if expected != item['head']:
+                    bare = store.directory(job['id']) / 'objects.git'
+                    if _is_sf_conflict_resolution(bare, remote, item['number'], expected, item['head']):
+                        _sync_tracked_head(store, pr['html_url'], expected, item['head'])
+                        force_verify = True
+                    else:
+                        raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+            elif expected != item['head'] and job['state'] in ('verified', 'approved', 'pr_opened', 'merged'):
+                bare = store.directory(job['id']) / 'objects.git'
+                if _is_sf_conflict_resolution(bare, remote, item['number'], expected, item['head']):
+                    _sync_tracked_head(store, pr['html_url'], expected, item['head'])
             if has_verifiable_plan(job):
                 status, pr = _verify_pr_for_merge(
-                    store, repo, remote, slug, path, item, pr, job, task, force=resolved_conflict
+                    store, repo, remote, slug, path, item, pr, job, task, force=force_verify
                 )
                 if status == 'merged':
                     return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)

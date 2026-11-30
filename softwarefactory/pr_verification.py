@@ -139,12 +139,22 @@ def applicable_proofs(job, task, *, include_global=True):
     return proofs
 
 
+def applicable_checks(job, *, include_global=True):
+    profile_checks = (job.get('profile') or {}).get('checks') or []
+    if profile_checks:
+        return list(profile_checks)
+    if not include_global:
+        return []
+    return list((job.get('plan') or {}).get('checks') or [])
+
+
 def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     key = job['id']
     repo = job['profile']['repo']
     revision = merge_revision(repo, bare, url, slug, pr)
     include_global = not _has_unmerged_sibling_tasks(store, job, bare, slug, revision['base'], pr['name'])
     proofs = applicable_proofs(job, pr['name'], include_global=include_global)
+    checks = applicable_checks(job, include_global=include_global)
     proof_ids = [p['id'] for p in proofs]
     previous = [json.loads(e['detail']) for e in store.events(key) if e['kind'] == 'pr_verification']
     if not force:
@@ -155,6 +165,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
                     result.get('revision') == revision
                     and result['state'] == 'passed'
                     and (cached_ids is None or cached_ids == proof_ids)
+                    and result.get('include_global', True) == include_global
                 ):
                     return result
                 break
@@ -187,12 +198,14 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
                     raise FactoryError(web_health.detail(health))
         rows = run_proofs(store, key, bare, folder, 'merge', sha, proofs, deadline, lock_fd,
                           regressions=job['plan'].get('regressions', []))
-        checkout = folder / 'integration'
-        git(bare, 'worktree', 'add', '--detach', checkout, sha)
-        checks = job['profile']['checks'] or job['plan']['checks']
-        check_state = 'échec'
-        run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=repo)
-        check_state = 'réussis'
+        if checks:
+            checkout = folder / 'integration'
+            git(bare, 'worktree', 'add', '--detach', checkout, sha)
+            check_state = 'échec'
+            run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=repo)
+            check_state = 'réussis'
+        elif not include_global and (job.get('plan') or {}).get('checks'):
+            check_state = 'différés (PR sœurs non fusionnées)'
     except DesignUncertain as exc:
         state = 'inconclusive'
         diagnosis = str(exc)
@@ -208,7 +221,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     report = publish_report(repo, slug, key, revision, state, design_rows + rows, check_state)
     commit_status(repo, slug, sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)
     result = dict(url=pr['url'], task=pr['name'], state=state, revision=revision, artifacts=str(folder),
-                  detail=diagnosis, report=report, proof_ids=proof_ids)
+                  detail=diagnosis, report=report, proof_ids=proof_ids, include_global=include_global)
     return result
 
 

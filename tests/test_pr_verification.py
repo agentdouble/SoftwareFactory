@@ -233,13 +233,137 @@ class MergeProofTest(unittest.TestCase):
             self.assertEqual(['frontend-only', 'e2e-full'], res11['proof_ids'])
 
     def test_multi_pr_with_only_global_proofs_does_not_fallback_on_intermediate_pr(self):
-        from softwarefactory.pr_verification import applicable_proofs
+        from softwarefactory.pr_verification import applicable_checks, applicable_proofs
 
         job = {
+            'profile': {'checks': []},
             'plan': {
                 'tasks': [{'id': 'a', 'depends_on': []}, {'id': 'b', 'depends_on': []}],
                 'proofs': [{'id': 'e2e', 'owner': '', 'criterion': 'All'}],
-            }
+                'checks': [['npm', '--prefix', 'frontend', 'test']],
+            },
         }
         self.assertEqual([], applicable_proofs(job, 'a', include_global=False))
         self.assertEqual(['e2e'], [p['id'] for p in applicable_proofs(job, 'b', include_global=True)])
+        self.assertEqual([], applicable_checks(job, include_global=False))
+        self.assertEqual([['npm', '--prefix', 'frontend', 'test']], applicable_checks(job, include_global=True))
+
+        job_with_profile_checks = dict(job, profile={'checks': [['go', 'test', './...']]})
+        self.assertEqual([['go', 'test', './...']], applicable_checks(job_with_profile_checks, include_global=False))
+        self.assertEqual([['go', 'test', './...']], applicable_checks(job_with_profile_checks, include_global=True))
+
+    def test_multi_pr_defers_plan_checks_on_intermediate_pr_and_runs_profile_or_final_checks(self):
+        # Two sibling PRs: backend (PR #12) adds backend.txt, frontend (PR #13) adds frontend_check.py.
+        # plan['checks'] references frontend_check.py, which only exists once PR #13 is present.
+        git(self.repo, 'switch', 'dev')
+        git(self.repo, 'switch', '-c', 'task-backend-checks')
+        (self.repo / 'backend.txt').write_text('api-ok')
+        git(self.repo, 'add', 'backend.txt')
+        git(self.repo, 'commit', '-m', 'backend')
+        backend_head = git(self.repo, 'rev-parse', 'HEAD')
+        backend_merge = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-p', self.base, '-p', backend_head, '-m', 'merge-12')
+        git(self.repo, 'update-ref', 'refs/pull/12/merge', backend_merge)
+
+        git(self.repo, 'switch', 'dev')
+        git(self.repo, 'switch', '-c', 'task-frontend-checks')
+        (self.repo / 'frontend_check.py').write_text("from pathlib import Path\nassert Path('backend.txt').read_text() == 'api-ok'\n")
+        git(self.repo, 'add', 'frontend_check.py')
+        git(self.repo, 'commit', '-m', 'frontend')
+        frontend_head = git(self.repo, 'rev-parse', 'HEAD')
+        frontend_merge_alone = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-p', self.base, '-p', frontend_head, '-m', 'merge-13-alone')
+        git(self.repo, 'update-ref', 'refs/pull/13/merge', frontend_merge_alone)
+
+        job_id = self.factory.submit('app', 'Feature avec plan.checks', 'multi-pr-checks')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.repo.parent, 'clone', '--bare', self.repo, bare)
+
+        backend_proof = dict(
+            id='backend-only', expected='api-ok', criterion='Backend ok', owner='backend', baseline='missing',
+            command=['python3', '-c', "from pathlib import Path; print('SFACTORY_OBSERVED', Path('backend.txt').read_text() if Path('backend.txt').exists() else 'missing')"],
+        )
+        frontend_proof = dict(
+            id='frontend-only', expected='present', criterion='Frontend ok', owner='frontend', baseline='missing',
+            command=['python3', '-c', "from pathlib import Path; print('SFACTORY_OBSERVED', 'present' if Path('frontend_check.py').exists() else 'missing')"],
+        )
+        plan = dict(
+            tasks=[dict(id='backend', depends_on=[]), dict(id='frontend', depends_on=[])],
+            proofs=[backend_proof, frontend_proof],
+            checks=[['python3', 'frontend_check.py']],
+        )
+        self.store.record(job_id, 'verified', state='verified', candidate=frontend_head, plan=json.dumps(plan))
+        url12 = 'https://github.com/test/app/pull/12'
+        url13 = 'https://github.com/test/app/pull/13'
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'backend', self.base, backend_head, backend_head, 'dev', url12),
+            )
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'frontend', self.base, frontend_head, frontend_head, 'dev', url13),
+            )
+
+        infos = {
+            '12': dict(state='OPEN', baseRefName='dev', baseRefOid=self.base, headRefOid=backend_head, isCrossRepository=False),
+            '13': dict(state='OPEN', baseRefName='dev', baseRefOid=self.base, headRefOid=frontend_head, isCrossRepository=False),
+        }
+        comments = []
+
+        def fake_api(repo, path, payload=None, pages=False):
+            if path == 'user':
+                return {'login': 'runner'}
+            if pages:
+                return [comments]
+            if '/statuses/' in path:
+                return {}
+            comment = dict(user={'login': 'runner'}, body=payload['body'], html_url=f'https://github.com/test/app/{path}#c{len(comments)}')
+            comments.append(comment)
+            return comment
+
+        def fake_gh(repo, action, number, *args):
+            return json.dumps(infos[str(number)])
+
+        with patch('softwarefactory.pr_verification.gh', side_effect=fake_gh), \
+                patch('softwarefactory.github_evidence.api', side_effect=fake_api):
+            # Step 1: Intermediate PR #12 with empty profile['checks'] defers plan['checks']
+            with self.store.claim(job_id) as fd:
+                res12, = verify_pull_requests(self.store, self.store.job(job_id), fd, task='backend')
+            self.assertEqual('passed', res12['state'], res12)
+            self.assertFalse(res12['include_global'])
+            self.assertIn('différés (PR sœurs non fusionnées)', comments[-1]['body'])
+            self.assertEqual([], [e for e in self.store.events(job_id) if e['kind'] == 'check_started'])
+            self.assertFalse((Path(res12['artifacts']) / 'integration').exists())
+
+            # Step 2: Intermediate PR #12 STILL executes profile['checks'] when configured
+            profile = self.store.job(job_id)['profile']
+            profile['checks'] = [['python3', '-c', "from pathlib import Path; assert Path('mode').read_text() == 'normal'"]]
+            self.store.record(job_id, 'test_profile_checks', profile=json.dumps(profile))
+            with self.store.claim(job_id) as fd:
+                res12_profile, = verify_pull_requests(self.store, self.store.job(job_id), fd, force=True, task='backend')
+            self.assertEqual('passed', res12_profile['state'], res12_profile)
+            self.assertFalse(res12_profile['include_global'])
+            self.assertIn('Contrôles d’intégration · réussis.', comments[-1]['body'])
+            check_started_12 = [json.loads(e['detail'])[0] for e in self.store.events(job_id) if e['kind'] == 'check_started']
+            self.assertEqual([backend_merge], check_started_12)
+
+            # Clear profile['checks'] again so final PR #13 exercises plan['checks']
+            profile['checks'] = []
+            self.store.record(job_id, 'test_clear_profile_checks', profile=json.dumps(profile))
+
+            # Step 3: Merge PR #12 onto dev, update PR #13 merge commit to combine backend + frontend
+            git(self.repo, 'update-ref', 'refs/heads/dev', backend_merge)
+            combined_tree = git(self.repo, 'merge-tree', '--write-tree', backend_merge, frontend_head)
+            combined_merge = git(self.repo, 'commit-tree', combined_tree, '-p', backend_merge, '-p', frontend_head, '-m', 'merge-13-combined')
+            git(self.repo, 'update-ref', 'refs/pull/13/merge', combined_merge)
+            infos['13']['baseRefOid'] = backend_merge
+            self.store.record(job_id, 'task_pr_merged', url12)
+
+            with self.store.claim(job_id) as fd:
+                res13, = verify_pull_requests(self.store, self.store.job(job_id), fd, task='frontend')
+            self.assertEqual('passed', res13['state'], res13)
+            self.assertTrue(res13['include_global'])
+            self.assertIn('Contrôles d’intégration · réussis.', comments[-1]['body'])
+            check_passed_shas = [json.loads(e['detail'])[0] for e in self.store.events(job_id) if e['kind'] == 'check_passed']
+            self.assertIn(combined_merge, check_passed_shas)

@@ -576,6 +576,172 @@ class MergeConflictResolverTests(unittest.TestCase):
         self.assertIn('Conflit avec dev', row['detail'])
         adapter_mock.assert_not_called()
 
+    def test_resolve_conflicts_updates_tracked_task_output_head(self):
+        job_id = self.factory.submit('conflict-demo', 'Tracked task PR', 'tracked-conflict')
+        self.store.record(job_id, 'verified', state='verified', candidate=self.pr_head)
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'backend', self.dev_head, self.pr_head, self.pr_head, 'dev', self.pr['html_url']),
+            )
+
+        class ResolveThenReject:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                if role == 'merge-resolver':
+                    (tree / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+                    return {'resolved': True, 'summary': 'Conflit résolu'}
+                return {'approve': False, 'reason': 'Blocage simulé après résolution', 'checks': [], 'findings': []}
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=ResolveThenReject()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        new_head = git(self.remote, 'rev-parse', 'refs/heads/feat/pr-1')
+        self.assertNotEqual(self.pr_head, new_head)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertEqual(new_head, row['head'])
+        _, task_name, tracked_head = pull_inbox.tracked_job(self.store, self.pr['html_url'])
+        self.assertEqual('backend', task_name)
+        self.assertEqual(new_head, tracked_head)
+
+        # Also verify _sync_tracked_head updates jobs.candidate for single-PR state='pr_opened' jobs
+        single_job = self.factory.submit('conflict-demo', 'Single PR', 'single-pr')
+        single_url = f'https://github.com/{self.slug}/pull/99'
+        self.store.record(single_job, 'pr_opened', single_url, state='pr_opened', candidate=self.pr_head)
+        self.assertTrue(pull_inbox._sync_tracked_head(self.store, single_url, self.pr_head, new_head))
+        self.assertEqual(new_head, self.store.job(single_job)['candidate'])
+
+    def test_requeue_accepts_and_syncs_already_pushed_sf_conflict_resolution_commit(self):
+        # Set up a tracked job whose task_outputs.head is still self.pr_head, and whose objects.git
+        # was cloned BEFORE the conflict-resolution commit was pushed to remote.
+        job_id = self.factory.submit('conflict-demo', 'Tracked requeue', 'tracked-requeue')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.root, 'clone', '--bare', self.remote, bare)
+        plan = dict(
+            tasks=[dict(id='backend', depends_on=[])],
+            proofs=[dict(id='p1', owner='backend', criterion='OK', expected='ok', command=['true'])],
+            checks=[['true']],
+        )
+        self.store.record(job_id, 'verified', state='verified', candidate=self.pr_head, plan=json.dumps(plan))
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'backend', self.dev_head, self.pr_head, self.pr_head, 'dev', self.pr['html_url']),
+            )
+
+        # Push an SF conflict-resolution merge commit onto feat/pr-1 without updating task_outputs.head
+        git(self.repo, 'checkout', 'feat/pr-1')
+        subprocess.run(['git', 'merge', '--no-commit', '--no-ff', 'dev'], cwd=self.repo, capture_output=True)
+        (self.repo / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+        git(self.repo, 'add', 'notes.txt')
+        git(
+            self.repo,
+            '-c', 'user.name=SoftwareFactory',
+            '-c', 'user.email=agent@softwarefactory.local',
+            'commit', '--no-edit', '-m', 'Merge dev into feat/pr-1 (conflits résolus par SoftwareFactory)',
+        )
+        resolved_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'push', 'origin', 'feat/pr-1')
+        git(self.remote, 'update-ref', 'refs/pull/1/head', resolved_head)
+        self.pr['head']['sha'] = resolved_head
+        self.pr['mergeable'] = True
+
+        verify_calls = []
+
+        def fake_verify(store, repo, remote, slug, path, item, pr, job, task, *, force):
+            verify_calls.append((item['head'], force))
+            return 'ok', pr
+
+        class ApproveReviewer:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                assert role == 'merge-reviewer'
+                return {'approve': True, 'reason': 'Fusion propre', 'checks': [], 'findings': []}
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox._verify_pr_for_merge', side_effect=fake_verify),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=ApproveReviewer()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('merged', row['state'], row)
+        self.assertEqual([(resolved_head, True)], verify_calls)
+        _, _, synced_head = pull_inbox.tracked_job(self.store, self.pr['html_url'])
+        self.assertEqual(resolved_head, synced_head)
+
+    def test_requeue_rejects_external_non_sf_commit_push_on_tracked_pr(self):
+        job_id = self.factory.submit('conflict-demo', 'Tracked external push', 'tracked-external')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.root, 'clone', '--bare', self.remote, bare)
+        self.store.record(job_id, 'verified', state='verified', candidate=self.pr_head)
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'backend', self.dev_head, self.pr_head, self.pr_head, 'dev', self.pr['html_url']),
+            )
+
+        # Push an external (non-SF) commit on top of feat/pr-1
+        git(self.repo, 'checkout', 'feat/pr-1')
+        (self.repo / 'extra.txt').write_text('unreviewed external edit\n')
+        git(self.repo, 'add', 'extra.txt')
+        git(
+            self.repo,
+            '-c', 'user.name=External',
+            '-c', 'user.email=external@example.com',
+            'commit', '-m', 'manual tweak',
+        )
+        external_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'push', 'origin', 'feat/pr-1')
+        git(self.remote, 'update-ref', 'refs/pull/1/head', external_head)
+        self.pr['head']['sha'] = external_head
+        self.pr['mergeable'] = True
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter') as adapter_mock,
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertIn('La demande SoftwareFactory attend sa validation pour cette version.', row['detail'])
+        _, _, tracked_head = pull_inbox.tracked_job(self.store, self.pr['html_url'])
+        self.assertEqual(self.pr_head, tracked_head)
+        adapter_mock.assert_not_called()
+
+        # Even a spoofed single-parent commit with SF email and marker must be rejected
+        git(self.repo, 'checkout', self.pr_head)
+        (self.repo / 'spoof.txt').write_text('spoof\n')
+        git(self.repo, 'add', 'spoof.txt')
+        git(
+            self.repo,
+            '-c', 'user.name=SoftwareFactory',
+            '-c', 'user.email=agent@softwarefactory.local',
+            'commit', '-m', 'Merge dev into feat/pr-1 (conflits résolus par SoftwareFactory)',
+        )
+        spoof_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'push', '-f', 'origin', f'{spoof_head}:refs/heads/feat/pr-1')
+        git(self.remote, 'update-ref', 'refs/pull/1/head', spoof_head)
+        self.assertFalse(
+            pull_inbox._is_sf_conflict_resolution(bare, str(self.remote), 1, self.pr_head, spoof_head)
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
