@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from softwarefactory import Factory
 from softwarefactory.checks import _sbpl_quote, _seatbelt_profile, sandbox_check
 from softwarefactory.process import git
-from softwarefactory.sandbox_env import local_node_modules, normalize_command, prepared_sandbox
+from softwarefactory.sandbox_env import base_env, local_node_modules, normalize_command, prepared_sandbox
 
 
 class SandboxEnvTest(unittest.TestCase):
@@ -30,6 +31,36 @@ class SandboxEnvTest(unittest.TestCase):
                          normalize_command(['swift', 'test', '--disable-sandbox']))
         self.assertEqual(['python3', '-m', 'unittest'], normalize_command(['python3', '-m', 'unittest']))
 
+    def test_base_env_preserves_go_module_cache_vars(self):
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': '/usr/bin',
+                'HOME': '/tmp/home',
+                'GOPATH': '/custom/gopath',
+                'GOMODCACHE': '/custom/gomodcache',
+                'UNRELATED_SECRET': 'should-not-leak',
+            },
+            clear=True,
+        ):
+            env = base_env()
+            self.assertEqual('/custom/gopath', env['GOPATH'])
+            self.assertEqual('/custom/gomodcache', env['GOMODCACHE'])
+            self.assertNotIn('UNRELATED_SECRET', env)
+            with prepared_sandbox(self.repo) as sandbox_env:
+                self.assertEqual('/custom/gopath', sandbox_env['GOPATH'])
+                self.assertEqual('/custom/gomodcache', sandbox_env['GOMODCACHE'])
+                go_cache = Path(sandbox_env['GOCACHE'])
+                self.assertTrue(go_cache.is_dir())
+                self.assertTrue(go_cache.resolve().is_relative_to(self.repo.resolve()))
+                (go_cache / 'probe').write_text('ok')
+            self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
+
+        with patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True):
+            env = base_env()
+            self.assertNotIn('GOPATH', env)
+            self.assertNotIn('GOMODCACHE', env)
+
     def test_prepared_sandbox_injects_writable_caches_and_cleans_scratch(self):
         (self.repo / 'README.md').write_text('ok\n')
         git(self.repo, 'add', '.')
@@ -41,16 +72,48 @@ class SandboxEnvTest(unittest.TestCase):
                 [
                     sys.executable, '-c',
                     'import os, pathlib; '
+                    'root = pathlib.Path.cwd().resolve(); '
                     'paths = [os.environ["CLANG_MODULE_CACHE_PATH"], os.environ["SWIFTPM_MODULECACHE_OVERRIDE"], '
-                    'os.environ["SWIFT_PACKAGE_CACHE_PATH"], os.environ["XDG_CACHE_HOME"]]; '
-                    'assert all(pathlib.Path(p).is_dir() for p in paths); '
-                    'pathlib.Path(paths[0], "probe.pcm").write_text("ok")',
+                    'os.environ["SWIFT_PACKAGE_CACHE_PATH"], os.environ["XDG_CACHE_HOME"], os.environ["GOCACHE"]]; '
+                    'assert all(pathlib.Path(p).is_dir() and pathlib.Path(p).resolve().is_relative_to(root) for p in paths); '
+                    'pathlib.Path(paths[0], "probe.pcm").write_text("ok"); '
+                    'pathlib.Path(os.environ["GOCACHE"], "probe").write_text("ok")',
                 ],
                 log,
                 None,
                 lock.fileno(),
                 repo=str(self.repo),
             )
+        self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
+        self.assertEqual('', git(self.repo, 'status', '--porcelain'))
+
+    @unittest.skipUnless(shutil.which('go'), 'go requis')
+    def test_sandbox_check_runs_go_test_with_writable_gocache(self):
+        (self.repo / 'go.mod').write_text('module example.com/sfcheck\n\ngo 1.21\n')
+        (self.repo / 'sample_test.go').write_text(
+            'package sfcheck\n\n'
+            'import "testing"\n\n'
+            'func TestSample(t *testing.T) {\n'
+            '\tif 1+1 != 2 {\n'
+            '\t\tt.Fatal("unexpected math")\n'
+            '\t}\n'
+            '}\n'
+        )
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        log = self.root / 'go-test.log'
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(
+                self.repo,
+                ['go', 'test', './...'],
+                log,
+                None,
+                lock.fileno(),
+                repo=str(self.repo),
+            )
+        output = log.read_text()
+        self.assertIn('ok', output)
+        self.assertIn('example.com/sfcheck', output)
         self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
         self.assertEqual('', git(self.repo, 'status', '--porcelain'))
 
