@@ -110,6 +110,103 @@ class WebHealthTest(unittest.TestCase):
         self.assertIn('/avatars/missing-lazy.png', joined)
         self.assertIn('HTTP 404', joined)
 
+    def test_opacity_zero_lazy_image_revealed_after_raf_passes_web_health(self):
+        buf = io.BytesIO()
+        Image.new('RGB', (80, 80), (65, 105, 225)).save(buf, format='PNG')
+        valid_png = buf.getvalue()
+        report = self._run_health({
+            'avatars/fade.png': valid_png,
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.spacer{height:3200px}#fade{opacity:0}</style>'
+                '<main><h1>Accueil</h1><div class="spacer"></div>'
+                '<img id="fade" src="/avatars/fade.png" alt="fade" width="80" height="80" loading="lazy">'
+                '<img src="/avatars/hidden-missing.png" alt="caché" width="80" height="80" loading="lazy" style="display:none">'
+                '<img src="/avatars/invisible-missing.png" alt="invisible" width="80" height="80" loading="lazy" style="visibility:hidden">'
+                '</main>'
+                '<script>requestAnimationFrame(() => requestAnimationFrame(() => {'
+                'document.getElementById("fade").style.opacity = "1";'
+                '}));</script>'
+            ),
+        })
+        self.assertEqual('passed', report['state'], report['errors'])
+        self.assertEqual([], report['errors'])
+
+    def test_dynamically_appended_images_on_raf_pass_when_valid_and_fail_when_missing(self):
+        buf = io.BytesIO()
+        Image.new('RGB', (80, 80), (220, 120, 40)).save(buf, format='PNG')
+        valid_png = buf.getvalue()
+        valid_report = self._run_health({
+            'avatars/dynamic.png': valid_png,
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.spacer{height:3200px}</style>'
+                '<main><h1>Accueil</h1><div class="spacer"></div><div id="slot"></div></main>'
+                '<script>requestAnimationFrame(() => requestAnimationFrame(() => {'
+                'const img = document.createElement("img");'
+                'img.src = "/avatars/dynamic.png"; img.alt = "dynamique"; img.width = 80; img.height = 80;'
+                'img.loading = "lazy"; document.getElementById("slot").appendChild(img);'
+                '}));</script>'
+            ),
+        })
+        self.assertEqual('passed', valid_report['state'], valid_report['errors'])
+        self.assertEqual([], valid_report['errors'])
+
+        broken_report = self._run_health({
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.spacer{height:3200px}</style>'
+                '<main><h1>Accueil</h1><div class="spacer"></div><div id="slot"></div></main>'
+                '<script>requestAnimationFrame(() => requestAnimationFrame(() => {'
+                'const img = document.createElement("img");'
+                'img.src = "/avatars/missing-dynamic.png"; img.alt = "manquant"; img.width = 80; img.height = 80;'
+                'img.loading = "lazy"; document.getElementById("slot").appendChild(img);'
+                '}));</script>'
+            ),
+        })
+        self.assertEqual('failed', broken_report['state'])
+        joined = '\n'.join(broken_report['errors'])
+        self.assertIn('image cassée', joined)
+        self.assertIn('/avatars/missing-dynamic.png', joined)
+        self.assertIn('HTTP 404', joined)
+
+    def test_settle_loop_breaks_early_retries_unsettled_and_bounds_passes(self):
+        from softwarefactory.design import browser
+
+        class FakePage:
+            def __init__(self, settle_results, unsettled_results):
+                self.settle_results = list(settle_results)
+                self.unsettled_results = list(unsettled_results)
+                self.settle_calls = 0
+                self.unsettled_calls = 0
+
+            def wait_for_function(self, expr):
+                self.waited = expr
+
+            def evaluate(self, script):
+                if script == browser.SETTLE_IMAGES_SCRIPT:
+                    self.settle_calls += 1
+                    return self.settle_results.pop(0)
+                if script == browser.HAS_UNSETTLED_IMAGES_SCRIPT:
+                    self.unsettled_calls += 1
+                    return self.unsettled_results.pop(0)
+                return None
+
+        fast = FakePage([{'pending': 0, 'timedOut': False}], [False])
+        browser._settle(fast)
+        self.assertEqual(1, fast.settle_calls)
+        self.assertEqual(1, fast.unsettled_calls)
+
+        delayed = FakePage(
+            [{'pending': 0, 'timedOut': False}, {'pending': 1, 'timedOut': False}, {'pending': 0, 'timedOut': False}],
+            [True],
+        )
+        browser._settle(delayed)
+        self.assertEqual(3, delayed.settle_calls)
+        self.assertEqual(1, delayed.unsettled_calls)
+
+        timed_out = FakePage([{'pending': 1, 'timedOut': True}], [])
+        browser._settle(timed_out)
+        self.assertEqual(1, timed_out.settle_calls)
+        self.assertEqual(0, timed_out.unsettled_calls)
+
     def test_catches_failed_app_origin_request_cleanly(self):
         report = self._run_health({
             'index.html': (

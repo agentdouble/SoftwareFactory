@@ -59,8 +59,9 @@ RUNTIME_HEALTH_SCRIPT = """() => {
 }"""
 SETTLE_IMAGES_SCRIPT = """async () => {
   const pending = [];
+  let loadingCount = 0;
   for (const img of document.querySelectorAll('img')) {
-    if (!img.checkVisibility({opacityProperty: true, visibilityProperty: true})) continue;
+    if (!img.checkVisibility({opacityProperty: false, visibilityProperty: true})) continue;
     const picture = img.closest('picture');
     const hasPictureSource = Boolean(
       picture &&
@@ -74,6 +75,7 @@ SETTLE_IMAGES_SCRIPT = """async () => {
     );
     if (!hasSource) continue;
     if (!img.complete) {
+      loadingCount += 1;
       pending.push(new Promise(resolve => {
         let settled = false;
         const cleanup = () => {
@@ -108,12 +110,44 @@ SETTLE_IMAGES_SCRIPT = """async () => {
       pending.push(img.decode().catch(() => {}));
     }
   }
-  if (!pending.length) return;
-  await Promise.race([
-    Promise.all(pending),
-    new Promise(resolve => setTimeout(resolve, 5000)),
-  ]);
+  if (!pending.length) return {pending: 0, timedOut: false};
+  let timedOut = false;
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.all(pending),
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 5000);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+  return {pending: loadingCount, timedOut};
 }"""
+HAS_UNSETTLED_IMAGES_SCRIPT = """() => {
+  for (const img of document.querySelectorAll('img')) {
+    if (!img.checkVisibility({opacityProperty: false, visibilityProperty: true})) continue;
+    const picture = img.closest('picture');
+    const hasPictureSource = Boolean(
+      picture &&
+      [...picture.querySelectorAll('source[srcset]')].some(s => (s.getAttribute('srcset') || '').trim())
+    );
+    const hasSource = Boolean(
+      (img.getAttribute('src') || '').trim() ||
+      (img.getAttribute('srcset') || '').trim() ||
+      img.currentSrc ||
+      hasPictureSource
+    );
+    if (!hasSource) continue;
+    if (!img.complete) return true;
+  }
+  return false;
+}"""
+MAX_SETTLE_IMAGE_PASSES = 3
 EXPLORE_TARGETS_SCRIPT = """() => {
   const links = [];
   const seenHref = new Set();
@@ -244,8 +278,13 @@ def rendered(page, view):
 def _settle(page):
     page.wait_for_function("document.fonts.status === 'loaded'")
     page.evaluate('new Promise(ok => requestAnimationFrame(ok))')
-    page.evaluate(SETTLE_IMAGES_SCRIPT)
-    page.evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
+    for pass_index in range(MAX_SETTLE_IMAGE_PASSES):
+        settled = page.evaluate(SETTLE_IMAGES_SCRIPT)
+        page.evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
+        if settled.get('timedOut') or pass_index == MAX_SETTLE_IMAGE_PASSES - 1:
+            break
+        if not settled.get('pending') and not page.evaluate(HAS_UNSETTLED_IMAGES_SCRIPT):
+            break
 
 
 def _run_actions(page, actions):
