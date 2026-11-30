@@ -656,8 +656,8 @@ class MergeConflictResolverTests(unittest.TestCase):
 
         verify_calls = []
 
-        def fake_verify(store, repo, remote, slug, path, item, pr, job, task, *, force):
-            verify_calls.append((item['head'], force))
+        def fake_verify(store, repo, remote, slug, path, item, pr, job, task, *, force, expected_base=None):
+            verify_calls.append((item['head'], force, expected_base))
             return 'ok', pr
 
         class ApproveReviewer:
@@ -677,7 +677,7 @@ class MergeConflictResolverTests(unittest.TestCase):
 
         row, = merge_queue.entries(self.store, self.slug)
         self.assertEqual('merged', row['state'], row)
-        self.assertEqual([(resolved_head, True)], verify_calls)
+        self.assertEqual([(resolved_head, True, self.dev_head)], verify_calls)
         _, _, synced_head = pull_inbox.tracked_job(self.store, self.pr['html_url'])
         self.assertEqual(resolved_head, synced_head)
 
@@ -741,6 +741,144 @@ class MergeConflictResolverTests(unittest.TestCase):
         self.assertFalse(
             pull_inbox._is_sf_conflict_resolution(bare, str(self.remote), 1, self.pr_head, spoof_head)
         )
+
+    def test_verify_pr_for_merge_retries_until_stale_merge_ref_catches_up_to_live_dev(self):
+        # Create PR #2 branched from pre-sibling dev (stale_base) adding a non-conflicting file.
+        # Live refs/heads/dev on self.remote is already at self.dev_head (after a sibling PR merged).
+        stale_base = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        git(self.repo, 'checkout', '-b', 'feat/pr-2', stale_base)
+        (self.repo / 'pr2.txt').write_text('from-pr-2\n')
+        git(self.repo, 'add', 'pr2.txt')
+        git(self.repo, 'commit', '-m', 'pr2 change')
+        pr2_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'push', 'origin', 'feat/pr-2')
+        git(self.remote, 'update-ref', 'refs/pull/2/head', pr2_head)
+
+        # Stale GitHub merge ref built against stale_base instead of live self.dev_head
+        stale_tree = git(self.remote, 'merge-tree', '--write-tree', stale_base, pr2_head)
+        stale_merge = git(
+            self.remote,
+            '-c', 'user.name=GitHub',
+            '-c', 'user.email=gh@example.com',
+            'commit-tree', stale_tree,
+            '-p', stale_base,
+            '-p', pr2_head,
+            '-m', 'Stale merge PR #2',
+        )
+        git(self.remote, 'update-ref', 'refs/pull/2/merge', stale_merge)
+
+        # Fresh combined merge commit built against live self.dev_head
+        fresh_tree = git(self.remote, 'merge-tree', '--write-tree', self.dev_head, pr2_head)
+        fresh_merge = git(
+            self.remote,
+            '-c', 'user.name=GitHub',
+            '-c', 'user.email=gh@example.com',
+            'commit-tree', fresh_tree,
+            '-p', self.dev_head,
+            '-p', pr2_head,
+            '-m', 'Fresh merge PR #2',
+        )
+
+        job_id = self.factory.submit('conflict-demo', 'Stale merge ref retry', 'stale-ref-retry')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.root, 'clone', '--bare', self.remote, bare)
+        pr2_url = f'https://github.com/{self.slug}/pull/2'
+        plan = dict(
+            tasks=[dict(id='task-2', depends_on=[])],
+            proofs=[],
+            checks=[['true']],
+        )
+        self.store.record(job_id, 'verified', state='verified', candidate=pr2_head, plan=json.dumps(plan))
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'task-2', stale_base, pr2_head, pr2_head, 'dev', pr2_url),
+            )
+
+        pr2 = {
+            'number': 2,
+            'title': 'PR #2',
+            'state': 'open',
+            'draft': False,
+            'merged': False,
+            'mergeable': True,
+            'html_url': pr2_url,
+            'head': {'sha': pr2_head, 'ref': 'feat/pr-2', 'repo': {'full_name': self.slug}},
+            'base': {'sha': stale_base, 'ref': 'dev', 'repo': {'full_name': self.slug}},
+        }
+        item = dict(slug=self.slug, number=2, head=pr2_head)
+        gh_info = {
+            'state': 'OPEN',
+            'baseRefName': 'dev',
+            'baseRefOid': stale_base,
+            'headRefOid': pr2_head,
+            'isCrossRepository': False,
+        }
+        api_refreshes = [0]
+        checked_shas = []
+        checked_contents = []
+        sleep_calls = []
+
+        def fake_pull_api(repo, path, data=None, method='GET', pages=False):
+            self.assertEqual(f'repos/{self.slug}/pulls/2', path)
+            api_refreshes[0] += 1
+            if api_refreshes[0] >= 2:
+                # GitHub finishes recomputing baseRefOid and refs/pull/2/merge against live dev
+                pr2['base']['sha'] = self.dev_head
+                gh_info['baseRefOid'] = self.dev_head
+                git(self.remote, 'update-ref', 'refs/pull/2/merge', fresh_merge)
+            return json.loads(json.dumps(pr2))
+
+        def fake_pr_gh(repo, *args):
+            return json.dumps(gh_info)
+
+        def fake_evidence_api(repo, path, payload=None, pages=False):
+            if path == 'user':
+                return {'login': 'runner'}
+            if pages:
+                return [[]]
+            if '/statuses/' in path:
+                return {}
+            return {'user': {'login': 'runner'}, 'body': payload['body'], 'html_url': f'{pr2_url}#issuecomment-1'}
+
+        def fake_run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=None):
+            checked_shas.append(sha)
+            checked_contents.append((
+                (checkout / 'notes.txt').read_text(),
+                (checkout / 'pr2.txt').read_text(),
+            ))
+
+        with (
+            patch('softwarefactory.pull_inbox.api', side_effect=fake_pull_api),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=sleep_calls.append),
+            patch('softwarefactory.pr_verification.gh', side_effect=fake_pr_gh),
+            patch('softwarefactory.github_evidence.api', side_effect=fake_evidence_api),
+            patch('softwarefactory.pr_verification.run_proofs', return_value=[]),
+            patch('softwarefactory.pr_verification.run_checks', side_effect=fake_run_checks),
+        ):
+            status, refreshed = pull_inbox._verify_pr_for_merge(
+                self.store,
+                self.repo,
+                str(self.remote),
+                self.slug,
+                f'repos/{self.slug}/pulls/2',
+                item,
+                pr2,
+                self.store.job(job_id),
+                'task-2',
+                force=False,
+                expected_base=self.dev_head,
+            )
+
+        self.assertEqual('ok', status)
+        self.assertEqual(self.dev_head, refreshed['base']['sha'])
+        self.assertEqual(2, api_refreshes[0])
+        self.assertEqual([0.5, 1.0], sleep_calls)
+        self.assertEqual([fresh_merge], checked_shas)
+        self.assertEqual(1, len(checked_contents))
+        self.assertIn('line-from-dev', checked_contents[0][0])
+        self.assertEqual('from-pr-2\n', checked_contents[0][1])
 
 
 if __name__ == '__main__':

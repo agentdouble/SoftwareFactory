@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError
-from softwarefactory.pr_verification import verify_pull_requests
+from softwarefactory.pr_verification import merge_revision, verify_pull_requests
 from softwarefactory.process import git
 
 
@@ -367,3 +367,39 @@ class MergeProofTest(unittest.TestCase):
             self.assertIn('Contrôles d’intégration · réussis.', comments[-1]['body'])
             check_passed_shas = [json.loads(e['detail'])[0] for e in self.store.events(job_id) if e['kind'] == 'check_passed']
             self.assertIn(combined_merge, check_passed_shas)
+
+    def test_merge_revision_rejects_stale_base_ref_oid_after_dev_advances(self):
+        # Simulate a sibling PR merging onto refs/heads/dev while GitHub's PR #9 still reports
+        # stale baseRefOid=self.base and refs/pull/9/merge still has parents [self.base, self.head].
+        git(self.repo, 'switch', 'dev')
+        (self.repo / 'sibling.txt').write_text('from-sibling')
+        git(self.repo, 'add', 'sibling.txt')
+        git(self.repo, 'commit', '-m', 'sibling merge on dev')
+        advanced_dev = git(self.repo, 'rev-parse', 'HEAD')
+        self.assertNotEqual(self.base, advanced_dev)
+
+        pr = dict(name=None, url='https://github.com/test/app/pull/9', head=self.head, base='dev')
+        with self.assertRaises(FactoryError) as ctx:
+            merge_revision(str(self.repo), self.bare, str(self.repo), 'test/app', pr)
+        self.assertEqual(
+            'le commit de fusion ne correspond pas aux versions courantes de la PR',
+            str(ctx.exception),
+        )
+
+        # When expected_base lags behind live refs/heads/dev, report target advance explicitly
+        with self.assertRaises(FactoryError) as ctx:
+            merge_revision(str(self.repo), self.bare, str(self.repo), 'test/app', pr, expected_base=self.base)
+        self.assertEqual('la cible ou la PR a avancé pendant la vérification', str(ctx.exception))
+
+        # verify_pull_requests must NOT execute proofs or checks on the stale merge commit
+        with (
+            patch('softwarefactory.pr_verification.run_proofs') as run_proofs_mock,
+            patch('softwarefactory.pr_verification.run_checks') as run_checks_mock,
+        ):
+            result = self.verify()
+        self.assertEqual('inconclusive', result['state'])
+        self.assertIn('le commit de fusion ne correspond pas aux versions courantes de la PR', result['detail'])
+        run_proofs_mock.assert_not_called()
+        run_checks_mock.assert_not_called()
+        self.assertEqual([], self.statuses)
+        self.assertEqual([], self.comments)

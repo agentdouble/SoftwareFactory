@@ -33,7 +33,7 @@ def pull_requests(store, job):
     return rows
 
 
-def merge_revision(repo, bare, url, slug, pr):
+def merge_revision(repo, bare, url, slug, pr, *, expected_base=None):
     parsed = urlparse(pr['url'])
     match = re.fullmatch('/' + re.escape(slug) + r'/pull/(\d+)/?', parsed.path, re.I)
     if parsed.hostname != 'github.com' or not match:
@@ -46,6 +46,13 @@ def merge_revision(repo, bare, url, slug, pr):
     if (info['state'] != 'OPEN' or info['isCrossRepository'] or info['baseRefName'] != pr['base']
             or info['headRefOid'] != pr['head']):
         raise FactoryError('la PR a changé de tête, de cible ou d’état')
+    base_listing = git(bare, 'ls-remote', '--heads', url, f"refs/heads/{pr['base']}").split()
+    live_base = base_listing[0] if base_listing else ''
+    if expected_base and live_base and live_base != expected_base:
+        raise FactoryError('la cible ou la PR a avancé pendant la vérification')
+    target_base = live_base or expected_base or ''
+    if target_base and info['baseRefOid'] != target_base:
+        raise FactoryError('le commit de fusion ne correspond pas aux versions courantes de la PR')
     ref = 'refs/pull/' + number + '/merge'
     listing = git(bare, 'ls-remote', url, ref).split()
     if not listing:
@@ -148,10 +155,10 @@ def applicable_checks(job, *, include_global=True):
     return list((job.get('plan') or {}).get('checks') or [])
 
 
-def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
+def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force, expected_base=None):
     key = job['id']
     repo = job['profile']['repo']
-    revision = merge_revision(repo, bare, url, slug, pr)
+    revision = merge_revision(repo, bare, url, slug, pr, expected_base=expected_base)
     include_global = not _has_unmerged_sibling_tasks(store, job, bare, slug, revision['base'], pr['name'])
     proofs = applicable_proofs(job, pr['name'], include_global=include_global)
     checks = applicable_checks(job, include_global=include_global)
@@ -216,7 +223,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     except (FactoryError, OSError) as exc:
         state = 'failed'
         diagnosis = str(exc)
-    if merge_revision(repo, bare, url, slug, pr) != revision:
+    if merge_revision(repo, bare, url, slug, pr, expected_base=expected_base) != revision:
         raise FactoryError('la cible ou la PR a avancé pendant la vérification')
     report = publish_report(repo, slug, key, revision, state, design_rows + rows, check_state)
     commit_status(repo, slug, sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)

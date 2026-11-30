@@ -225,8 +225,8 @@ def _refresh_pr_mergeable(repo, path, pr, *, attempts=4, delay=0.5):
     return current
 
 
-def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *, force):
-    delays = (0.5, 1.0, 1.5, 2.0, 2.0)
+def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *, force, expected_base=None):
+    delays = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0)
     current = pr
     for idx in range(len(delays) + 1):
         try:
@@ -240,6 +240,7 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                     dict(name=task, url=current['html_url'], head=item['head'], base='dev'),
                     fd,
                     force=force,
+                    expected_base=expected_base,
                 )
         except FactoryError as exc:
             if not _is_transient_merge_ref_error(exc) or idx >= len(delays):
@@ -250,6 +251,7 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                 return 'merged', current
             if current.get('mergeable') is False:
                 return 'conflict', current
+            expected_base = _remote_dev_sha(repo, remote) or expected_base
             time.sleep(delays[idx])
             continue
         if result['state'] != 'passed':
@@ -632,7 +634,17 @@ def merge(store, repo, item, lock_fd):
                     _sync_tracked_head(store, pr['html_url'], expected, item['head'])
             if has_verifiable_plan(job):
                 status, pr = _verify_pr_for_merge(
-                    store, repo, remote, slug, path, item, pr, job, task, force=force_verify
+                    store,
+                    repo,
+                    remote,
+                    slug,
+                    path,
+                    item,
+                    pr,
+                    job,
+                    task,
+                    force=force_verify,
+                    expected_base=live_base or None,
                 )
                 if status == 'merged':
                     return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
