@@ -43,6 +43,7 @@ SYNC_EVENTS = frozenset({
     'review_started',
     'question',
     'answer',
+    'user_note',
     'design_answer',
     'resumed',
     'revision_requested',
@@ -292,12 +293,44 @@ def request_title_and_description(request):
     return title, description
 
 
+def ticket_replies(ticket):
+    raw = ticket.get('replies')
+    replies = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, str):
+                text = entry.strip()
+                if text:
+                    replies.append(text)
+            elif isinstance(entry, dict):
+                author = str(entry.get('author') or 'user').strip().lower()
+                if author == 'agent':
+                    continue
+                text = str(entry.get('text') or '').strip()
+                if text:
+                    replies.append(text)
+    if not ticket.get('job_id'):
+        pending = str(ticket.get('review_feedback') or '').strip()
+        if pending and pending not in replies:
+            replies.append(pending)
+    return replies
+
+
 def ticket_request(ticket):
     title = str(ticket.get('title') or '').strip()
     description = str(ticket.get('description') or '').strip()
     if title and description:
-        return f'{title}\n\n{description}'
-    return title or description
+        base = f'{title}\n\n{description}'
+    else:
+        base = title or description
+    replies = ticket_replies(ticket)
+    if not replies:
+        return base
+    notes = '\n'.join(f'- {note}' for note in replies)
+    header = 'Précisions utilisateur (à prendre en compte impérativement) :'
+    if not base:
+        return f'{header}\n{notes}'
+    return f'{base}\n\n{header}\n{notes}'
 
 
 def _job_prs_and_branch(store, job_data, events):
@@ -495,6 +528,9 @@ def sync_job(store, job_id, *, create_if_missing=False, kanban_file=None):
             if link is None:
                 _save_link(store, job_id, ticket.get('id') or str(uuid.uuid4()).upper(), 'kanban')
             projection = job_projection(store, job_data)
+            if controller_present(store.home, job_id) and str(ticket.get('review_feedback') or '').strip():
+                base_progress = projection.get('progress') or 'En cours'
+                projection['progress'] = _clean_text(f'{base_progress} · Retour en file', limit=140)
             _apply_projection(ticket, job_data, projection)
         elif link is None and create_if_missing:
             new_id = str(uuid.uuid4()).upper()
@@ -813,6 +849,8 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
     if working or queued:
         target_num = working[0] if working else queued[0]
         label = f'Fusion en cours · PR #{target_num}' if working else f'Fusion en file · PR #{target_num}'
+        if working and str(ticket.get('review_feedback') or '').strip():
+            label = f'{label} · Retour en file'
         before = (ticket.get('progress'), ticket.get('needs_attention'), ticket.get('error'))
         ticket['progress'] = label
         ticket.pop('needs_attention', None)
@@ -830,6 +868,21 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
             ticket['error'] = message
             ticket['progress'] = 'Fusion bloquée'
             ticket['updated_at'] = _utc_now()
+
+
+def _has_working_merge(factory, ticket):
+    pr_numbers = _ticket_pr_numbers(factory.store, ticket)
+    if not pr_numbers:
+        return False
+    try:
+        repo_root, _ = _ticket_repo_and_project(factory, ticket)
+    except (FactoryError, OSError, ValueError):
+        return False
+    _, slug = github_origin(repo_root)
+    if not slug:
+        return False
+    entries = {row['number']: row for row in merge_queue.entries(factory.store, slug)}
+    return any(num in entries and entries[num]['state'] == 'working' for num in pr_numbers)
 
 
 def _cleanup_abandoned_blocked_merges(factory, ticket):
@@ -881,6 +934,7 @@ def sync_board(
     submitted = []
     resumed = []
     revised = []
+    noted = []
     launched = []
     merged_queued = []
     merges_launched = []
@@ -949,12 +1003,13 @@ def sync_board(
                 ticket['job_id'] = job_id
                 ticket.pop('needs_attention', None)
                 ticket.pop('error', None)
+                ticket.pop('review_feedback', None)
                 if not ticket.get('project_name'):
                     ticket['project_name'] = project
                 ticket['updated_at'] = _utc_now()
                 submitted.append({'ticket_id': ticket_id, 'job_id': job_id, 'project': project})
 
-            # Step B: Detect user-driven feedback (Review changes / clarify reply) and drag-to-Todo retries
+            # Step B: Detect user-driven feedback (Review changes / clarify reply / pre-run notes) and drag-to-Todo retries
             for ticket in tickets:
                 if not isinstance(ticket, dict):
                     continue
@@ -970,19 +1025,17 @@ def sync_board(
                 live = controller_present(store.home, job_id)
                 raw_feedback = str(ticket.get('review_feedback') or '').strip()
                 if raw_feedback:
+                    if live or _has_working_merge(factory, ticket):
+                        continue
                     ticket.pop('review_feedback', None)
                     ticket['updated_at'] = _utc_now()
-                    if live:
-                        message = 'Exécution déjà en cours — réessayer une fois terminée.'
-                        ticket['needs_attention'] = True
-                        ticket['error'] = message
-                        feedback_error_ids.add(job_id)
-                        errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
-                        continue
                     try:
                         if job_data['state'] == 'clarify':
                             factory.answer(job_id, raw_feedback)
                             revised.append(job_id)
+                        elif job_data['state'] in ('queued', 'retry', 'design_resume', 'verify_resume'):
+                            factory.add_note(job_id, raw_feedback)
+                            noted.append(job_id)
                         elif job_data['state'] in ('verified', 'approved', 'pr_opened', 'failed'):
                             factory.revise(job_id, raw_feedback)
                             revised.append(job_id)
@@ -1080,6 +1133,9 @@ def sync_board(
                     _apply_projection(ticket, job_data, projection, force_status='todo')
                 else:
                     projection = job_projection(store, job_data, running_count=running_count)
+                    if live and str(ticket.get('review_feedback') or '').strip():
+                        base_progress = projection.get('progress') or 'En cours'
+                        projection['progress'] = _clean_text(f'{base_progress} · Retour en file', limit=140)
                     _apply_projection(ticket, job_data, projection)
 
             # Step E: Handle Merge column (enqueue & track merger agent) and clean up abandoned blocked merges
@@ -1139,6 +1195,7 @@ def sync_board(
         'submitted': submitted,
         'resumed': resumed,
         'revised': revised,
+        'noted': noted,
         'launched': launched,
         'merged_queued': merged_queued,
         'merges_launched': merges_launched,
@@ -1175,6 +1232,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['launched']
             or result['resumed']
             or result['revised']
+            or result['noted']
             or result['merged_queued']
             or result['merges_launched']
             or result['ideas_launched']

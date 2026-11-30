@@ -95,6 +95,7 @@ class Factory:
                                                   if e['kind'] == 'pr_screenshots')}
         data['pr_screenshots'] = list(latest_previews.values())
         data['signals'] = self.store.signals(job)
+        data['user_notes'] = [e['detail'] for e in data['events'] if e['kind'] == 'user_note']
         data['revisions'] = [e['detail'] for e in data['events'] if e['kind'] == 'revision_requested']
         data['task_prs'] = self.store.task_prs(job)
         data['artifacts'] = str(self.store.directory(job))
@@ -113,6 +114,29 @@ class Factory:
                 return
             self.store.record(job, 'answer', answer, state='queued', plan=None, feedback='',
                               attempt=0)
+
+    def add_note(self, job, note):
+        text = str(note or '').strip()
+        if not text:
+            raise FactoryError('Une précision utilisateur est requise.')
+        with self.store.claim(job):
+            data = self.store.job(job)
+            state = data['state']
+            if state == 'queued':
+                self.store.record(job, 'user_note', text)
+                return
+            if state in ('retry', 'design_resume', 'verify_resume'):
+                existing = str(data.get('feedback') or '').strip()
+                merged = f'{existing}\n\n{text}' if existing and text not in existing else text
+                self.store.record(
+                    job,
+                    'revision_requested',
+                    text,
+                    state='retry',
+                    feedback=merged,
+                )
+                return
+            raise FactoryError(f"Impossible d’ajouter une note dans l’état {state}.")
 
     def resume(self, job, feedback=''):
         with self.store.claim(job):
@@ -278,6 +302,7 @@ class Factory:
         git(bare, 'worktree', 'add', '--detach', workspace, base)
         plan = job['plan']
         events = self.store.events(key)
+        user_notes = [e['detail'] for e in events if e['kind'] == 'user_note']
         revisions = [e['detail'] for e in events if e['kind'] == 'revision_requested']
         pending_revision = None
         for ev in reversed(events):
@@ -310,6 +335,7 @@ class Factory:
             'design': {k: profile['design'].get(k) for k in ('font', 'references', 'views')} if 'design' in profile else None,
             'signals': self.store.signals(key), 'clarifications': [event['detail'] for event in events
                                                          if event['kind'] in ('question', 'answer')],
+            'user_notes': user_notes,
             'revisions': revisions,
             'existing_task_ids': [p['task'] for p in self.store.task_prs(key)],
             'feedback': job['feedback'], 'protected_paths': profile['protected'],
@@ -357,6 +383,7 @@ class Factory:
                 '(empty/invalid inputs, boundary states, reload/persistence, error handling). '
                 'Keep incidental setup and tool diagnostics out of them. '
                 'Honor every past escaped bug and guardrail in project_bugs. '
+                'Honor every user precision and constraint in user_notes when non-empty (they refine or override the original request). '
                 'Prefer a single worker for simple changes. Independent work may run in parallel. '
                 'Mark visual true on tasks that change anything users see. Include a test journey showing the changed '
                 'view with representative data. For a SwiftPM AppKit app, keep its NSView or NSWindow accessible '
@@ -510,6 +537,7 @@ class Factory:
             'Any critical or high finding blocks verification even when criteria pass. '
             'If revisions is non-empty, you MUST also verify that every human revision request in revisions is '
             'fully addressed and covered; fail a criterion or add a high finding if any revision is missing. '
+            'If user_notes is non-empty, you MUST also verify that every user precision in user_notes is honored. '
             'Do not change files. Executed checks and output: '
             + json.dumps(reports + measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + context)
         self.store.record(key, 'review_started', sha)
@@ -557,7 +585,7 @@ class Factory:
             'Leave edits in this checkout, do not push or launch other agents. '
             'Prioritize correctness and bug prevention: handle edge cases and invalid inputs cleanly, '
             'never swallow errors silently, add or update durable automated tests in any assigned test files, '
-            'and honor all guardrails in project_bugs. '
+            'and honor all guardrails in project_bugs and any user precisions in user_notes. '
             'For a visual task, exercise the real changed screen with representative data in the assigned '
             'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +

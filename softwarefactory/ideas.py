@@ -200,7 +200,11 @@ def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_f
 def _ticket_summary(ticket):
     title = str(ticket.get('title') or '').strip()
     desc = str(ticket.get('description') or '').strip()
-    return {'title': title, 'description': desc[:400], 'status': str(ticket.get('status') or '')}
+    summary = {'title': title, 'description': desc[:400], 'status': str(ticket.get('status') or '')}
+    replies = kanban.ticket_replies(ticket)
+    if replies:
+        summary['user_replies'] = [r[:300] for r in replies[-5:]]
+    return summary
 
 
 def _dedupe_keys(tickets, recent_jobs):
@@ -209,6 +213,9 @@ def _dedupe_keys(tickets, recent_jobs):
         title = _norm_text(ticket.get('title'))
         if title:
             seen.add(title)
+        desc = str(ticket.get('description') or '').strip()
+        if title and desc:
+            seen.add(_norm_text(f"{ticket.get('title')}\n\n{desc}"))
         full = _norm_text(kanban.ticket_request(ticket))
         if full:
             seen.add(full)
@@ -350,7 +357,9 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                     '- have a concise French title (max 90 chars) and a clear, actionable French description with observable expected behavior,\n'
                     '- be completable in a single PR without requiring external secrets or manual credentials,\n'
                     '- NEVER duplicate or closely resemble anything in existing_ideas, active_and_done_tickets, recent_jobs, '
-                    'or rejected_ideas_do_not_repropose (the user explicitly rejected those ideas).\n'
+                    'or rejected_ideas_do_not_repropose (the user explicitly rejected those ideas),\n'
+                    '- respect any user_replies on rejected_ideas_do_not_repropose or existing_ideas '
+                    '(they express explicit user preferences, constraints, or reasons for refusing an idea).\n'
                     'Return JSON matching the schema with a short French summary and the ideas list (empty list if nothing genuinely valuable remains).\n'
                     'Project context:\n'
                     + json.dumps(context, ensure_ascii=False)

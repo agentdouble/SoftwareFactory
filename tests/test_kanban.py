@@ -458,6 +458,133 @@ class KanbanBridgeTest(unittest.TestCase):
         self.assertFalse(uninstalled['enabled'])
         self.assertFalse(plist_file.exists())
 
+    def test_prelaunch_replies_on_ideas_card_are_folded_into_submitted_request_and_ideator_context(self):
+        from softwarefactory import ideas
+
+        kanban.configure(self.factory.store, self.board)
+        self.factory.register('alpha', self.repo)
+        ideas.policy(self.factory.store, 'alpha', enabled=True, max_ideas=4, guidance='Robustesse')
+
+        idea_card = self._make_ticket(
+            'Ajouter un export CSV',
+            description='Exporter les données filtrées depuis le tableau.',
+            status='ideas',
+            project_path=self.repo,
+            project_name='alpha',
+            replies=[
+                {'id': str(uuid.uuid4()).upper(), 'author': 'user', 'text': 'Uniquement pour les admins', 'created_at': '2026-11-30T00:01:00Z'},
+                {'id': str(uuid.uuid4()).upper(), 'author': 'user', 'text': 'Séparateur point-virgule UTF-8 BOM', 'created_at': '2026-11-30T00:02:00Z'},
+            ],
+        )
+        rejected_card = self._make_ticket(
+            'Ajouter un export PDF',
+            description='Générer un PDF.',
+            status='rejected',
+            project_path=self.repo,
+            project_name='alpha',
+            replies=[{'id': str(uuid.uuid4()).upper(), 'author': 'user', 'text': 'Pas de PDF, on reste sur CSV uniquement', 'created_at': '2026-11-30T00:00:30Z'}],
+        )
+        self._write_tickets([idea_card, rejected_card])
+
+        # While still in 'ideas', replies do NOT launch anything
+        res0 = kanban.sync_board(self.factory, launcher=lambda _: None, ideas_launcher=lambda _: None)
+        self.assertEqual([], res0['submitted'])
+
+        # Ideator receives user_replies from rejected and existing ideas
+        captured_prompts = []
+
+        class _CaptureIdeator:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                captured_prompts.append(prompt)
+                return {'summary': 'ok', 'ideas': []}
+
+        self.factory.agent = _CaptureIdeator()
+        ideas.generate(self.factory, 'alpha', force=True)
+        self.assertEqual(1, len(captured_prompts))
+        self.assertIn('Pas de PDF, on reste sur CSV uniquement', captured_prompts[0])
+        self.assertIn('Uniquement pour les admins', captured_prompts[0])
+
+        # User drags idea card to Todo -> submitted request includes both user replies!
+        tickets = self._read_tickets()
+        tickets[0]['status'] = 'todo'
+        self._write_tickets(tickets)
+
+        launched = []
+        res = kanban.sync_board(self.factory, launcher=launched.append, ideas_launcher=lambda _: None)
+        self.assertEqual(1, len(res['submitted']))
+        job_id = res['submitted'][0]['job_id']
+        job = self.factory.store.job(job_id)
+        self.assertIn('Ajouter un export CSV', job['request'])
+        self.assertIn('Exporter les données filtrées depuis le tableau.', job['request'])
+        self.assertIn('Précisions utilisateur', job['request'])
+        self.assertIn('- Uniquement pour les admins', job['request'])
+        self.assertIn('- Séparateur point-virgule UTF-8 BOM', job['request'])
+
+    def test_reply_on_queued_and_live_running_jobs_is_preserved_and_applied(self):
+        prompts_by_role = {'coordinator': [], 'worker': [], 'reviewer': []}
+
+        class _PromptCapturingAgent(_FakeAgent):
+            def invoke(self, role, prompt, checkout, output, deadline, lock_fd, model):
+                if role in prompts_by_role:
+                    prompts_by_role[role].append(prompt)
+                if role == 'revision-router':
+                    return {'tasks': ['update-app'], 'replan': False, 'reason': 'ok'}
+                return super().invoke(role, prompt, checkout, output, deadline, lock_fd, model)
+
+        factory = Factory(self.home, agent=_PromptCapturingAgent())
+        kanban.configure(factory.store, self.board, max_parallel=1)
+
+        t1 = self._make_ticket('Tâche 1', project_path=self.repo)
+        t2 = self._make_ticket('Tâche 2', project_path=self.repo)
+        self._write_tickets([t1, t2])
+
+        launched = []
+        first = kanban.sync_board(factory, launcher=launched.append)
+        j1, j2 = [item['job_id'] for item in first['submitted']]
+        self.assertEqual([j1], launched)
+
+        # Hold j1 live while j2 sits queued in Todo
+        with factory.store.claim(j1):
+            factory.store.record(j1, 'running', '1', state='running')
+            factory.store.record(j1, 'coordinator_started')
+
+            # User replies on BOTH the live job (j1) and the queued job (j2)
+            tickets = self._read_tickets()
+            tickets[0]['review_feedback'] = 'Garder aussi la compatibilité mobile'
+            tickets[1]['review_feedback'] = 'Utiliser le format ISO pour les dates'
+            self._write_tickets(tickets)
+
+            mid = kanban.sync_board(factory, launcher=launched.append)
+            # j2 (queued) immediately records the user_note without error
+            self.assertEqual([j2], mid['noted'])
+            self.assertEqual([], mid['errors'])
+            self.assertEqual(['Utiliser le format ISO pour les dates'], factory.status(j2)['user_notes'])
+
+            after_mid = self._read_tickets()
+            # j1 (live) keeps review_feedback queued, shows 'Retour en file', and does NOT flag attention
+            self.assertEqual('Garder aussi la compatibilité mobile', after_mid[0].get('review_feedback'))
+            self.assertNotIn('needs_attention', after_mid[0])
+            self.assertNotIn('error', after_mid[0])
+            self.assertIn('Retour en file', after_mid[0].get('progress', ''))
+            # j2 (queued) cleared review_feedback after attaching the user_note
+            self.assertNotIn('review_feedback', after_mid[1])
+
+        # Run j2 -> coordinator, worker, and reviewer all receive user_notes!
+        status2 = factory.run(j2)
+        self.assertEqual('verified', status2['state'])
+        self.assertIn('Utiliser le format ISO pour les dates', prompts_by_role['coordinator'][-1])
+        self.assertIn('Utiliser le format ISO pour les dates', prompts_by_role['worker'][-1])
+        self.assertIn('Utiliser le format ISO pour les dates', prompts_by_role['reviewer'][-1])
+
+        # Now j1 finishes (verified) and lock is released -> next sync auto-applies its queued reply as a revision!
+        factory.store.record(j1, 'verified', 'abc123', state='verified')
+        relaunched = []
+        after_finish = kanban.sync_board(factory, launcher=relaunched.append)
+        self.assertEqual([j1], after_finish['revised'])
+        self.assertEqual([j1], relaunched)
+        self.assertEqual('Garder aussi la compatibilité mobile', factory.store.job(j1)['feedback'])
+        self.assertNotIn('review_feedback', self._read_tickets()[0])
+
 
 if __name__ == '__main__':
     unittest.main()
