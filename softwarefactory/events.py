@@ -39,6 +39,9 @@ def event_message(event):
     if kind == 'task_pr':
         pr = json.loads(detail)
         return f"PR · {pr['task']} · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
+    if kind == 'job_pr':
+        pr = json.loads(detail)
+        return f"PR · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
     if kind == 'web_health':
         row = json.loads(detail)
         count = len(row.get('errors', []))

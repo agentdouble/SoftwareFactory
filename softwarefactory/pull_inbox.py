@@ -2,7 +2,7 @@ import json
 import tempfile
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import agy, merge_queue, providers, sandbox_env, usage
 from .agents import BLOCKING_SEVERITIES, validate_findings
@@ -44,6 +44,11 @@ def details(repo, slug, number):
 def tracked_job(store, url):
     with store.connection() as db:
         row = db.execute(
+            'SELECT job,head FROM job_prs WHERE url=? LIMIT 1', (url,)
+        ).fetchone()
+        if row:
+            return store.job(row['job']), None, row['head']
+        row = db.execute(
             'SELECT job,task,head FROM task_outputs WHERE url=? ORDER BY seq DESC LIMIT 1', (url,)
         ).fetchone()
         if row:
@@ -65,6 +70,14 @@ def _sync_tracked_head(store, url, old_head, new_head):
     if not url or not old_head or not new_head or old_head == new_head:
         return False
     with store.connection() as db:
+        jp = db.execute(
+            'SELECT job, head FROM job_prs WHERE url=? LIMIT 1', (url,)
+        ).fetchone()
+        if jp:
+            if jp['head'] == old_head:
+                db.execute('UPDATE job_prs SET head=? WHERE job=?', (new_head, jp['job']))
+                return True
+            return False
         row = db.execute(
             'SELECT seq, head FROM task_outputs WHERE url=? ORDER BY seq DESC LIMIT 1', (url,)
         ).fetchone()
@@ -263,7 +276,150 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
     raise FactoryError('Commit de fusion GitHub indisponible après attente.')
 
 
-def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
+_SHARED_DEV_FILENAMES = frozenset({
+    'package.json',
+    'package-lock.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'bun.lockb',
+    'go.mod',
+    'go.sum',
+    'pyproject.toml',
+    'requirements.txt',
+    'cargo.toml',
+    'cargo.lock',
+    'package.swift',
+    'makefile',
+    'dockerfile',
+    'docker-compose.yml',
+    'docker-compose.yaml',
+    '.env.example',
+})
+
+
+def _is_shared_config_path(rel_path):
+    posix = PurePosixPath(str(rel_path or '').strip())
+    name = posix.name.casefold()
+    if name in _SHARED_DEV_FILENAMES or name.endswith('.sql'):
+        return True
+    parts = [part.casefold() for part in posix.parts]
+    return bool(parts and parts[0] in ('.github', 'migrations', 'schema', 'deploy'))
+
+
+def _tracked_intent_handoff(tracked):
+    if not tracked:
+        return ''
+    job, task_name, _expected = tracked
+    lines = []
+    req = str(job.get('request') or '').strip()
+    if req:
+        lines.append('Original request:\n' + req[:600])
+    plan = job.get('plan') if isinstance(job.get('plan'), dict) else {}
+    tasks = [t for t in (plan.get('tasks') or []) if isinstance(t, dict)]
+    if task_name:
+        matched = [t for t in tasks if t.get('id') == task_name]
+    else:
+        matched = tasks[:6]
+    for item in matched:
+        tid = item.get('id') or 'task'
+        instr = str(item.get('instructions') or '').strip()[:260]
+        hints = [str(h).strip() for h in (item.get('hints') or []) if str(h).strip()][:5]
+        entry = f'- Task `{tid}`: {instr}'
+        if hints:
+            entry += '\n  Hints: ' + '; '.join(hints)[:360]
+        lines.append(entry)
+    criteria = [str(c).strip() for c in (plan.get('criteria') or []) if str(c).strip()][:6]
+    if criteria:
+        lines.append('Acceptance criteria:\n' + '\n'.join(f'- {c[:180]}' for c in criteria))
+    if not lines:
+        return ''
+    return '\nTask intent handoff (from SoftwareFactory planner/worker):\n' + '\n'.join(lines) + '\n'
+
+
+def _conflict_dev_delta(bare, remote, job_base, resolved_base, conflicted_files):
+    if not job_base or not resolved_base or job_base == resolved_base or not conflicted_files:
+        return ''
+    try:
+        if subprocess.run(['git', 'cat-file', '-e', f'{job_base}^{{commit}}'], cwd=bare, capture_output=True).returncode != 0:
+            git(bare, 'fetch', '--no-tags', remote, job_base)
+        commits = git(bare, 'log', '--oneline', '-n', '10', f'{job_base}..{resolved_base}', '--', *conflicted_files)
+        diff = git(bare, 'diff', '--no-ext-diff', '--no-color', job_base, resolved_base, '--', *conflicted_files)
+    except FactoryError:
+        return ''
+    if not commits and not diff:
+        return ''
+    parts = [f'\nTargeted dev changes on conflicted files ({job_base[:8]}..{resolved_base[:8]}):']
+    if commits:
+        parts.append('Commits on dev touching these files:\n' + commits)
+    if diff:
+        parts.append('Diff on dev for these files:\n' + diff[:16000])
+    return '\n'.join(parts) + '\n'
+
+
+def _dirs_overlap(dirs_a, dirs_b):
+    if dirs_a & dirs_b:
+        return True
+    for a in dirs_a:
+        if a == '.':
+            continue
+        prefix_a = a + '/'
+        for b in dirs_b:
+            if b == '.':
+                continue
+            if b.startswith(prefix_a) or a.startswith(b + '/'):
+                return True
+    return False
+
+
+def _dev_delta_is_disjoint(store, remote, job, current_base, pr_head, *, pr_number=None):
+    job_base = str(job.get('base') or '').strip()
+    if not job_base or not current_base or not pr_head:
+        return False
+    if job_base == current_base:
+        return True
+    bare = store.directory(job['id']) / 'objects.git'
+    temp_ctx = None
+    try:
+        if not bare.exists():
+            temp_ctx = tempfile.TemporaryDirectory(prefix='sfactory-disjoint-')
+            bare = Path(temp_ctx.name) / 'objects.git'
+            git(Path(temp_ctx.name), 'init', '--bare', bare)
+        missing = [
+            sha
+            for sha in (job_base, current_base, pr_head)
+            if subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=bare, capture_output=True).returncode != 0
+        ]
+        if missing:
+            try:
+                git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', remote, *missing)
+            except FactoryError:
+                refs = ['refs/heads/dev']
+                if pr_number is not None:
+                    refs.append(f'refs/pull/{pr_number}/head')
+                git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', remote, *refs)
+        raw_dev = git(bare, 'diff', '--name-only', '-z', job_base, current_base)
+        raw_pr = git(bare, 'diff', '--name-only', '-z', job_base, pr_head)
+        dev_files = {p for p in raw_dev.split('\0') if p}
+        pr_files = {p for p in raw_pr.split('\0') if p}
+        if not dev_files or not pr_files:
+            return True
+        if dev_files & pr_files:
+            return False
+        if any(_is_shared_config_path(p) for p in dev_files):
+            return False
+        dev_dirs = {str(PurePosixPath(p).parent) for p in dev_files}
+        pr_dirs = {str(PurePosixPath(p).parent) for p in pr_files}
+        if _dirs_overlap(dev_dirs, pr_dirs):
+            return False
+        return True
+    except (FactoryError, OSError):
+        return False
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+
+def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None):
     head_info = pr.get('head') or {}
     base_info = pr.get('base') or {}
     head_ref = str(head_info.get('ref') or '').strip()
@@ -319,11 +475,17 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
                 detail = (merge_proc.stderr or merge_proc.stdout or '').strip()
                 raise FactoryError(f'Fusion avec dev impossible : {detail[:240]}')
             conflict_diff = git(tree, 'diff', '--no-ext-diff', '--no-color')[:70000]
+            handoff_note = _tracked_intent_handoff(tracked)
+            dev_delta_note = _conflict_dev_delta(
+                bare, remote, (tracked[0].get('base') if tracked else ''), resolved_base, unmerged
+            )
             prompt = (
                 f"You are the SoftwareFactory merge-resolver for PR #{item['number']} ({pr.get('title', '')}).\n"
                 f"We merged base branch dev ({resolved_base[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
                 'and hit Git conflicts in the files listed below.\n'
                 'Rules:\n'
+                '- Use the task intent handoff and targeted dev changes below first so you resolve the conflicts '
+                'directly without re-exploring unrelated files in the repository.\n'
                 '- Edit the conflicted files directly in this working tree to resolve EVERY conflict.\n'
                 '- PRESERVE BOTH contributions (the changes from dev AND the changes from this PR). '
                 'Never silently discard one side.\n'
@@ -332,7 +494,9 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
                 '- If the two changes are semantically contradictory and require a human product decision, '
                 'do NOT guess: return {"resolved": false, "summary": "<clear French explanation>"}.\n'
                 'Return JSON {"resolved": true|false, "summary": "<short French summary>"}.\n'
-                'Conflicted files:\n'
+                + handoff_note
+                + dev_delta_note
+                + 'Conflicted files:\n'
                 + '\n'.join(f'- {p}' for p in unmerged)
                 + '\n\nConflict diff:\n'
                 + conflict_diff
@@ -429,16 +593,23 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
     return refreshed, new_head, summary
 
 
-def _can_skip_redundant_merge_review(store, tracked, item, expected_base, resolved_conflict, pr_verified_ok):
-    """Fast-path: skip a redundant full LLM merge review when SF's reviewer already verified this exact PR on unchanged dev."""
+def _can_skip_redundant_merge_review(store, tracked, item, expected_base, resolved_conflict, pr_verified_ok, *, remote=''):
+    """Fast-path: skip a redundant full LLM merge review when SF's reviewer already verified this exact PR
+    and dev either did not advance or only touched strictly disjoint packages/directories (with merge checks passing)."""
     if not tracked or resolved_conflict or not pr_verified_ok:
-        return False
+        return ''
     job, _task, expected = tracked
     if expected != item['head']:
-        return False
-    if not expected_base or job.get('base') != expected_base:
-        return False
-    return any(ev['kind'] == 'verified' for ev in store.events(job['id']))
+        return ''
+    if not expected_base:
+        return ''
+    if not any(ev['kind'] == 'verified' for ev in store.events(job['id'])):
+        return ''
+    if job.get('base') == expected_base:
+        return 'Déjà vérifiée par le reviewer sur cette base dev (vérification de fusion réussie)'
+    if remote and _dev_delta_is_disjoint(store, remote, job, expected_base, item['head'], pr_number=item.get('number')):
+        return 'Déjà vérifiée par le reviewer · delta dev sur fichiers disjoints et contrôles de fusion verts'
+    return ''
 
 
 def _dev_delta_context(bare, remote, job_base, current_base):
@@ -493,6 +664,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, track
         git(bare, 'worktree', 'add', '--detach', tree, sha)
         patch = agy.filtered_diff(bare, base, sha)
         delta_note = ''
+        handoff_note = _tracked_intent_handoff(tracked)
         if tracked:
             job, _task, _expected = tracked
             delta_note = _dev_delta_context(bare, remote, job.get('base'), base)
@@ -505,6 +677,7 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, track
             'Report any defects found in findings (use [] if none); set approve false if any critical/high bug '
             'or unverified behavior remains. Supply meaningful runnable argv checks, and approve only if suitable '
             'for merging. Give a short reason in French.'
+            + handoff_note
             + delta_note
             + '\nPR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
         )
@@ -580,6 +753,16 @@ def merged_notice(store, pr, sha, reason=''):
         ).fetchall():
             db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'merged',?)", (row['id'], pr['html_url']))
             merged_jobs.append(row['id'])
+        for row in db.execute(
+            """UPDATE jobs SET state='merged'
+               WHERE state IN ('verified', 'approved', 'pr_opened')
+                 AND id IN (SELECT job FROM job_prs WHERE url=? AND state='opened')
+               RETURNING id""",
+            (pr['html_url'],),
+        ).fetchall():
+            db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'merged',?)", (row['id'], pr['html_url']))
+            if row['id'] not in merged_jobs:
+                merged_jobs.append(row['id'])
     from . import kanban
 
     for job_id in merged_jobs:
@@ -602,20 +785,21 @@ def merge(store, repo, item, lock_fd):
     conflict_note = ''
     for _ in range(2):
         live_base = _remote_dev_sha(repo, remote)
+        tracked = tracked_job(store, pr['html_url'])
         if pr.get('mergeable') is False:
             if item['mode'] != 'agent':
                 raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
             if resolved_conflict:
                 raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
             pr, _, conflict_note = resolve_conflicts(
-                store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
             )
             resolved_conflict = True
             validate(pr, item)
             if pr['merged']:
                 return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+            tracked = tracked_job(store, pr['html_url'])
 
-        tracked = tracked_job(store, pr['html_url'])
         pr_verified_ok = False
         verified_pr_checks = ()
         if tracked:
@@ -658,7 +842,7 @@ def merge(store, repo, item, lock_fd):
                         raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
                     live_base = _remote_dev_sha(repo, remote)
                     pr, _, conflict_note = resolve_conflicts(
-                        store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                        store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
                     )
                     resolved_conflict = True
                     validate(pr, item)
@@ -670,8 +854,11 @@ def merge(store, repo, item, lock_fd):
 
         if item['mode'] == 'agent':
             expected_base = live_base or pr['base']['sha']
-            if _can_skip_redundant_merge_review(store, tracked, item, expected_base, resolved_conflict, pr_verified_ok):
-                reason = 'Déjà vérifiée par le reviewer sur cette base dev (vérification de fusion réussie)'
+            fast_reason = _can_skip_redundant_merge_review(
+                store, tracked, item, expected_base, resolved_conflict, pr_verified_ok, remote=remote
+            )
+            if fast_reason:
+                reason = fast_reason
             else:
                 try:
                     reason = agent_review(
@@ -689,7 +876,7 @@ def merge(store, repo, item, lock_fd):
                     if not resolved_conflict and 'merge-tree' in str(exc).lower():
                         live_base = _remote_dev_sha(repo, remote)
                         pr, _, conflict_note = resolve_conflicts(
-                            store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                            store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
                         )
                         resolved_conflict = True
                         validate(pr, item)
@@ -759,7 +946,7 @@ def merge(store, repo, item, lock_fd):
                 if not resolved_conflict:
                     live_base = _remote_dev_sha(repo, remote) or (observed.get('base') or {}).get('sha')
                     pr, _, conflict_note = resolve_conflicts(
-                        store, repo, remote, item, observed, lock_fd, base_sha=live_base
+                        store, repo, remote, item, observed, lock_fd, base_sha=live_base, tracked=tracked
                     )
                     resolved_conflict = True
                     validate(pr, item)

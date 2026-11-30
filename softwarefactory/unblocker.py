@@ -901,6 +901,7 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'feedback': job_data.get('feedback') or candidate['detail'],
             'request': str(job_data.get('request') or '')[:1500],
             'merge_info': merge_info,
+            'job_pr': store.job_pr(job_id) if merge_info else None,
             'task_prs': store.task_prs(job_id) if merge_info else None,
             'plan_summary': plan_summary if merge_info else None,
             'job_snapshot_roles': (job_data.get('profile') or {}).get('roles'),

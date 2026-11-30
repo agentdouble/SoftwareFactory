@@ -26,6 +26,9 @@ class ClosedPullRequest(FactoryError):
 
 
 def pull_requests(store, job):
+    jp = store.job_pr(job['id'])
+    if jp and jp['state'] == 'opened' and jp['url']:
+        return [dict(name=None, url=jp['url'], head=jp['head'], base=jp['base_ref'])]
     rows = [dict(name=p['task'], url=p['url'], head=p['head'], base=p['base_ref'])
             for p in store.task_prs(job['id']) if p['state'] == 'opened']
     if job['state'] == 'pr_opened':

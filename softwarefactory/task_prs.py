@@ -27,6 +27,215 @@ def task_branch(job, name):
     return f"sf-task/{job['id']}/{name}"
 
 
+def job_branch(job):
+    return f"factory/{job['id']}"
+
+
+def use_single_pr(store, job):
+    profile = job.get('profile') or {}
+    if profile.get('pr_mode') == 'per_task':
+        return False
+    if any(p.get('state') == 'opened' and p.get('url') for p in store.task_prs(job['id'])):
+        return False
+    return True
+
+
+def _has_commit(bare, sha):
+    return (
+        subprocess.run(
+            ['git', 'cat-file', '-e', f'{sha}^{{commit}}'],
+            cwd=bare,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _is_ancestor(bare, ancestor, descendant):
+    return (
+        subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', ancestor, descendant],
+            cwd=bare,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _resolve_job_pr_head(bare, url, candidate, remote_head):
+    if not remote_head:
+        return candidate
+    if not _has_commit(bare, remote_head):
+        git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, remote_head)
+    if git(bare, 'rev-parse', remote_head + '^{tree}') == git(bare, 'rev-parse', candidate + '^{tree}'):
+        return remote_head
+    if _is_ancestor(bare, remote_head, candidate):
+        return candidate
+    tree = git(bare, 'rev-parse', candidate + '^{tree}')
+    return git(bare, 'commit-tree', tree, '-p', remote_head, '-m', 'Mise à jour SoftwareFactory')
+
+
+def _job_pr_outcome(store, job_id, branch, base_sha, base_ref, *, slug='', head='', state, url='', error=''):
+    existing = store.job_pr(job_id)
+    changed = (
+        existing is None
+        or (existing['state'], existing['url'], existing['head'], existing['error']) != (state, url, head, error)
+    )
+    with store.connection() as db:
+        db.execute(
+            """INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(job) DO UPDATE SET
+                   branch=excluded.branch,
+                   base_sha=excluded.base_sha,
+                   base_ref=excluded.base_ref,
+                   slug=excluded.slug,
+                   head=excluded.head,
+                   state=excluded.state,
+                   url=excluded.url,
+                   error=excluded.error""",
+            (job_id, branch, base_sha, base_ref, slug, head, state, url, error),
+        )
+        if changed:
+            detail = json.dumps(dict(branch=branch, state=state, head=head, url=url, error=error))
+            db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'job_pr',?)", (job_id, detail))
+    if changed:
+        from . import kanban
+
+        kanban.notify_job(store, job_id, kind='job_pr')
+
+
+def publish_job_pr(store, job_id):
+    job = store.job(job_id)
+    candidate = job.get('candidate')
+    if not candidate or candidate == job['base']:
+        return None
+    bare = store.directory(job_id) / 'objects.git'
+    if not bare.exists():
+        return None
+    existing = store.job_pr(job_id)
+    repo, target, base_sha = job['profile']['repo'], job['profile']['branch'], job['base']
+    branch = job_branch(job)
+    try:
+        url, slug = origin(repo)
+        if not slug:
+            _job_pr_outcome(
+                store,
+                job_id,
+                branch,
+                base_sha,
+                target,
+                head=existing['head'] if existing else '',
+                state='local',
+                url=existing['url'] if existing else '',
+                error='origin GitHub requis',
+            )
+            return None
+        expected = (existing and existing.get('slug')) or job['profile'].get('github_origin')
+        if expected and expected.casefold() != slug.casefold():
+            raise FactoryError('origin a changé depuis la création de la demande')
+        prs = json.loads(
+            gh(
+                repo,
+                'list',
+                '--repo',
+                slug,
+                '--head',
+                branch,
+                '--state',
+                'all',
+                '--json',
+                'state,url,baseRefName,headRefOid,isCrossRepository',
+            )
+        )
+        pr = next((p for p in prs if not p['isCrossRepository']), None)
+        remote_head = remote_tip(bare, url, branch)
+        head = _resolve_job_pr_head(bare, url, candidate, remote_head)
+        if pr and (pr['baseRefName'] != target or pr['state'] != 'OPEN'):
+            if pr['state'] == 'MERGED' and pr['headRefOid'] == head:
+                _job_pr_outcome(
+                    store,
+                    job_id,
+                    branch,
+                    base_sha,
+                    target,
+                    slug=slug,
+                    head=head,
+                    state='opened',
+                    url=pr['url'],
+                )
+                return pr['url']
+            raise FactoryError('la PR a été fermée, fusionnée ou redirigée : ' + pr['url'])
+        if not pr and existing and existing.get('state') == 'opened' and existing.get('url'):
+            raise FactoryError('la PR déjà enregistrée est introuvable sur GitHub')
+        upstream = remote_tip(bare, url, target)
+        if not upstream:
+            raise FactoryError(f'branche cible {target} absente sur origin')
+        if upstream != base_sha:
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, upstream)
+            if git(bare, 'merge-base', upstream, base_sha) != base_sha:
+                raise FactoryError('le commit de départ de la demande doit être présent sur la branche distante')
+        git(bare, 'update-ref', f"refs/sfactory/job_pr/{job['id']}", head)
+        push_branch(bare, url, branch, head, remote_head)
+        if pr:
+            link = pr['url']
+        else:
+            title = job['request'].splitlines()[0][:120]
+            tasks = (job.get('plan') or {}).get('tasks') or []
+            task_lines = '\n'.join(
+                f"- `{t['id']}` — {str(t.get('instructions') or '').strip()}"
+                for t in tasks
+                if isinstance(t, dict) and t.get('id')
+            )
+            body = f"Demande\n\n{job['request']}\n"
+            if task_lines:
+                body += f"\nTâches intégrées\n\n{task_lines}\n"
+            body += f"\nDemande SoftwareFactory `{job['id']}`. Candidat vérifié `{candidate[:12]}`."
+            link = gh(
+                repo,
+                'create',
+                '--repo',
+                slug,
+                '--draft',
+                '--head',
+                branch,
+                '--base',
+                target,
+                '--title',
+                title,
+                '--body-file',
+                '-',
+                body=body,
+            )
+        _job_pr_outcome(
+            store,
+            job_id,
+            branch,
+            base_sha,
+            target,
+            slug=slug,
+            head=head,
+            state='opened',
+            url=link,
+        )
+        publish_preview(store, job, bare, origin, slug, link, base_sha, head)
+        return link
+    except (FactoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        _job_pr_outcome(
+            store,
+            job_id,
+            branch,
+            base_sha,
+            target,
+            slug=existing['slug'] if existing else '',
+            head=existing['head'] if existing else '',
+            state='error',
+            url=existing['url'] if existing else '',
+            error=str(exc)[:1200],
+        )
+        return None
+
+
 def select_base(job, bare, row, dependencies):
     wave = row['wave']
     files = git(bare, 'diff', '--name-only', '--no-renames', '-z', wave, row['source']).strip('\0').split('\0')
@@ -132,11 +341,15 @@ def outcome(store, job, row, state, url='', error=''):
 
 
 def publish_pending(store, job_id, task=None):
+    job = store.job(job_id)
+    if use_single_pr(store, job):
+        if task is None and job['state'] in ('verified', 'approved', 'pr_opened'):
+            publish_job_pr(store, job_id)
+        return
     with store.connection() as db:
         query = "SELECT * FROM task_outputs WHERE job=? AND state!='opened'"
         rows = db.execute(query + (' AND task=?' if task else '') + ' ORDER BY seq',
                           (job_id, task) if task else (job_id,)).fetchall()
-    job = store.job(job_id)
     bare = store.directory(job_id) / 'objects.git'
     blocked = set()
     for row in rows:

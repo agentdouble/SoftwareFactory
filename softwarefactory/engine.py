@@ -20,7 +20,7 @@ from .proofs import MAX_PROOF_COMMAND_CHARS, ProofFailure, retry_owners, run_pro
 from .repair import RepairNeeded, request_repair, route_revision
 from .repo_digest import build_repo_digest, compact_project_memory
 from .storage import FactoryError, Store, candidate_ready_for_verify
-from .task_prs import check_task_previews, origin, publish_pending
+from .task_prs import check_task_previews, origin, publish_job_pr, publish_pending, use_single_pr
 from .task_tree import RecoveryError, restore_worker
 from .time_budget import can_resume_timeout, deadline_for, legacy_default
 
@@ -47,11 +47,13 @@ class Factory:
 
     def register(self, project, repo, checks=(), branch=None, parallel=None, attempts=2,
                  timeout=None, max_tasks=6, protected=(), model=None, *, replace=True,
-                 bug_hunt=False, web_health=True):
+                 bug_hunt=False, web_health=True, pr_mode=None):
         if parallel is None:
             parallel = allocation.default_workers(self.store)
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
+        if pr_mode not in (None, 'single', 'per_task'):
+            raise FactoryError(f'mode PR invalide : {pr_mode}')
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
         if self.store.home.is_relative_to(root):
             raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
@@ -66,7 +68,7 @@ class Factory:
         profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
                        attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected),
                        model=providers.normalize_model(model), model_provider=providers.current(self.store),
-                       bug_hunt=bool(bug_hunt), web_health=bool(web_health))
+                       bug_hunt=bool(bug_hunt), web_health=bool(web_health), pr_mode=pr_mode or 'single')
         if timeout is not None:
             profile['timeout_explicit'] = True
         self.store.register(project, dict(profile, proof_version=2, github_origin=origin(root)[1]), replace=replace)
@@ -116,6 +118,7 @@ class Factory:
         data['user_notes'] = [e['detail'] for e in data['events'] if e['kind'] == 'user_note']
         data['revisions'] = [e['detail'] for e in data['events'] if e['kind'] == 'revision_requested']
         data['task_prs'] = self.store.task_prs(job)
+        data['job_pr'] = self.store.job_pr(job)
         data['usage'] = usage.summary(self.store, job_id=job)
         data['artifacts'] = str(self.store.directory(job))
         return data
@@ -212,6 +215,9 @@ class Factory:
                 e['detail'] for e in events if e['kind'] in ('merged', 'task_pr_merged') and e.get('detail')
             }
             opened_task_urls = [p['url'] for p in self.store.task_prs(job) if p.get('state') == 'opened' and p.get('url')]
+            jp = self.store.job_pr(job)
+            if jp and jp.get('state') == 'opened' and jp.get('url') and jp['url'] in merged_urls:
+                raise FactoryError('Cette PR est déjà fusionnée. Soumettre une nouvelle demande.')
             if opened_task_urls and all(url in merged_urls for url in opened_task_urls):
                 raise FactoryError('Cette PR est déjà fusionnée. Soumettre une nouvelle demande.')
             if data['state'] == 'clarify':
@@ -642,7 +648,8 @@ class Factory:
                     complete.add(task['id'])
         sha = git(workspace, 'rev-parse', 'HEAD')
         self.store.record(key, 'integrated', sha, candidate=sha)
-        check_task_previews(self.store, key)
+        if not use_single_pr(self.store, job):
+            check_task_previews(self.store, key)
         verification = folder / 'verify'
         git(bare, 'worktree', 'add', '--detach', verification, sha)
         web_report = None
@@ -810,6 +817,8 @@ class Factory:
         except FactoryError as exc:
             self._repair(exc, plan, job, review_tree, folder, deadline, lock_fd)
         self.store.record(key, 'verified', sha, state='verified', feedback='')
+        if use_single_pr(self.store, self.store.job(key)):
+            publish_job_pr(self.store, key)
         bugs.resolve_bugs_for_job(self.store, key, sha)
 
     def _coordinator_effort(self, profile, attempt, has_replan_context):
@@ -1008,7 +1017,8 @@ class Factory:
             commit = git(tree, 'commit-tree', tree_id, '-p', wave, '-m', name + ': ' + task['instructions'][:80])
             git(bare, 'update-ref', f'refs/sfactory/outputs/{name}/{commit}', commit)
         self.store.finish_worker(job, name, wave, commit, changed)
-        if changed or self.store.job(job)['feedback']:
+        current_job = self.store.job(job)
+        if (changed or current_job['feedback']) and not use_single_pr(self.store, current_job):
             publish_pending(self.store, job, name)
         return commit
 

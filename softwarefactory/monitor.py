@@ -121,8 +121,10 @@ def snapshot(store, selected=None):
         events = [dict(e) for e in db.execute(
             'SELECT seq, time, kind, detail FROM events WHERE job=? ORDER BY seq', (selected,))]
         publications = latest_task_prs(db, selected)
+        jp_row = db.execute('SELECT * FROM job_prs WHERE job=?', (selected,)).fetchone()
+        job_pr = dict(jp_row) if jp_row else None
     plan = json.loads(row['plan']) if row['plan'] else {}
     runs = agent_runs(events, item['state'], plan)
     return {'jobs': jobs, 'job': {**item, 'request': row['request'], 'runs': runs, 'journal': journal(events),
                                   'feedback': row['feedback'], 'question': plan.get('question', ''),
-                                  'task_prs': publications}}
+                                  'task_prs': publications, 'job_pr': job_pr}}

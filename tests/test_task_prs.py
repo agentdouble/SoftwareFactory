@@ -80,7 +80,7 @@ class TaskPRTest(unittest.TestCase):
 
     def start(self, team, attempts=1):
         self.factory = Factory(self.root / 'state', team)
-        self.factory.register('app', self.repo, [['true']], attempts=attempts)
+        self.factory.register('app', self.repo, [['true']], attempts=attempts, pr_mode='per_task')
         self.job = self.factory.submit('app', 'Tester les PR', 'one')
         return self.factory.run(self.job)
 
@@ -196,3 +196,162 @@ class TaskPRTest(unittest.TestCase):
         self.assertEqual('2', git(self.remote, 'show', branch + ':fast'))
         self.assertEqual('1', git(self.remote, 'show', branch + '^:fast'))
         self.assertEqual(1, self.created_count)
+
+
+class SingleConsolidatedPRTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'main')
+        git(self.repo, '-c', 'user.email=test@example.invalid', '-c', 'user.name=Test',
+            'commit', '--allow-empty', '-m', 'base')
+        self.remote = self.root / 'github.git'
+        git(self.root, 'init', '--bare', self.remote)
+        git(self.repo, 'remote', 'add', 'origin', self.remote)
+        git(self.repo, 'push', self.remote, 'main')
+        self.prs = {}
+        self.created_count = 0
+        self.lose_reply = False
+        self.enterContext(patch('softwarefactory.task_prs.origin', return_value=(str(self.remote), 'owner/app')))
+        self.enterContext(patch('softwarefactory.task_prs.gh', side_effect=self.github))
+
+    def github(self, repo, command, *args, body=None):
+        branch = args[args.index('--head') + 1]
+        if command == 'list':
+            pr = self.prs.get(branch)
+            return json.dumps([dict(pr, headRefOid=git(self.remote, 'rev-parse', branch))] if pr else [])
+        self.assertEqual('create', command)
+        self.assertIn('--draft', args)
+        self.assertNotIn(branch, self.prs)
+        self.created_count += 1
+        url = 'https://github.com/owner/app/pull/' + str(self.created_count)
+        self.prs[branch] = dict(url=url, state='OPEN', baseRefName=args[args.index('--base') + 1],
+                                isCrossRepository=False)
+        if self.lose_reply:
+            self.lose_reply = False
+            raise FactoryError('Réponse perdue')
+        return url
+
+    def test_multi_worker_job_opens_single_pr_only_after_verification(self):
+        tasks = [task('backend', ['backend.txt']), task('frontend', ['frontend.txt'])]
+        failed_team = WorkerTeam(tasks, lambda name, review: {name + '.txt': 'v1'}, reject_once=True)
+        factory = Factory(self.root / 'state-fail', failed_team)
+        factory.register('app', self.repo, [['true']], attempts=1)
+        job_fail = factory.submit('app', 'Livrer backend et frontend', 'single-fail')
+        failed = factory.run(job_fail)
+        self.assertEqual('failed', failed['state'])
+        self.assertEqual(0, self.created_count)
+        self.assertIsNone(failed['job_pr'])
+
+        ok_team = WorkerTeam(tasks, lambda name, review: {name + '.txt': f'{name}-{review}'}, reject_once=True)
+        factory_ok = Factory(self.root / 'state-ok', ok_team)
+        factory_ok.register('app', self.repo, [['true']], attempts=2)
+        job = factory_ok.submit('app', 'Livrer backend et frontend', 'single-ok')
+        result = factory_ok.run(job)
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(1, self.created_count)
+        self.assertEqual('opened', result['job_pr']['state'])
+        self.assertEqual(f'factory/{job}', result['job_pr']['branch'])
+        self.assertEqual('https://github.com/owner/app/pull/1', result['job_pr']['url'])
+        self.assertEqual(result['candidate'], result['job_pr']['head'])
+        self.assertEqual('backend-1', git(self.remote, 'show', f'factory/{job}:backend.txt'))
+        self.assertEqual('frontend-1', git(self.remote, 'show', f'factory/{job}:frontend.txt'))
+        self.assertTrue(all(p['state'] == 'pending' and not p['url'] for p in result['task_prs']))
+
+    def test_revise_updates_single_pr_in_place_without_duplicate_pr(self):
+        version = [1]
+
+        class _ReviseTeam:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                if role == 'coordinator':
+                    return dict(question='', criteria=['OK'],
+                                tasks=[task('backend', ['backend.txt']), task('frontend', ['frontend.txt'])],
+                                proofs=[])
+                if role == 'revision-router':
+                    return dict(replan=False, tasks=['frontend'], reason='Mettre à jour frontend')
+                if role == 'reviewer':
+                    return {'results': [dict(criterion='OK', passed=True, evidence='ok')], 'findings': []}
+                name = output.name.removeprefix('worker-')
+                (cwd / f'{name}.txt').write_text(f'{name}-v{version[0]}')
+
+        factory = Factory(self.root / 'state-rev', _ReviseTeam())
+        factory.register('app', self.repo, [['true']], attempts=2)
+        job = factory.submit('app', 'Feature complète', 'single-rev')
+        first = factory.run(job)
+        self.assertEqual('verified', first['state'], first['feedback'])
+        self.assertEqual(1, self.created_count)
+        first_head = first['job_pr']['head']
+        self.assertEqual('frontend-v1', git(self.remote, 'show', f'factory/{job}:frontend.txt'))
+
+        version[0] = 2
+        factory.revise(job, 'Passer frontend en v2')
+        second = factory.run(job)
+        self.assertEqual('verified', second['state'], second['feedback'])
+        self.assertEqual(1, self.created_count)
+        self.assertEqual(first['job_pr']['url'], second['job_pr']['url'])
+        self.assertNotEqual(first_head, second['job_pr']['head'])
+        self.assertEqual('frontend-v2', git(self.remote, 'show', f'factory/{job}:frontend.txt'))
+        self.assertEqual('backend-v1', git(self.remote, 'show', f'factory/{job}:backend.txt'))
+        self.assertEqual(first_head, git(self.remote, 'rev-parse', f'factory/{job}^'))
+
+    def test_lost_create_response_reconciles_single_pr_without_rerunning_agents(self):
+        self.lose_reply = True
+        team = WorkerTeam([task('one', ['one.txt'])], lambda name, review: {'one.txt': 'ok'})
+        factory = Factory(self.root / 'state-lost', team)
+        factory.register('app', self.repo, [['true']], attempts=1)
+        job = factory.submit('app', 'Tester reprise PR', 'single-lost')
+        first = factory.run(job)
+        self.assertEqual('verified', first['state'])
+        self.assertEqual('error', first['job_pr']['state'])
+        second = factory.run(job)
+        self.assertEqual('opened', second['job_pr']['state'])
+        self.assertEqual((1, 1), (team.reviews, self.created_count))
+
+    def test_single_pr_tracking_merge_kanban_and_legacy_compat(self):
+        from softwarefactory import kanban, pr_verification, pull_inbox
+        from softwarefactory.task_prs import use_single_pr
+
+        team = WorkerTeam([task('backend', ['backend.txt']), task('ui', ['ui.txt'])],
+                          lambda name, review: {name + '.txt': 'ok'})
+        factory = Factory(self.root / 'state-merge', team)
+        factory.register('app', self.repo, [['true']], attempts=1)
+        job = factory.submit('app', 'PR consolidée', 'single-merge')
+        res = factory.run(job)
+        url = res['job_pr']['url']
+        head = res['job_pr']['head']
+        self.assertEqual([1], factory.store.job_pr_numbers(job))
+        self.assertEqual(job, factory.store.find_job_by_pr(1))
+        self.assertEqual(
+            [dict(name=None, url=url, head=head, base='dev')],
+            pr_verification.pull_requests(factory.store, factory.store.job(job)),
+        )
+        proj = kanban.job_projection(factory.store, factory.store.job(job))
+        self.assertEqual('review', proj['status'])
+        self.assertEqual([url], proj['pr_urls'])
+        self.assertEqual(f'factory/{job}', proj['branch'])
+
+        # Head sync after conflict resolution updates job_prs.head
+        fake_new_head = 'a' * 40
+        self.assertTrue(pull_inbox._sync_tracked_head(factory.store, url, head, fake_new_head))
+        _, task_name, synced_head = pull_inbox.tracked_job(factory.store, url)
+        self.assertIsNone(task_name)
+        self.assertEqual(fake_new_head, synced_head)
+
+        # Merging consolidated PR marks job merged and projects Kanban ticket to done
+        pull_inbox.merged_notice(factory.store, {'html_url': url, 'head': {'sha': fake_new_head}}, 'b' * 40)
+        merged_job = factory.store.job(job)
+        self.assertEqual('merged', merged_job['state'])
+        done_proj = kanban.job_projection(factory.store, merged_job)
+        self.assertEqual('done', done_proj['status'])
+
+        # Legacy job with an already-opened per-task PR stays in per-task mode automatically
+        legacy_job = factory.submit('app', 'Ancienne demande multi-PR', 'legacy-multi')
+        with factory.store.connection() as db:
+            db.execute(
+                "INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url) VALUES (?,?,?,?,?,?,'opened',?)",
+                (legacy_job, 'api', res['base'], head, head, 'dev', 'https://github.com/owner/app/pull/99'),
+            )
+        self.assertFalse(use_single_pr(factory.store, factory.store.job(legacy_job)))

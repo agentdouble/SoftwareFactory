@@ -61,6 +61,7 @@ SYNC_EVENTS = frozenset({
     'pr_opened',
     'merged',
     'failed',
+    'job_pr',
     'task_pr',
     'task_pr_merged',
 })
@@ -471,13 +472,23 @@ def ticket_request(ticket):
 
 
 def _job_prs_and_branch(store, job_data, events):
+    jp = store.job_pr(job_data['id'])
     task_prs = store.task_prs(job_data['id'])
-    urls = [pr['url'] for pr in task_prs if pr.get('url')]
     candidate_urls = [e['detail'] for e in events if e['kind'] in ('pr_opened', 'merged') and e.get('detail')]
+    if jp and jp.get('url'):
+        urls = _normalize_urls([jp['url'], *candidate_urls])
+        branch = jp.get('branch') or ('factory/' + job_data['id'])
+        return urls, branch, task_prs
+    urls = [pr['url'] for pr in task_prs if pr.get('url')]
     urls = _normalize_urls([*candidate_urls, *urls])
+    opened_task_prs = [pr for pr in task_prs if pr.get('state') == 'opened' and pr.get('url')]
     branch = None
     if job_data['state'] in ('approved', 'pr_opened', 'merged') or candidate_urls:
         branch = 'factory/' + job_data['id']
+    elif opened_task_prs:
+        branch = task_branch(job_data, opened_task_prs[0]['task'])
+    elif jp and jp.get('branch'):
+        branch = jp['branch']
     elif task_prs:
         branch = task_branch(job_data, task_prs[0]['task'])
     return urls, branch, task_prs
@@ -495,12 +506,16 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
     job_id = job_data['id']
     events = store.events(job_id)
     pr_urls, branch, task_prs = _job_prs_and_branch(store, job_data, events)
+    jp = store.job_pr(job_id)
     state = job_data['state']
     live = controller_present(store.home, job_id)
     merged_urls = {
         e['detail'] for e in events if e['kind'] in ('merged', 'task_pr_merged') and e.get('detail')
     }
-    opened_task_urls = _normalize_urls([pr['url'] for pr in task_prs if pr.get('state') == 'opened' and pr.get('url')])
+    if jp and jp.get('state') == 'opened' and jp.get('url'):
+        opened_task_urls = _normalize_urls([jp['url']])
+    else:
+        opened_task_urls = _normalize_urls([pr['url'] for pr in task_prs if pr.get('state') == 'opened' and pr.get('url')])
     all_task_prs_merged = bool(opened_task_urls) and all(url in merged_urls for url in opened_task_urls)
 
     status = 'in_progress'
@@ -548,7 +563,12 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         error = _clean_text(question, limit=360) or 'Question du coordinateur en attente'
     elif state == 'verified':
         status = 'review'
-        progress = f'Vérifié · {len(pr_urls)} PR' if pr_urls else 'Candidat vérifié'
+        if jp and jp.get('state') == 'error' and not pr_urls:
+            progress = 'Vérifié · PR en erreur'
+            needs_attention = True
+            error = _clean_text(jp.get('error'), limit=360) or 'Erreur de publication de la PR'
+        else:
+            progress = f'Vérifié · {len(pr_urls)} PR' if pr_urls else 'Candidat vérifié'
     elif state == 'approved':
         status = 'review'
         progress = 'Candidat approuvé'
@@ -729,8 +749,10 @@ def on_pr_merged(store, pr_url):
     try:
         with store.connection() as db:
             rows = db.execute(
-                'SELECT DISTINCT job FROM task_outputs WHERE url=?',
-                (pr_url,),
+                """SELECT DISTINCT job FROM task_outputs WHERE url=?
+                   UNION
+                   SELECT DISTINCT job FROM job_prs WHERE url=?""",
+                (pr_url, pr_url),
             ).fetchall()
             job_ids = [row['job'] for row in rows]
             for job_id in job_ids:
@@ -862,6 +884,9 @@ def _ticket_pr_numbers(store, ticket):
         except FactoryError:
             job_data = None
         if job_data:
+            jp = store.job_pr(job_id)
+            if jp and jp.get('url'):
+                add_url(jp['url'])
             task_prs = store.task_prs(job_id)
             by_task = {}
             for pr in task_prs:

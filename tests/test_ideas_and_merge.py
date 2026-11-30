@@ -618,6 +618,58 @@ class MergeConflictResolverTests(unittest.TestCase):
         self.assertTrue(pull_inbox._sync_tracked_head(self.store, single_url, self.pr_head, new_head))
         self.assertEqual(new_head, self.store.job(single_job)['candidate'])
 
+    def test_conflict_resolver_receives_intent_handoff_and_targeted_dev_delta(self):
+        job_id = self.factory.submit('conflict-demo', 'Ajouter la ligne PR dans notes.txt', 'conflict-handoff')
+        base_sha = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        plan = {
+            'question': '',
+            'criteria': ['notes.txt conserve les lignes existantes et ajoute line-from-pr'],
+            'tasks': [{
+                'id': 'notes-task',
+                'instructions': 'Ajouter line-from-pr dans notes.txt',
+                'files': ['notes.txt'],
+                'depends_on': [],
+                'hints': ['notes.txt commence par header'],
+            }],
+            'proofs': [],
+            'checks': [],
+        }
+        with self.store.connection() as db:
+            db.execute('UPDATE jobs SET base=?, candidate=?, state=?, plan=? WHERE id=?',
+                       (base_sha, self.pr_head, 'verified', json.dumps(plan), job_id))
+            db.execute(
+                "INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url) VALUES (?,?,?,?,?,?,'opened',?)",
+                (job_id, f'factory/{job_id}', base_sha, 'dev', self.slug, self.pr_head, self.pr['html_url']),
+            )
+
+        resolver_prompts = []
+
+        class CaptureMerger:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                if role == 'merge-resolver':
+                    resolver_prompts.append(prompt)
+                    (tree / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+                    return {'resolved': True, 'summary': 'Conflit résolu avec contexte'}
+                return {'approve': True, 'reason': 'Fusion propre', 'checks': [], 'findings': []}
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=self._api),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox._verify_pr_for_merge', return_value=('ok', self.pr)),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=CaptureMerger()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        self.assertEqual(1, len(resolver_prompts))
+        prompt = resolver_prompts[0]
+        self.assertIn('Task intent handoff', prompt)
+        self.assertIn('Ajouter la ligne PR dans notes.txt', prompt)
+        self.assertIn('notes.txt commence par header', prompt)
+        self.assertIn('Targeted dev changes on conflicted files', prompt)
+        self.assertIn('line-from-dev', prompt)
+
     def test_requeue_accepts_and_syncs_already_pushed_sf_conflict_resolution_commit(self):
         # Set up a tracked job whose task_outputs.head is still self.pr_head, and whose objects.git
         # was cloned BEFORE the conflict-resolution commit was pushed to remote.

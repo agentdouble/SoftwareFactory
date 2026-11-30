@@ -218,6 +218,11 @@ def _job_pr_numbers(store, job_id, extra_prs=None):
     jid = str(job_id or '').strip()
     if jid:
         try:
+            jp = store.job_pr(jid)
+            if jp and jp.get('url'):
+                num = _extract_pr_number(jp.get('url'))
+                if num is not None:
+                    numbers.add(num)
             for pr in store.task_prs(jid):
                 num = _extract_pr_number(pr.get('url'))
                 if num is not None:

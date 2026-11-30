@@ -60,6 +60,17 @@ class Store:
                     state TEXT NOT NULL DEFAULT 'pending', url TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
                     UNIQUE(job,task,source)
                 );
+                CREATE TABLE IF NOT EXISTS job_prs(
+                    job TEXT PRIMARY KEY,
+                    branch TEXT NOT NULL,
+                    base_sha TEXT NOT NULL,
+                    base_ref TEXT NOT NULL,
+                    slug TEXT NOT NULL DEFAULT '',
+                    head TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    url TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT ''
+                );
                 CREATE TABLE IF NOT EXISTS kanban_links(
                     job TEXT PRIMARY KEY, ticket_id TEXT UNIQUE NOT NULL, origin TEXT NOT NULL
                 );
@@ -316,9 +327,18 @@ class Store:
         with self.connection() as db:
             return latest_task_prs(db, job)
 
+    def job_pr(self, job):
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM job_prs WHERE job=?', (job,)).fetchone()
+        return dict(row) if row else None
+
     def job_pr_numbers(self, job):
         numbers = set()
         with self.connection() as db:
+            for row in db.execute('SELECT url FROM job_prs WHERE job=? AND url!=?', (job, '')):
+                num = pr_number_from_url(row['url'])
+                if num is not None:
+                    numbers.add(num)
             for row in db.execute('SELECT url FROM task_outputs WHERE job=? AND url!=?', (job, '')):
                 num = pr_number_from_url(row['url'])
                 if num is not None:
@@ -335,6 +355,24 @@ class Store:
         repo_str = str(Path(repo).resolve()) if repo else None
         candidates = []
         with self.connection() as db:
+            jp_rows = db.execute(
+                """SELECT p.job, p.url, p.slug, j.project, j.profile
+                   FROM job_prs p JOIN jobs j ON p.job=j.id
+                   WHERE p.url != '' ORDER BY p.rowid DESC"""
+            ).fetchall()
+            for row in jp_rows:
+                if pr_number_from_url(row['url']) != target:
+                    continue
+                profile = json.loads(row['profile'])
+                if project and row['project'] != project:
+                    continue
+                if repo_str and profile.get('repo') != repo_str:
+                    continue
+                row_slug = (row['slug'] or profile.get('github_origin') or '').casefold()
+                if slug_cf and row_slug and row_slug != slug_cf:
+                    continue
+                if row['job'] not in candidates:
+                    candidates.append(row['job'])
             rows = db.execute(
                 """SELECT t.job, t.url, t.slug, j.project, j.profile
                    FROM task_outputs t JOIN jobs j ON t.job=j.id

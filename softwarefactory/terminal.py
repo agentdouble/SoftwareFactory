@@ -41,15 +41,29 @@ def frame(job):
             name = ROLES[agent['role']] + (' · ' + agent['task'] if agent['task'] else '')
             pid = f' · PID {agent["pid"]}' if agent['pid'] else ''
             lines.append(f'{branch} {name}   {STATES[agent["state"]]} {elapsed(agent)}{pid}')
-    for publication in job.get('task_prs', []):
-        url = publication['url']
-        number = url.rsplit('/', 1)[-1] if url else ''
-        label = 'PR #' + number if number.isdecimal() else 'PR'
-        lines.append(f'{label} · {publication["task"]}')
-        if url:
-            lines.append(url)
-        if publication['state'] != 'opened':
-            lines.append(publication['error'] or 'Publication en cours')
+    job_pr = job.get('job_pr')
+    if job_pr is not None:
+        if job_pr.get('url') or job_pr.get('state') == 'error':
+            url = job_pr.get('url') or ''
+            number = url.rsplit('/', 1)[-1] if url else ''
+            label = 'PR #' + number if number.isdecimal() else 'PR'
+            lines.append(label)
+            if url:
+                lines.append(url)
+            if job_pr.get('state') != 'opened':
+                lines.append(job_pr.get('error') or 'Publication en cours')
+    else:
+        for publication in job.get('task_prs', []):
+            if publication['state'] == 'pending' and not publication['url']:
+                continue
+            url = publication['url']
+            number = url.rsplit('/', 1)[-1] if url else ''
+            label = 'PR #' + number if number.isdecimal() else 'PR'
+            lines.append(f'{label} · {publication["task"]}')
+            if url:
+                lines.append(url)
+            if publication['state'] != 'opened':
+                lines.append(publication['error'] or 'Publication en cours')
     if job['journal']:
         lines.append('› ' + job['journal'][0]['text'])
     return [printable(line) for line in lines]

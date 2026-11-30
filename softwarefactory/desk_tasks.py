@@ -44,6 +44,7 @@ def discuss(store, key):
                 state=job['state'],
                 plan=job['plan'],
                 feedback=job['feedback'],
+                job_pr=store.job_pr(key),
                 prs=store.task_prs(key),
             )
             history = [

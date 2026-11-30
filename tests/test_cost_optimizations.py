@@ -595,6 +595,168 @@ class CostOptimizationTests(unittest.TestCase):
         self.assertEqual(1, len(cache_dirs))
         self.assertFalse(cache_dirs[0].exists())
 
+    def test_disjoint_dev_delta_fast_path_skips_reviewer_and_guards_shared_or_ancestor_dirs(self):
+        remote = self.root / 'remote-disjoint.git'
+        git(self.root, 'init', '--bare', remote)
+        git(self.repo, 'remote', 'add', 'origin', remote)
+        (self.repo / 'frontend' / 'src' / 'pages').mkdir(parents=True)
+        (self.repo / 'frontend' / 'src' / 'pages' / 'Studio.tsx').write_text('export const S = 1;\n', encoding='utf-8')
+        (self.repo / 'frontend' / 'src' / 'App.tsx').write_text('export const App = 1;\n', encoding='utf-8')
+        (self.repo / 'docs').mkdir(parents=True)
+        (self.repo / 'docs' / 'guide.md').write_text('# Guide\n', encoding='utf-8')
+        (self.repo / 'package.json').write_text('{"name":"demo"}\n', encoding='utf-8')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'seed layout')
+        git(self.repo, 'push', '-u', 'origin', 'dev')
+        base_sha = git(self.repo, 'rev-parse', 'dev')
+
+        git(self.repo, 'checkout', '-b', 'feat/studio-pr')
+        (self.repo / 'frontend' / 'src' / 'pages' / 'Studio.tsx').write_text('export const S = 2;\n', encoding='utf-8')
+        git(self.repo, 'add', 'frontend/src/pages/Studio.tsx')
+        git(self.repo, 'commit', '-m', 'update studio page')
+        git(self.repo, 'push', 'origin', 'feat/studio-pr')
+        pr_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(remote, 'update-ref', 'refs/pull/10/head', pr_head)
+        git(remote, 'update-ref', 'refs/pull/11/head', pr_head)
+
+        # Advance dev strictly on disjoint docs/ directory
+        git(self.repo, 'checkout', 'dev')
+        (self.repo / 'docs' / 'guide.md').write_text('# Guide v2\n', encoding='utf-8')
+        git(self.repo, 'add', 'docs/guide.md')
+        git(self.repo, 'commit', '-m', 'update docs only')
+        git(self.repo, 'push', 'origin', 'dev')
+        dev_docs = git(self.repo, 'rev-parse', 'dev')
+
+        slug = 'owner/demo'
+        factory = Factory(self.store.home)
+        factory.register('demo', self.repo, checks=[[sys.executable, '-c', 'assert True']])
+        job = factory.submit('demo', 'Mettre à jour Studio', 'manual:disjoint')
+        plan = {
+            'question': '',
+            'criteria': ['Studio passe à 2'],
+            'tasks': [{
+                'id': 'studio',
+                'instructions': 'Modifier Studio.tsx pour passer S à 2',
+                'files': ['frontend/src/pages/Studio.tsx'],
+                'depends_on': [],
+                'hints': ['frontend/src/pages/Studio.tsx:1 export const S'],
+            }],
+            'proofs': [],
+            'checks': [[sys.executable, '-c', 'assert True']],
+        }
+        pr10_url = f'https://github.com/{slug}/pull/10'
+        with self.store.connection() as db:
+            db.execute('UPDATE jobs SET base=?, candidate=?, state=?, plan=? WHERE id=?',
+                       (base_sha, pr_head, 'verified', json.dumps(plan), job))
+            db.execute(
+                "INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url) VALUES (?,?,?,?,?,?,'opened',?)",
+                (job, f'factory/{job}', base_sha, 'dev', slug, pr_head, pr10_url),
+            )
+            db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'verified',?)", (job, pr_head))
+
+        pr10_obj = {
+            'number': 10,
+            'title': 'Update Studio',
+            'html_url': pr10_url,
+            'state': 'open',
+            'draft': False,
+            'merged': False,
+            'mergeable': True,
+            'merge_commit_sha': None,
+            'head': {'sha': pr_head, 'ref': 'feat/studio-pr', 'repo': {'full_name': slug}},
+            'base': {'sha': dev_docs, 'ref': 'dev', 'repo': {'full_name': slug}},
+        }
+
+        def fake_api_10(repo, path, data=None, method='GET', pages=False):
+            if path == f'repos/{slug}':
+                return {'allow_merge_commit': True}
+            if path == f'repos/{slug}/pulls/10':
+                return json.loads(json.dumps(pr10_obj))
+            if path == f'repos/{slug}/pulls/10/merge' and method == 'PUT':
+                pr10_obj.update(merged=True, state='closed', merge_commit_sha=pr_head)
+                return {'merged': True, 'sha': pr_head}
+            raise AssertionError((method, path))
+
+        def fake_gh(pr_ref):
+            def _gh(repo, *args):
+                return json.dumps({
+                    'reviewDecision': '',
+                    'statusCheckRollup': [],
+                    'headRefOid': pr_ref['head']['sha'],
+                    'baseRefOid': pr_ref['base']['sha'],
+                    'baseRefName': 'dev',
+                })
+            return _gh
+
+        merge_queue.enqueue(self.store, slug, [pull_inbox.card(pr10_obj)], 'agent', 'agy', 'demo', effort='medium')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(remote), slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=fake_api_10),
+            patch('softwarefactory.pull_inbox.gh', side_effect=fake_gh(pr10_obj)),
+            patch('softwarefactory.pull_inbox._verify_pr_for_merge', return_value=('ok', pr10_obj)),
+            patch('softwarefactory.pull_inbox.providers.adapter') as adapter_mock,
+        ):
+            merge_queue.drain(self.store, slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        adapter_mock.assert_not_called()
+        row10, = merge_queue.entries(self.store, slug)
+        self.assertEqual('merged', row10['state'])
+        self.assertIn('fichiers disjoints', row10['detail'])
+
+        # Case B: dev touches ancestor directory frontend/src/App.tsx -> reviewer MUST run with task intent handoff!
+        (self.repo / 'frontend' / 'src' / 'App.tsx').write_text('export const App = 2;\n', encoding='utf-8')
+        git(self.repo, 'add', 'frontend/src/App.tsx')
+        git(self.repo, 'commit', '-m', 'update root App router')
+        git(self.repo, 'push', 'origin', 'dev')
+        dev_app = git(self.repo, 'rev-parse', 'dev')
+        pr11_url = f'https://github.com/{slug}/pull/11'
+        with self.store.connection() as db:
+            db.execute("UPDATE jobs SET state='verified' WHERE id=?", (job,))
+            db.execute("UPDATE job_prs SET url=? WHERE job=?", (pr11_url, job))
+        pr11_obj = json.loads(json.dumps(pr10_obj))
+        pr11_obj.update(number=11, merged=False, state='open', html_url=pr11_url)
+        pr11_obj['base']['sha'] = dev_app
+
+        def fake_api_11(repo, path, data=None, method='GET', pages=False):
+            if path == f'repos/{slug}':
+                return {'allow_merge_commit': True}
+            if path == f'repos/{slug}/pulls/11':
+                return json.loads(json.dumps(pr11_obj))
+            if path == f'repos/{slug}/pulls/11/merge' and method == 'PUT':
+                pr11_obj.update(merged=True, state='closed', merge_commit_sha=pr_head)
+                return {'merged': True, 'sha': pr_head}
+            raise AssertionError((method, path))
+
+        seen_prompts = []
+
+        class _HandoffReviewer:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                seen_prompts.append(prompt)
+                return {'approve': True, 'reason': 'OK avec App.tsx', 'checks': [], 'findings': []}
+
+        merge_queue.enqueue(self.store, slug, [pull_inbox.card(pr11_obj)], 'agent', 'agy', 'demo', effort='medium')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(remote), slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=fake_api_11),
+            patch('softwarefactory.pull_inbox.gh', side_effect=fake_gh(pr11_obj)),
+            patch('softwarefactory.pull_inbox._verify_pr_for_merge', return_value=('ok', pr11_obj)),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=_HandoffReviewer()),
+        ):
+            merge_queue.drain(self.store, slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        self.assertEqual(1, len(seen_prompts))
+        self.assertIn('Task intent handoff', seen_prompts[0])
+        self.assertIn('Modifier Studio.tsx pour passer S à 2', seen_prompts[0])
+        self.assertIn('frontend/src/pages/Studio.tsx:1 export const S', seen_prompts[0])
+
+        # Case C: shared config file (package.json) is NEVER disjoint
+        (self.repo / 'package.json').write_text('{"name":"demo","version":"2.0.0"}\n', encoding='utf-8')
+        git(self.repo, 'add', 'package.json')
+        git(self.repo, 'commit', '-m', 'bump package.json')
+        git(self.repo, 'push', 'origin', 'dev')
+        dev_pkg = git(self.repo, 'rev-parse', 'dev')
+        self.assertFalse(pull_inbox._dev_delta_is_disjoint(self.store, str(remote), self.store.job(job), dev_pkg, pr_head))
+
 
 if __name__ == '__main__':
     unittest.main()
