@@ -642,6 +642,133 @@ class KanbanBridgeTest(unittest.TestCase):
         self.assertNotIn(third_job, (old_job, new_job))
         self.assertEqual(factory.store.job(new_job)['state'], 'cancelled')
 
+    def test_concurrent_review_to_merge_drag_during_sync_never_reverts_and_enqueues_both(self):
+        from softwarefactory import merge_queue, pull_inbox
+
+        factory = self.factory
+        kanban.configure(factory.store, self.board)
+        factory.register('alpha', self.repo)
+
+        j1 = factory.submit('alpha', 'Card 1', source='mimpli:CARD-M1')
+        j2 = factory.submit('alpha', 'Card 2', source='mimpli:CARD-M2')
+        j3 = factory.submit('alpha', 'Card 3', source='mimpli:CARD-M3')
+        for jid, num in ((j1, 10), (j2, 11), (j3, 12)):
+            factory.store.record(jid, 'pr_opened', f'https://github.com/org/alpha/pull/{num}')
+            factory.store.record(jid, 'verified', 'abc123', state='verified', candidate='abc123')
+
+        # Card 1 dragged to Merge; Card 2 & Card 3 still in Review at start of sync
+        tickets = [
+            {
+                'id': 'CARD-M1',
+                'title': 'Card 1',
+                'description': '',
+                'status': 'merge',
+                'project_name': 'alpha',
+                'project_path': str(self.repo),
+                'job_id': j1,
+                'pr_url': 'https://github.com/org/alpha/pull/10',
+                'pr_urls': ['https://github.com/org/alpha/pull/10'],
+                'progress': 'Vérifié · 1 PR',
+                'created_at': '2026-11-30T10:00:00Z',
+                'updated_at': '2026-11-30T11:00:00Z',
+            },
+            {
+                'id': 'CARD-M2',
+                'title': 'Card 2',
+                'description': '',
+                'status': 'review',
+                'project_name': 'alpha',
+                'project_path': str(self.repo),
+                'job_id': j2,
+                'pr_url': 'https://github.com/org/alpha/pull/11',
+                'pr_urls': ['https://github.com/org/alpha/pull/11'],
+                'progress': 'Vérifié · 1 PR',
+                'created_at': '2026-11-30T10:00:00Z',
+                'updated_at': '2026-11-30T10:00:00Z',
+            },
+            {
+                'id': 'CARD-M3',
+                'title': 'Card 3',
+                'description': '',
+                'status': 'review',
+                'project_name': 'alpha',
+                'project_path': str(self.repo),
+                'job_id': j3,
+                'pr_url': 'https://github.com/org/alpha/pull/12',
+                'pr_urls': ['https://github.com/org/alpha/pull/12'],
+                'progress': 'Vérifié · 1 PR',
+                'created_at': '2026-11-30T10:00:00Z',
+                'updated_at': '2026-11-30T10:00:00Z',
+            },
+        ]
+        self._write_tickets(tickets)
+
+        list_open_calls = []
+
+        def fake_list_open(repo_root, slug):
+            list_open_calls.append(slug)
+            # Simulate Mimpli user dragging Card 2 to Merge, pausing Card 3, and adding Card 4
+            # WHILE `sf kanban sync` is blocked inside `gh api`!
+            if len(list_open_calls) == 1:
+                live_doc = kanban.read_board(self.board)
+                for item in live_doc['tickets']:
+                    if item['id'] == 'CARD-M2':
+                        item['status'] = 'merge'
+                        item['updated_at'] = '2026-11-30T11:00:01Z'
+                    elif item['id'] == 'CARD-M3':
+                        item['paused'] = True
+                        item['progress'] = 'En pause'
+                        item['updated_at'] = '2026-11-30T11:00:02Z'
+                live_doc['tickets'].append(
+                    {
+                        'id': 'CARD-NEW-CONCURRENT',
+                        'title': 'Créée pendant le sync',
+                        'description': '',
+                        'status': 'ideas',
+                        'project_name': 'alpha',
+                        'project_path': str(self.repo),
+                        'created_at': '2026-11-30T11:00:03Z',
+                        'updated_at': '2026-11-30T11:00:03Z',
+                    }
+                )
+                kanban.write_board(self.board, live_doc)
+            return [
+                {'number': 10, 'title': 'PR 10', 'head': 'aaa10', 'base': 'dev'},
+                {'number': 11, 'title': 'PR 11', 'head': 'bbb11', 'base': 'dev'},
+                {'number': 12, 'title': 'PR 12', 'head': 'ccc12', 'base': 'dev'},
+            ]
+
+        merges_launched = []
+        with patch.object(kanban, 'github_origin', return_value=('origin', 'org/alpha')), \
+                patch.object(pull_inbox, 'list_open', side_effect=fake_list_open):
+            res = kanban.sync_board(
+                factory,
+                launch=True,
+                launcher=lambda j: None,
+                merge_launcher=lambda r, s: merges_launched.append(s),
+                ideas_launcher=lambda p: None,
+                unblock_launcher=lambda j: None,
+            )
+
+        # Open PRs fetched only once across both passes via open_prs_cache
+        self.assertEqual(list_open_calls, ['org/alpha'])
+        # Both Card 1 (PR #10) and concurrently dragged Card 2 (PR #11) were enqueued
+        queued_prs = sorted(item['pr'] for item in res['merged_queued'])
+        self.assertEqual(queued_prs, [10, 11])
+        queue_nums = sorted(row['number'] for row in merge_queue.entries(factory.store, 'org/alpha'))
+        self.assertEqual(queue_nums, [10, 11])
+
+        after = {t['id']: t for t in self._read_tickets()}
+        self.assertEqual(after['CARD-M1']['status'], 'merge')
+        self.assertEqual(after['CARD-M1'].get('progress'), 'Fusion en file · PR #10')
+        # Card 2 NEVER bounced back to Review!
+        self.assertEqual(after['CARD-M2']['status'], 'merge')
+        self.assertEqual(after['CARD-M2'].get('progress'), 'Fusion en file · PR #11')
+        # Card 3 kept its concurrent Pause click
+        self.assertTrue(after['CARD-M3'].get('paused'))
+        # Card 4 created concurrently was never wiped
+        self.assertIn('CARD-NEW-CONCURRENT', after)
+
 
 if __name__ == '__main__':
     unittest.main()

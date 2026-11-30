@@ -1,3 +1,4 @@
+import copy
 import fcntl
 import json
 import os
@@ -281,6 +282,135 @@ def write_board(path, doc):
         raise
 
 
+_MISSING = object()
+
+
+@contextmanager
+def _board_file_lock(path):
+    target = Path(path)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = target.parent / f'.{target.name}.lock'
+    with lock_path.open('a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _merge_ticket(base_t, sf_t, disk_t):
+    merged = copy.deepcopy(disk_t)
+    disk_changed_status = disk_t.get('status', _MISSING) != base_t.get('status', _MISSING)
+    disk_changed_paused = disk_t.get('paused', _MISSING) != base_t.get('paused', _MISSING)
+    disk_changed_project = (
+        disk_t.get('project_path', _MISSING) != base_t.get('project_path', _MISSING)
+        or disk_t.get('project_name', _MISSING) != base_t.get('project_name', _MISSING)
+        or disk_t.get('project_id', _MISSING) != base_t.get('project_id', _MISSING)
+    )
+    sf_applied = False
+    for key in set(base_t) | set(sf_t) | set(disk_t):
+        if key == 'updated_at':
+            continue
+        base_val = base_t.get(key, _MISSING)
+        sf_val = sf_t.get(key, _MISSING)
+        disk_val = disk_t.get(key, _MISSING)
+        if sf_val == base_val or disk_val != base_val:
+            continue
+        if (disk_changed_status or disk_changed_paused) and key in (
+            'status',
+            'progress',
+            'needs_attention',
+            'error',
+        ):
+            continue
+        if disk_changed_project and key in (
+            'job_id',
+            'status',
+            'progress',
+            'branch',
+            'pr_url',
+            'pr_urls',
+            'needs_attention',
+            'error',
+        ):
+            continue
+        if sf_val is _MISSING:
+            merged.pop(key, None)
+        else:
+            merged[key] = copy.deepcopy(sf_val)
+        sf_applied = True
+
+    if sf_applied:
+        disk_ts = str(disk_t.get('updated_at') or '')
+        sf_ts = str(sf_t.get('updated_at') or '')
+        if sf_ts > disk_ts:
+            merged['updated_at'] = sf_ts
+    return merged
+
+
+def merge_board_changes(base_doc, sf_doc, disk_doc):
+    merged = copy.deepcopy(disk_doc)
+    for key in (set(base_doc) | set(sf_doc) | set(disk_doc)) - {'tickets'}:
+        base_val = base_doc.get(key, _MISSING)
+        sf_val = sf_doc.get(key, _MISSING)
+        disk_val = disk_doc.get(key, _MISSING)
+        if sf_val == base_val or disk_val != base_val:
+            continue
+        if sf_val is _MISSING:
+            merged.pop(key, None)
+        else:
+            merged[key] = copy.deepcopy(sf_val)
+
+    def _tid(ticket):
+        return str(ticket.get('id') or '').strip().lower() if isinstance(ticket, dict) else ''
+
+    base_by_id = {_tid(t): t for t in (base_doc.get('tickets') or []) if _tid(t)}
+    sf_by_id = {_tid(t): t for t in (sf_doc.get('tickets') or []) if _tid(t)}
+    disk_tickets = list(disk_doc.get('tickets') or [])
+    disk_ids = set()
+
+    merged_tickets = []
+    for disk_t in disk_tickets:
+        tid = _tid(disk_t)
+        if not tid:
+            merged_tickets.append(copy.deepcopy(disk_t))
+            continue
+        disk_ids.add(tid)
+        base_t = base_by_id.get(tid)
+        sf_t = sf_by_id.get(tid)
+        if base_t is not None and sf_t is not None:
+            merged_tickets.append(_merge_ticket(base_t, sf_t, disk_t))
+        else:
+            merged_tickets.append(copy.deepcopy(disk_t))
+
+    for sf_t in (sf_doc.get('tickets') or []):
+        tid = _tid(sf_t)
+        if tid and tid not in base_by_id and tid not in disk_ids:
+            merged_tickets.append(copy.deepcopy(sf_t))
+
+    merged['tickets'] = merged_tickets
+    return merged
+
+
+def commit_board(path, base_doc, target_doc):
+    base_raw = _serialize_board(base_doc)
+    target_raw = _serialize_board(target_doc)
+    with _board_file_lock(path):
+        disk_doc = read_board(path)
+        disk_raw = _serialize_board(disk_doc)
+        if disk_raw == base_raw:
+            if target_raw != base_raw:
+                write_board(path, target_doc)
+                return True, False
+            return False, False
+        merged = merge_board_changes(base_doc, target_doc, disk_doc)
+        merged_raw = _serialize_board(merged)
+        if merged_raw != disk_raw:
+            write_board(path, merged)
+            return True, True
+        return False, True
+
+
 def request_title_and_description(request):
     text = str(request or '').strip()
     if text.startswith('{'):
@@ -552,7 +682,7 @@ def sync_job(store, job_id, *, create_if_missing=False, kanban_file=None):
 
     with _board_lock(store):
         doc = read_board(path)
-        before = _serialize_board(doc)
+        base_doc = copy.deepcopy(doc)
         tickets = doc['tickets']
         ticket_id = link['ticket_id'] if link else None
         _, ticket = _find_ticket(tickets, ticket_id=ticket_id, job_id=job_id)
@@ -571,10 +701,8 @@ def sync_job(store, job_id, *, create_if_missing=False, kanban_file=None):
         else:
             return False
 
-        if _serialize_board(doc) != before:
-            write_board(path, doc)
-            return True
-    return False
+        wrote, _ = commit_board(path, base_doc, doc)
+        return wrote
 
 
 def notify_job(store, job_id, *, kind=None, state_changed=False, create_if_missing=False):
@@ -768,7 +896,7 @@ def _ticket_repo_and_project(factory, ticket):
     raise FactoryError('Aucun projet Git associé à cette carte.')
 
 
-def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
+def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open_prs_cache=None):
     store = factory.store
     pr_numbers = _ticket_pr_numbers(store, ticket)
     if not pr_numbers:
@@ -861,7 +989,13 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors):
 
     if missing:
         try:
-            open_prs = {pr['number']: pr for pr in pull_inbox.list_open(repo_root, slug)}
+            cache_key = slug.casefold()
+            if open_prs_cache is not None and cache_key in open_prs_cache:
+                open_prs = open_prs_cache[cache_key]
+            else:
+                open_prs = {pr['number']: pr for pr in pull_inbox.list_open(repo_root, slug)}
+                if open_prs_cache is not None:
+                    open_prs_cache[cache_key] = open_prs
             to_enqueue = []
             for num in missing:
                 if num in open_prs:
@@ -1268,6 +1402,9 @@ def sync_board(
     merge_launcher=None,
     ideas_launcher=None,
     unblock_launcher=None,
+    _allow_repass=True,
+    _already_launched=None,
+    _open_prs_cache=None,
 ):
     store = factory.store
     cfg = config(store)
@@ -1297,12 +1434,16 @@ def sync_board(
     to_generate_ideas = []
     to_unblock = []
     feedback_error_ids = set()
+    open_prs_cache = _open_prs_cache if _open_prs_cache is not None else {}
+    pre_launched = set(_already_launched or ())
+    wrote = False
+    concurrent_change = False
 
     with _board_lock(store):
         _SYNCING.active = True
         try:
             doc = read_board(path)
-            before = _serialize_board(doc)
+            base_doc = copy.deepcopy(doc)
             tickets = doc['tickets']
             _sync_pause_state(factory, doc)
             _retarget_mismatched_tickets(factory, tickets)
@@ -1452,7 +1593,7 @@ def sync_board(
                         resumed.append(job_id)
 
             # Step C & D: Sync ticket status + schedule runnable jobs up to max_parallel (and per-project cap)
-            running_ids = set(_running_controllers(store))
+            running_ids = set(_running_controllers(store)) | pre_launched
             running_count = len(running_ids)
             running_by_project = {}
             for row in store.list():
@@ -1552,7 +1693,14 @@ def sync_board(
                     continue
                 status = str(ticket.get('status') or 'todo')
                 if status == 'merge':
-                    _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors)
+                    _sync_merge_ticket(
+                        factory,
+                        ticket,
+                        to_merge,
+                        merged_queued,
+                        errors,
+                        open_prs_cache=open_prs_cache,
+                    )
                 else:
                     _cleanup_abandoned_blocked_merges(factory, ticket)
 
@@ -1566,7 +1714,7 @@ def sync_board(
 
                 # Step G: Auto-unblock failed / interrupted / merge-blocked tasks up to unblock_max_parallel
                 for candidate in unblocker.find_next_blocked_batch(store, tickets):
-                    if candidate['job_id'] in to_launch:
+                    if candidate['job_id'] in to_launch or candidate['job_id'] in pre_launched:
                         continue
                     to_unblock.append(candidate['job_id'])
                     _, target_ticket = _find_ticket(tickets, job_id=candidate['job_id'])
@@ -1576,10 +1724,7 @@ def sync_board(
                         target_ticket.pop('error', None)
                         target_ticket['updated_at'] = _utc_now()
 
-            after = _serialize_board(doc)
-            wrote = after != before
-            if wrote:
-                write_board(path, doc)
+            wrote, concurrent_change = commit_board(path, base_doc, doc)
         finally:
             _SYNCING.active = False
 
@@ -1619,7 +1764,7 @@ def sync_board(
             spawn_unblock(jid)
             unblocks_launched.append(jid)
 
-    return {
+    result = {
         'kanban_file': str(path),
         'submitted': submitted,
         'resumed': resumed,
@@ -1633,6 +1778,36 @@ def sync_board(
         'errors': errors,
         'wrote': wrote,
     }
+    if concurrent_change and _allow_repass:
+        follow = sync_board(
+            factory,
+            kanban_file=path,
+            launch=launch,
+            max_parallel=max_parallel,
+            trigger_status=trigger_status,
+            launcher=launcher,
+            merge_launcher=merge_launcher,
+            ideas_launcher=ideas_launcher,
+            unblock_launcher=unblock_launcher,
+            _allow_repass=False,
+            _already_launched=pre_launched | set(launched),
+            _open_prs_cache=open_prs_cache,
+        )
+        for key in (
+            'submitted',
+            'resumed',
+            'revised',
+            'noted',
+            'launched',
+            'merged_queued',
+            'merges_launched',
+            'ideas_launched',
+            'unblocks_launched',
+            'errors',
+        ):
+            result[key].extend(follow[key])
+        result['wrote'] = bool(result['wrote'] or follow['wrote'])
+    return result
 
 
 def dispatch_next(factory):

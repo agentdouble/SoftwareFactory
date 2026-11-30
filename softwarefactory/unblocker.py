@@ -1049,6 +1049,7 @@ def _update_ticket_notice(store, job_id, *, error_message=None, kanban_file=None
         return
     with kanban._board_lock(store):
         doc = kanban.read_board(path)
+        base_doc = {**doc, 'tickets': [dict(t) if isinstance(t, dict) else t for t in doc['tickets']]}
         _, ticket = kanban._find_ticket(doc['tickets'], job_id=job_id)
         if ticket is None:
             return
@@ -1056,7 +1057,7 @@ def _update_ticket_notice(store, job_id, *, error_message=None, kanban_file=None
             ticket['needs_attention'] = True
             ticket['error'] = kanban._clean_text(error_message, limit=360)
             ticket['updated_at'] = _utc_now()
-            kanban.write_board(path, doc)
+            kanban.commit_board(path, base_doc, doc)
 
 
 def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None, sf_repo=None, dispatch=True):

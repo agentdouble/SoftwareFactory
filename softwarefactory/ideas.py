@@ -381,6 +381,7 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
         skipped_duplicates = 0
         with kanban._board_lock(store):
             doc = kanban.read_board(board_path)
+            base_doc = {**doc, 'tickets': [dict(t) if isinstance(t, dict) else t for t in doc['tickets']]}
             tickets = doc['tickets']
             current_proj = project_tickets(tickets, repo, project)
             current_ideas = [t for t in current_proj if str(t.get('status') or '') == 'ideas']
@@ -413,7 +414,7 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                 tickets.append(ticket)
                 created.append(ticket)
             if created:
-                kanban.write_board(board_path, doc)
+                kanban.commit_board(board_path, base_doc, doc)
 
         summary = agent_summary or f'{len(created)} idée(s) proposée(s) sur {sha[:8]}'
         report = {
