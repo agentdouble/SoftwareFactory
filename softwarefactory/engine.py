@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, bug_hunt, bugs, merge_queue, pause, providers, web_health
+from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, web_health
 from .agents import Agent, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
@@ -30,9 +30,11 @@ class Factory:
         self.store = Store(home or os.environ.get('SFACTORY_HOME') or Path.home() / '.local/state/softwarefactory')
         self.agent = agent
 
-    def register(self, project, repo, checks=(), branch=None, parallel=2, attempts=2,
+    def register(self, project, repo, checks=(), branch=None, parallel=None, attempts=2,
                  timeout=None, max_tasks=6, protected=(), model=None, *, replace=True,
                  bug_hunt=False, web_health=True):
+        if parallel is None:
+            parallel = allocation.default_workers(self.store)
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', project):
             raise FactoryError('nom de projet invalide')
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()

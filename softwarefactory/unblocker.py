@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import kanban, merge_queue, pause, providers, pull_inbox
+from . import allocation, kanban, merge_queue, pause, providers, pull_inbox
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
@@ -97,7 +97,16 @@ def resolve_sf_repo(store, override=None):
     return default_sf_repo()
 
 
-def policy(store, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None, cooldown_seconds=None, sf_repo=None):
+def policy(
+    store,
+    *,
+    enabled=None,
+    auto_fix_sf=None,
+    max_attempts_per_job=None,
+    cooldown_seconds=None,
+    sf_repo=None,
+    max_parallel=None,
+):
     if enabled is not None:
         _set_setting(store, KEY_ENABLED, '1' if enabled else '0')
     if auto_fix_sf is not None:
@@ -127,6 +136,8 @@ def policy(store, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None, 
         else:
             root = Path(git(Path(cleaned).expanduser(), 'rev-parse', '--show-toplevel')).resolve()
             _set_setting(store, KEY_SF_REPO, str(root))
+    if max_parallel is not None:
+        allocation.configure(store, unblockers=max_parallel)
 
     raw_enabled = _setting(store, KEY_ENABLED)
     raw_fix = _setting(store, KEY_AUTO_FIX_SF)
@@ -146,6 +157,7 @@ def policy(store, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None, 
         'auto_fix_sf': (raw_fix != '0') if raw_fix is not None else DEFAULT_AUTO_FIX_SF,
         'max_attempts_per_job': max_attempts,
         'cooldown_seconds': cooldown,
+        'max_parallel': allocation.current(store)['unblockers'],
         'sf_repo': str(resolved_repo) if resolved_repo else None,
     }
 
@@ -156,21 +168,39 @@ def _lock_path(store):
     return folder / 'unblocker.lock'
 
 
+def _dispatch_lock_path(store):
+    folder = store.home / 'unblock'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'dispatch.lock'
+
+
+def _sf_apply_lock_path(store):
+    folder = store.home / 'unblock'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'sf-apply.lock'
+
+
+def _jobs_dir(store):
+    folder = store.home / 'unblock' / 'jobs'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _job_lock_path(store, job_id):
+    return _jobs_dir(store) / f'{job_id}.lock'
+
+
+def _job_active_path(store, job_id):
+    return _jobs_dir(store) / f'{job_id}.json'
+
+
 def _active_path(store):
     folder = store.home / 'unblock'
     folder.mkdir(parents=True, exist_ok=True)
     return folder / 'active.json'
 
 
-def is_running(store):
-    path = store.home / 'unblock' / 'unblocker.lock'
-    return path.exists() and lock_held(path)
-
-
-def active_state(store):
-    if not is_running(store):
-        return None
-    path = store.home / 'unblock' / 'active.json'
+def _read_json_dict(path):
     if not path.is_file():
         return None
     try:
@@ -180,8 +210,64 @@ def active_state(store):
         return None
 
 
-def _write_active(store, payload):
-    path = _active_path(store)
+def active_runs(store):
+    runs = []
+    seen_jobs = set()
+    jobs_folder = store.home / 'unblock' / 'jobs'
+    if jobs_folder.is_dir():
+        for lock_file in sorted(jobs_folder.glob('*.lock')):
+            if not lock_held(lock_file):
+                continue
+            job_id = lock_file.stem
+            data = _read_json_dict(jobs_folder / f'{job_id}.json') or {'job_id': job_id, 'stage': 'diagnosing'}
+            data.setdefault('job_id', job_id)
+            runs.append(data)
+            seen_jobs.add(data['job_id'])
+    legacy_lock = store.home / 'unblock' / 'unblocker.lock'
+    if legacy_lock.exists() and lock_held(legacy_lock):
+        legacy_data = _read_json_dict(store.home / 'unblock' / 'active.json') or {'job_id': '', 'stage': 'diagnosing'}
+        legacy_job = legacy_data.get('job_id') or ''
+        if not legacy_job or legacy_job not in seen_jobs:
+            runs.append(legacy_data)
+    return runs
+
+
+def active_count(store):
+    return len(active_runs(store))
+
+
+def is_running(store):
+    return active_count(store) > 0
+
+
+def is_job_running(store, job_id):
+    if not job_id:
+        return False
+    lock_file = store.home / 'unblock' / 'jobs' / f'{job_id}.lock'
+    if lock_file.exists() and lock_held(lock_file):
+        return True
+    legacy_lock = store.home / 'unblock' / 'unblocker.lock'
+    if legacy_lock.exists() and lock_held(legacy_lock):
+        legacy_data = _read_json_dict(store.home / 'unblock' / 'active.json')
+        if legacy_data and legacy_data.get('job_id') == job_id:
+            return True
+    return False
+
+
+def has_capacity(store, *, cfg=None):
+    settings = cfg if cfg is not None else policy(store)
+    limit = max(1, int(settings.get('max_parallel') or allocation.current(store)['unblockers']))
+    return active_count(store) < limit
+
+
+def active_state(store):
+    runs = active_runs(store)
+    return runs[0] if runs else None
+
+
+def _write_active(store, payload, *, job_id=None):
+    target_job = job_id or (payload.get('job_id') if isinstance(payload, dict) else None)
+    path = _job_active_path(store, target_job) if target_job else _active_path(store)
     if payload is None:
         path.unlink(missing_ok=True)
     else:
@@ -189,8 +275,8 @@ def _write_active(store, payload):
 
 
 def active_label_for_job(store, job_id):
-    state = active_state(store)
-    if not state or state.get('job_id') != job_id:
+    state = next((item for item in active_runs(store) if item.get('job_id') == job_id), None)
+    if not state:
         return None
     stage = state.get('stage')
     if stage == 'fixing_sf':
@@ -403,9 +489,11 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
         return False
     if pause.is_paused(store, candidate.get('project')):
         return False
-    if is_running(store):
-        return False
     job_id = candidate['job_id']
+    if is_job_running(store, job_id):
+        return False
+    if not has_capacity(store, cfg=settings):
+        return False
     fp = candidate['fingerprint']
     history = list_runs(store, job_id=job_id, limit=50)
     if not history:
@@ -425,14 +513,32 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     return True
 
 
-def find_next_blocked(store, tickets=None, *, now=None):
+def find_next_blocked_batch(store, tickets=None, *, limit=None, now=None):
     cfg = policy(store)
-    if not cfg['enabled'] or is_running(store) or pause.is_all_paused(store):
-        return None
+    if not cfg['enabled'] or pause.is_all_paused(store):
+        return []
+    available = max(0, int(cfg.get('max_parallel') or 1) - active_count(store))
+    if limit is not None:
+        available = min(available, max(0, int(limit)))
+    if available <= 0:
+        return []
+    selected = []
+    seen = set()
     for candidate in blocked_candidates(store, tickets):
+        jid = candidate['job_id']
+        if jid in seen:
+            continue
         if should_auto_unblock(store, candidate, cfg=cfg, now=now):
-            return candidate
-    return None
+            selected.append(candidate)
+            seen.add(jid)
+            if len(selected) >= available:
+                break
+    return selected
+
+
+def find_next_blocked(store, tickets=None, *, now=None):
+    batch = find_next_blocked_batch(store, tickets, limit=1, now=now)
+    return batch[0] if batch else None
 
 
 def _tail_text(path, limit=3500):
@@ -780,68 +886,73 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
         )
         fix_sha = git(worktree, 'rev-parse', 'HEAD')
         branch_name = f'sf-unblock/{run_id}'
-        git(sf_repo, 'fetch', '--no-tags', str(bare), f'{fix_sha}:refs/heads/{branch_name}')
-
-        # Integrate safely into live sf_repo without ever force-pushing or clobbering dirty files
-        try:
-            current_branch = git(sf_repo, 'symbolic-ref', '--short', 'HEAD')
-        except FactoryError:
-            current_branch = None
-        dirty = _dirty_paths(sf_repo)
-        overlap = sorted(set(changed) & dirty)
-        if not current_branch or overlap:
-            reason = (
-                f"Conflit potentiel avec modifications locales sur {', '.join(overlap)}"
-                if overlap
-                else 'HEAD détaché sur le dépôt SoftwareFactory'
-            )
-            return {
-                'applied': False,
-                'state': 'fix_branch_only',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': fix_sha,
-                'sf_branch': branch_name,
-                'changed_files': changed,
-                'error': f'{reason} — correctif vérifié conservé sur la branche {branch_name}.',
-            }
-
-        live_head = git(sf_repo, 'rev-parse', 'HEAD')
-        try:
-            if live_head == sf_head:
-                git(sf_repo, 'merge', '--ff-only', branch_name)
-                applied_sha = fix_sha
-            elif not dirty:
-                git(
-                    sf_repo,
-                    '-c', 'user.name=SoftwareFactory Unblocker',
-                    '-c', 'user.email=unblocker@softwarefactory.local',
-                    'cherry-pick', branch_name,
-                )
-                applied_sha = git(sf_repo, 'rev-parse', 'HEAD')
-            else:
-                return {
-                    'applied': False,
-                    'state': 'fix_branch_only',
-                    'summary': fix['summary'] or diagnosis['summary'],
-                    'sf_commit': fix_sha,
-                    'sf_branch': branch_name,
-                    'changed_files': changed,
-                    'error': f'Dépôt SoftwareFactory modifié localement — correctif vérifié conservé sur {branch_name}.',
-                }
-        except FactoryError as exc:
+        with _sf_apply_lock_path(store).open('a') as apply_lock:
+            fcntl.flock(apply_lock, fcntl.LOCK_EX)
             try:
-                git(sf_repo, 'cherry-pick', '--abort')
-            except FactoryError:
-                pass
-            return {
-                'applied': False,
-                'state': 'fix_branch_only',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': fix_sha,
-                'sf_branch': branch_name,
-                'changed_files': changed,
-                'error': f'Application locale impossible ({exc}) — correctif vérifié conservé sur {branch_name}.',
-            }
+                git(sf_repo, 'fetch', '--no-tags', str(bare), f'{fix_sha}:refs/heads/{branch_name}')
+
+                # Integrate safely into live sf_repo without ever force-pushing or clobbering dirty files
+                try:
+                    current_branch = git(sf_repo, 'symbolic-ref', '--short', 'HEAD')
+                except FactoryError:
+                    current_branch = None
+                dirty = _dirty_paths(sf_repo)
+                overlap = sorted(set(changed) & dirty)
+                if not current_branch or overlap:
+                    reason = (
+                        f"Conflit potentiel avec modifications locales sur {', '.join(overlap)}"
+                        if overlap
+                        else 'HEAD détaché sur le dépôt SoftwareFactory'
+                    )
+                    return {
+                        'applied': False,
+                        'state': 'fix_branch_only',
+                        'summary': fix['summary'] or diagnosis['summary'],
+                        'sf_commit': fix_sha,
+                        'sf_branch': branch_name,
+                        'changed_files': changed,
+                        'error': f'{reason} — correctif vérifié conservé sur la branche {branch_name}.',
+                    }
+
+                live_head = git(sf_repo, 'rev-parse', 'HEAD')
+                try:
+                    if live_head == sf_head:
+                        git(sf_repo, 'merge', '--ff-only', branch_name)
+                        applied_sha = fix_sha
+                    elif not dirty:
+                        git(
+                            sf_repo,
+                            '-c', 'user.name=SoftwareFactory Unblocker',
+                            '-c', 'user.email=unblocker@softwarefactory.local',
+                            'cherry-pick', branch_name,
+                        )
+                        applied_sha = git(sf_repo, 'rev-parse', 'HEAD')
+                    else:
+                        return {
+                            'applied': False,
+                            'state': 'fix_branch_only',
+                            'summary': fix['summary'] or diagnosis['summary'],
+                            'sf_commit': fix_sha,
+                            'sf_branch': branch_name,
+                            'changed_files': changed,
+                            'error': f'Dépôt SoftwareFactory modifié localement — correctif vérifié conservé sur {branch_name}.',
+                        }
+                except FactoryError as exc:
+                    try:
+                        git(sf_repo, 'cherry-pick', '--abort')
+                    except FactoryError:
+                        pass
+                    return {
+                        'applied': False,
+                        'state': 'fix_branch_only',
+                        'summary': fix['summary'] or diagnosis['summary'],
+                        'sf_commit': fix_sha,
+                        'sf_branch': branch_name,
+                        'changed_files': changed,
+                        'error': f'Application locale impossible ({exc}) — correctif vérifié conservé sur {branch_name}.',
+                    }
+            finally:
+                fcntl.flock(apply_lock, fcntl.LOCK_UN)
 
         return {
             'applied': True,
@@ -985,6 +1096,12 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             'resumed_jobs': [],
         }
 
+    if is_job_running(store, candidate['job_id']):
+        raise Busy(f"Le Débloqueur travaille déjà sur {candidate['job_id']}.")
+
+    if not force and not has_capacity(store, cfg=cfg):
+        raise Busy('Tous les emplacements Débloqueur sont déjà occupés.')
+
     if not force and not should_auto_unblock(store, candidate, cfg=dict(cfg, enabled=True)):
         return {
             'state': 'skipped',
@@ -993,32 +1110,41 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             'resumed_jobs': [],
         }
 
-    lock_file = _lock_path(store)
+    target_job_id = candidate['job_id']
+    run_id = 'unblock-' + uuid.uuid4().hex[:12]
+    lock_file = _job_lock_path(store, target_job_id)
     with lock_file.open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise Busy('Le Débloqueur est déjà en cours d’exécution.') from exc
+        with _dispatch_lock_path(store).open('a') as admission:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+            try:
+                if is_job_running(store, target_job_id):
+                    raise Busy(f'Le Débloqueur travaille déjà sur {target_job_id}.')
+                if not force and not has_capacity(store, cfg=cfg):
+                    raise Busy('Tous les emplacements Débloqueur sont déjà occupés.')
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise Busy(f'Le Débloqueur travaille déjà sur {target_job_id}.') from exc
+                _write_active(
+                    store,
+                    {
+                        'run_id': run_id,
+                        'job_id': target_job_id,
+                        'project': candidate['project'],
+                        'stage': 'diagnosing',
+                    },
+                    job_id=target_job_id,
+                )
+            finally:
+                fcntl.flock(admission, fcntl.LOCK_UN)
         lock_fd = lock.fileno()
 
-        run_id = 'unblock-' + uuid.uuid4().hex[:12]
         run_dir = store.home / 'unblock' / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         report_path = run_dir / 'report.json'
-        target_job_id = candidate['job_id']
         job_data = store.job(target_job_id)
         profile = providers.profile_for(store, job_data['profile'])
         deadline = deadline_for(profile)
-
-        _write_active(
-            store,
-            {
-                'run_id': run_id,
-                'job_id': target_job_id,
-                'project': candidate['project'],
-                'stage': 'diagnosing',
-            },
-        )
         try:
             diagnostics = _collect_diagnostics(store, candidate, all_candidates, resolved_sf_repo)
             inspect_repo = resolved_sf_repo if resolved_sf_repo is not None else Path(profile['repo'])
@@ -1183,7 +1309,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             )
             raise
         finally:
-            _write_active(store, None)
+            _write_active(store, None, job_id=target_job_id)
 
     if dispatch and resumed_jobs:
         kanban.dispatch_next(factory)

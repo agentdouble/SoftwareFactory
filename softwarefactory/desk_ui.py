@@ -11,7 +11,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import Button, Frame, Label, RadioList, TextArea
 
-from . import merge_queue, providers, pull_inbox
+from . import allocation, merge_queue, providers, pull_inbox
 from .activity import activity_line, project_activity
 from .desk_keyboard import message_keys, modified_keys
 from .desk_state import agent_name, agent_text
@@ -53,6 +53,7 @@ SLASH_COMMANDS = (
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
     ('/pause', 'Mettre en pause ou reprendre ce projet (ou toute la factory)', False),
+    ('/allocation', 'Régler le nombre d’agents alloués (tâches, workers, débloqueurs)', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
 
@@ -86,6 +87,10 @@ class Workspace:
         self.ideas_enabled = False
         self.unblock_enabled = False
         self.unblock_auto_fix = True
+        self.alloc_tasks = None
+        self.alloc_per_project = None
+        self.alloc_workers = None
+        self.alloc_unblockers = None
         self._reload_preferences()
         self.keys = KeyBindings()
         slash_active = Condition(lambda: self._slash_visible() and self.app.layout.has_focus(self.editor))
@@ -438,6 +443,7 @@ class Workspace:
                 [
                     (toggle_btn, self.toggle_unblock),
                     (fix_btn, self.toggle_unblock_sf_fix),
+                    ('Allocation', lambda: self.show('allocation')),
                     ('Débloquer maintenant', self.run_unblock_now),
                     ('Retour', lambda: self.show('chat')),
                 ]
@@ -447,7 +453,10 @@ class Workspace:
                     [
                         Label(f'Débloqueur · {state_label}'),
                         Label(f'Auto-fix SF · {fix_label}'),
-                        Label(f"Plafond · {cfg['max_attempts_per_job']} tentative(s)/blocage · cooldown {cfg['cooldown_seconds']}s"),
+                        Label(
+                            f"Capacité · {cfg['max_parallel']} débloqueur(s) en parallèle · "
+                            f"{cfg['max_attempts_per_job']} tentative(s)/blocage · cooldown {cfg['cooldown_seconds']}s"
+                        ),
                         Label(latest),
                         btns,
                         Window(),
@@ -456,6 +465,47 @@ class Workspace:
                 title='Débloqueur',
             )
             target = btns
+        elif page == 'allocation':
+            cfg = self.desk.allocation_config()
+            usage = self.desk.allocation_usage()
+            def accept(_buf):
+                self.save_allocation()
+                return True
+            self.alloc_tasks = TextArea(
+                text=str(cfg['tasks']), multiline=False, focus_on_click=True, accept_handler=accept
+            )
+            self.alloc_per_project = TextArea(
+                text=str(cfg['tasks_per_project']), multiline=False, focus_on_click=True, accept_handler=accept
+            )
+            self.alloc_workers = TextArea(
+                text=str(cfg['workers']), multiline=False, focus_on_click=True, accept_handler=accept
+            )
+            self.alloc_unblockers = TextArea(
+                text=str(cfg['unblockers']), multiline=False, focus_on_click=True, accept_handler=accept
+            )
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label(
+                            f"Actifs maintenant · {usage['tasks_running']}/{cfg['tasks']} tâche(s) · "
+                            f"{usage['unblockers_running']}/{cfg['unblockers']} débloqueur(s)"
+                        ),
+                        Frame(self.alloc_tasks, title='Tâches en parallèle (total, 1–20)'),
+                        Frame(self.alloc_per_project, title='Tâches max par projet (0 = partagé librement)'),
+                        Frame(self.alloc_workers, title='Workers par tâche (1–12)'),
+                        Frame(self.alloc_unblockers, title='Débloqueurs en parallèle (1–6)'),
+                        self.buttons(
+                            [
+                                ('Enregistrer', self.save_allocation),
+                                ('Retour', lambda: self.show('chat')),
+                            ]
+                        ),
+                        Window(),
+                    ]
+                ),
+                title='Allocation d’agents',
+            )
+            target = self.alloc_tasks
         elif page == 'pause':
             st = self.desk.pause_status()
             proj_paused = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
@@ -506,11 +556,13 @@ class Workspace:
         else:
             if page == 'settings':
                 self._reload_preferences()
+                alloc = self.desk.allocation_config()
                 values = [
                     (role, f'{providers.ROLE_LABELS[role]} · {providers.format_config(self.roles[role])}')
                     for role in providers.ROLES
                 ]
                 values.append(('all', 'Tous les rôles · appliquer un réglage commun'))
+                values.append(('allocation', f'Allocation d’agents · {allocation.format_summary(alloc)}'))
                 current = selected if selected is not None else self.settings_role
                 title = 'Réglages des agents'
             elif page == 'settings-provider':
@@ -572,6 +624,9 @@ class Workspace:
     def apply_choice(self):
         value = self.choice.current_value if self.choice else None
         if self.page == 'settings':
+            if value == 'allocation':
+                self.show('allocation')
+                return
             self.settings_role = value
             self.show('settings-provider')
             return
@@ -608,6 +663,9 @@ class Workspace:
             return
         elif self.page == 'ideas':
             self.save_ideas()
+            return
+        elif self.page == 'allocation':
+            self.save_allocation()
             return
         elif self.page == 'projects':
             self.desk.choose(value)
@@ -706,6 +764,22 @@ class Workspace:
         self.show('chat')
         self.notice = f'Débloqueur lancé ({target[:8]})' if target else 'Débloqueur lancé sur la file bloquée'
 
+    def save_allocation(self):
+        try:
+            cfg = self.desk.save_allocation(
+                tasks=(self.alloc_tasks.text if self.alloc_tasks else '').strip(),
+                tasks_per_project=(self.alloc_per_project.text if self.alloc_per_project else '').strip(),
+                workers=(self.alloc_workers.text if self.alloc_workers else '').strip(),
+                unblockers=(self.alloc_unblockers.text if self.alloc_unblockers else '').strip(),
+                dispatch=True,
+            )
+        except (FactoryError, ValueError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('allocation')
+        self.notice = f'Enregistré · {allocation.format_summary(cfg)}'
+
     def toggle_project_pause(self):
         st = self.desk.pause_status()
         proj_paused = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
@@ -753,6 +827,7 @@ class Workspace:
             '/ideas': 'ideas',
             '/unblock': 'unblock',
             '/pause': 'pause',
+            '/allocation': 'allocation',
         }
         if command not in commands:
             self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/modifier [#PR] <consigne>', '/bug <description>'])

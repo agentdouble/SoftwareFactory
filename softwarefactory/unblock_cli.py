@@ -13,6 +13,7 @@ def commands(subparsers):
     pol.add_argument('--auto-fix-sf', choices=['on', 'off'], help='autoriser le correctif automatique de SoftwareFactory en worktree isolé')
     pol.add_argument('--max-attempts', type=int, help='nombre maximal d’interventions automatiques par tâche/erreur (2 par défaut)')
     pol.add_argument('--cooldown', type=int, help='délai minimal en secondes entre deux interventions sur la même tâche (120 par défaut)')
+    pol.add_argument('--max-parallel', type=int, help='nombre maximal de Débloqueurs simultanés (1 à 6, 1 par défaut)')
     pol.add_argument('--sf-repo', help='chemin explicite du dépôt Git SoftwareFactory (détecté automatiquement par défaut)')
 
     run_cmd = sub.add_parser('run', help='diagnostiquer et débloquer immédiatement une tâche (ou la prochaine tâche bloquée)')
@@ -40,6 +41,7 @@ def dispatch(factory, args):
             max_attempts_per_job=args.max_attempts,
             cooldown_seconds=args.cooldown,
             sf_repo=args.sf_repo,
+            max_parallel=args.max_parallel,
         )
     if cmd == 'run':
         return unblocker.run(

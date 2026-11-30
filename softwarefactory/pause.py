@@ -440,6 +440,30 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
             db.execute("UPDATE merge_queue SET state='queued' WHERE seq=?", (row['seq'],))
             requeued_merges.append({'slug': row['slug'], 'number': row['number']})
 
+    jobs_dir = store.home / 'unblock' / 'jobs'
+    if jobs_dir.is_dir():
+        for state_file in list(jobs_dir.glob('*.json')):
+            lock_file = state_file.with_suffix('.lock')
+            if lock_file.exists() and lock_held(lock_file):
+                continue
+            remove_job_state = all_projects
+            if not remove_job_state:
+                try:
+                    data = json.loads(state_file.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    data = None
+                if isinstance(data, dict):
+                    if str(data.get('project') or '').casefold() == target_cf:
+                        remove_job_state = True
+                    elif data.get('job_id'):
+                        try:
+                            if store.job(data['job_id'])['project'].casefold() == target_cf:
+                                remove_job_state = True
+                        except FactoryError:
+                            pass
+            if remove_job_state:
+                state_file.unlink(missing_ok=True)
+
     unblock_lock = store.home / 'unblock' / 'unblocker.lock'
     active_path = store.home / 'unblock' / 'active.json'
     if active_path.is_file() and not (unblock_lock.exists() and lock_held(unblock_lock)):

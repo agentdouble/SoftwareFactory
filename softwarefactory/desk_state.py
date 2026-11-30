@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
+from . import allocation, bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -151,12 +151,30 @@ class Desk:
     def unblock_policy(self):
         return unblocker.policy(self.store)
 
-    def save_unblock_policy(self, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None):
+    def save_unblock_policy(self, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None, max_parallel=None):
         return unblocker.policy(
             self.store,
             enabled=enabled,
             auto_fix_sf=auto_fix_sf,
             max_attempts_per_job=max_attempts_per_job,
+            max_parallel=max_parallel,
+        )
+
+    def allocation_config(self):
+        return allocation.current(self.store)
+
+    def allocation_usage(self):
+        return allocation.live_usage(self.store)
+
+    def save_allocation(self, *, tasks=None, tasks_per_project=None, workers=None, unblockers=None, dispatch=True):
+        return allocation.configure(
+            self.store,
+            tasks=tasks,
+            tasks_per_project=tasks_per_project,
+            workers=workers,
+            unblockers=unblockers,
+            factory=self.factory,
+            dispatch=dispatch,
         )
 
     def start_unblock(self, job_id=None):

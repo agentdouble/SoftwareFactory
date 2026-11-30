@@ -90,9 +90,13 @@ def project_activity(desk):
             if lock_held(idea_lock):
                 actions.append(ROLES['ideator'])
                 break
-    unblock_lock = store.home / 'unblock' / 'unblocker.lock'
-    if unblock_lock.exists() and lock_held(unblock_lock):
+    from . import unblocker
+
+    active_unblockers = unblocker.active_runs(store)
+    if len(active_unblockers) == 1:
         actions.append(ROLES['unblocker'])
+    elif len(active_unblockers) > 1:
+        actions.append(f"Débloqueur · {len(active_unblockers)} actifs")
     return [printable(action) for action in actions]
 
 

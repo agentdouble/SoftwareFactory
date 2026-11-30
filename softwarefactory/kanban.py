@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import activity, merge_queue, pause, providers, pull_inbox
+from . import activity, allocation, merge_queue, pause, providers, pull_inbox
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
@@ -135,18 +135,17 @@ def configured_file(store, override=None):
 
 def config(store):
     path = configured_file(store)
-    raw_parallel = _setting(store, KEY_MAX_PARALLEL)
-    try:
-        max_parallel = max(1, int(raw_parallel)) if raw_parallel is not None else DEFAULT_MAX_PARALLEL
-    except ValueError:
-        max_parallel = DEFAULT_MAX_PARALLEL
+    alloc = allocation.current(store)
     trigger = _setting(store, KEY_TRIGGER_STATUS) or DEFAULT_TRIGGER_STATUS
     if trigger not in TRIGGER_STATUSES:
         trigger = DEFAULT_TRIGGER_STATUS
     return {
         'enabled': path is not None,
         'kanban_file': str(path) if path else None,
-        'max_parallel': max_parallel,
+        'max_parallel': alloc['tasks'],
+        'max_parallel_per_project': alloc['tasks_per_project'],
+        'worker_parallel': alloc['workers'],
+        'unblock_max_parallel': alloc['unblockers'],
         'trigger_status': trigger,
     }
 
@@ -1283,9 +1282,15 @@ def sync_board(
                         )
                         resumed.append(job_id)
 
-            # Step C & D: Sync ticket status + schedule runnable jobs up to max_parallel
+            # Step C & D: Sync ticket status + schedule runnable jobs up to max_parallel (and per-project cap)
             running_ids = set(_running_controllers(store))
             running_count = len(running_ids)
+            running_by_project = {}
+            for row in store.list():
+                if row['id'] in running_ids:
+                    key_proj = str(row['project']).casefold()
+                    running_by_project[key_proj] = running_by_project.get(key_proj, 0) + 1
+            per_project_limit = int(cfg.get('max_parallel_per_project') or 0)
             resumed_set = set(resumed) | set(revised)
 
             for ticket in tickets:
@@ -1324,8 +1329,13 @@ def sync_board(
                     )
                 )
 
-                if should_launch and running_count < limit:
+                proj_key = str(job_data['project']).casefold()
+                proj_running = running_by_project.get(proj_key, 0)
+                under_project_cap = per_project_limit <= 0 or proj_running < per_project_limit
+
+                if should_launch and running_count < limit and under_project_cap:
                     running_count += 1
+                    running_by_project[proj_key] = proj_running + 1
                     to_launch.append(job_id)
                     projection = job_projection(store, job_data, running_count=running_count)
                     projection['status'] = 'in_progress'
@@ -1333,10 +1343,13 @@ def sync_board(
                     projection['needs_attention'] = False
                     projection['error'] = None
                     _apply_projection(ticket, job_data, projection, force_status='in_progress')
-                elif should_launch and running_count >= limit:
+                elif should_launch:
                     projection = job_projection(store, job_data, running_count=running_count)
                     projection['status'] = 'todo'
-                    projection['progress'] = f'En file ({running_count} en cours)'
+                    if not under_project_cap:
+                        projection['progress'] = f"En file ({proj_running}/{per_project_limit} sur {job_data['project']})"
+                    else:
+                        projection['progress'] = f'En file ({running_count} en cours)'
                     projection['needs_attention'] = False
                     projection['error'] = None
                     _apply_projection(ticket, job_data, projection, force_status='todo')
@@ -1370,9 +1383,10 @@ def sync_board(
                     if ideas.should_auto_generate(store, proj_name, profile, tickets):
                         to_generate_ideas.append(proj_name)
 
-                # Step G: Auto-unblock failed / interrupted / merge-blocked tasks when enabled
-                candidate = unblocker.find_next_blocked(store, tickets)
-                if candidate is not None and candidate['job_id'] not in to_launch:
+                # Step G: Auto-unblock failed / interrupted / merge-blocked tasks up to unblock_max_parallel
+                for candidate in unblocker.find_next_blocked_batch(store, tickets):
+                    if candidate['job_id'] in to_launch:
+                        continue
                     to_unblock.append(candidate['job_id'])
                     _, target_ticket = _find_ticket(tickets, job_id=candidate['job_id'])
                     if target_ticket is not None:
