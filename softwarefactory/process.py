@@ -14,6 +14,22 @@ def git(cwd, *args, env=None, input_text=None):
     return proc.stdout.decode(errors='surrogateescape').rstrip('\n')
 
 
+def _log_tail(logfile, limit=1200):
+    try:
+        with logfile.open('rb') as log:
+            log.seek(max(0, logfile.stat().st_size - limit))
+            return log.read().decode(errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def _kill_process_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, on_spawn=None):
     timeout = deadline - time.monotonic() if deadline is not None else None
     if timeout is not None and timeout <= 0:
@@ -27,16 +43,16 @@ def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, 
                 on_spawn(process.pid)
             process.communicate(prompt.encode() if prompt else None, timeout=timeout)
         except BaseException as exc:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_process_group(process.pid)
             process.wait()
             if isinstance(exc, subprocess.TimeoutExpired):
-                raise FactoryError(f'temps maximal atteint ({logfile.name})') from exc
+                log.flush()
+                tail = _log_tail(logfile, limit=600)
+                detail = f'temps maximal atteint ({logfile.name}): {tail}' if tail else f'temps maximal atteint ({logfile.name})'
+                raise FactoryError(detail) from exc
             raise
+        finally:
+            _kill_process_group(process.pid)
     if process.returncode:
-        with logfile.open('rb') as log:
-            log.seek(max(0, logfile.stat().st_size - 1200))
-            tail = log.read().decode(errors='replace').strip()
+        tail = _log_tail(logfile, limit=1200)
         raise FactoryError(f'{command[0]} a quitté avec le code {process.returncode}: {tail}')

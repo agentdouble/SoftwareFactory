@@ -6,10 +6,13 @@ import shutil
 import sys
 import tempfile
 from tempfile import NamedTemporaryFile
+import time
 
 from .process import execute, git
 from .sandbox_env import normalize_command, prepared_sandbox
 from .storage import FactoryError
+
+DEFAULT_CHECK_TIMEOUT = 600
 
 _ZERO_TEST_PATTERNS = (
     re.compile(r'\bRan 0 tests\b'),
@@ -104,17 +107,37 @@ def _sandbox_exec_path():
     return shutil.which('sandbox-exec')
 
 
-def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None):
+def _effective_check_deadline(deadline, *, timeout=None):
+    limit = timeout
+    if limit is None:
+        raw = os.environ.get('SF_CHECK_TIMEOUT', '').strip()
+        if raw:
+            try:
+                parsed = float(raw)
+                if parsed > 0:
+                    limit = parsed
+            except ValueError:
+                limit = None
+    if limit is None:
+        limit = DEFAULT_CHECK_TIMEOUT
+    if limit <= 0:
+        return deadline
+    cap = time.monotonic() + limit
+    return cap if deadline is None else min(deadline, cap)
+
+
+def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_timeout=None):
     normalized = normalize_command(check)
+    effective_deadline = _effective_check_deadline(deadline, timeout=check_timeout)
     with prepared_sandbox(checkout, repo=repo) as env:
         sandbox_exec = _sandbox_exec_path()
         if sandbox_exec:
             command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
-            execute(command, checkout, log, deadline, lock_fd, env=env)
+            execute(command, checkout, log, effective_deadline, lock_fd, env=env)
             return
         if shutil.which('codex'):
             command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
-            execute(command, checkout, log, deadline, lock_fd, env=env)
+            execute(command, checkout, log, effective_deadline, lock_fd, env=env)
             return
         if not shutil.which('srt'):
             raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
@@ -123,7 +146,7 @@ def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None):
         with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
             json.dump(policy, settings)
             settings.flush()
-            execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, deadline, lock_fd, env=env)
+            execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, effective_deadline, lock_fd, env=env)
 
 
 def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd, *, repo=None):

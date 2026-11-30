@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory
-from softwarefactory.checks import _sbpl_quote, _seatbelt_profile, sandbox_check
-from softwarefactory.process import git
+from softwarefactory.checks import DEFAULT_CHECK_TIMEOUT, _effective_check_deadline, _sbpl_quote, _seatbelt_profile, sandbox_check
+from softwarefactory.process import execute, git
+from softwarefactory.storage import FactoryError
 from softwarefactory.sandbox_env import base_env, local_node_modules, normalize_command, prepared_sandbox
 
 
@@ -442,6 +443,88 @@ class SandboxEnvTest(unittest.TestCase):
             sandbox_check(checkout, [sys.executable, '-c', worktree_script], worktree_log, None, lock.fileno(), repo=str(self.repo))
         self.assertIn('WORKTREE_GIT_DENIED', worktree_log.read_text())
         self.assertTrue((checkout / '.git').read_text().startswith('gitdir:'))
+
+    def test_effective_check_deadline_bounds_unbounded_checks_and_respects_tighter_deadline(self):
+        import time
+
+        now = time.monotonic()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('SF_CHECK_TIMEOUT', None)
+            bounded = _effective_check_deadline(None)
+            self.assertIsNotNone(bounded)
+            self.assertGreater(bounded, now + DEFAULT_CHECK_TIMEOUT - 5)
+            self.assertLess(bounded, now + DEFAULT_CHECK_TIMEOUT + 5)
+
+            tighter = now + 30
+            self.assertEqual(tighter, _effective_check_deadline(tighter))
+
+        with patch.dict(os.environ, {'SF_CHECK_TIMEOUT': '45'}):
+            custom = _effective_check_deadline(None)
+            self.assertIsNotNone(custom)
+            self.assertGreater(custom, now + 40)
+            self.assertLess(custom, now + 50)
+
+    def test_sandbox_check_times_out_hung_process_group_and_surfaces_log_tail(self):
+        import time
+
+        pid_file = self.root / 'grandchild.pid'
+        log = self.root / 'hung.log'
+        script = (
+            'import pathlib, subprocess, sys, time\n'
+            f'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n'
+            'print("HUNG_MARKER_BEFORE_SLEEP", flush=True)\n'
+            'time.sleep(60)\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            with self.assertRaises(FactoryError) as ctx:
+                sandbox_check(
+                    self.repo,
+                    [sys.executable, '-c', script],
+                    log,
+                    None,
+                    lock.fileno(),
+                    repo=str(self.repo),
+                    check_timeout=0.6,
+                )
+        self.assertIn('temps maximal atteint (hung.log)', str(ctx.exception))
+        self.assertIn('HUNG_MARKER_BEFORE_SLEEP', str(ctx.exception))
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+    def test_execute_cleans_up_stray_background_child_after_normal_exit(self):
+        import time
+
+        pid_file = self.root / 'stray.pid'
+        log = self.root / 'stray.log'
+        script = (
+            'import pathlib, subprocess, sys\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n'
+            'print("PARENT_DONE", flush=True)\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            execute([sys.executable, '-c', script], self.repo, log, time.monotonic() + 10, lock.fileno())
+        self.assertIn('PARENT_DONE', log.read_text())
+        stray_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(stray_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(stray_pid, 0)
 
 
 if __name__ == '__main__':
