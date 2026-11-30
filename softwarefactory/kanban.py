@@ -303,6 +303,7 @@ def _merge_ticket(base_t, sf_t, disk_t):
     merged = copy.deepcopy(disk_t)
     disk_changed_status = disk_t.get('status', _MISSING) != base_t.get('status', _MISSING)
     disk_changed_paused = disk_t.get('paused', _MISSING) != base_t.get('paused', _MISSING)
+    disk_changed_resume = disk_t.get('resume_requested', _MISSING) != base_t.get('resume_requested', _MISSING)
     disk_changed_project = (
         disk_t.get('project_path', _MISSING) != base_t.get('project_path', _MISSING)
         or disk_t.get('project_name', _MISSING) != base_t.get('project_name', _MISSING)
@@ -317,11 +318,13 @@ def _merge_ticket(base_t, sf_t, disk_t):
         disk_val = disk_t.get(key, _MISSING)
         if sf_val == base_val or disk_val != base_val:
             continue
-        if (disk_changed_status or disk_changed_paused) and key in (
+        if (disk_changed_status or disk_changed_paused or disk_changed_resume) and key in (
             'status',
             'progress',
             'needs_attention',
             'error',
+            'paused',
+            'resume_requested',
         ):
             continue
         if disk_changed_project and key in (
@@ -992,7 +995,14 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
         repo=repo_root,
         job_id=job_id,
     )
-    if ticket_paused:
+    resume_requested = bool(ticket.pop('resume_requested', None))
+    if resume_requested:
+        ticket.pop('paused', None)
+        if job_id:
+            pause.unpause_job(factory, job_id, dispatch=False, sync_kanban=False)
+        ticket['updated_at'] = _utc_now()
+
+    if ticket_paused and not resume_requested:
         if not job_id and pr_numbers:
             working_unlinked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'working']
             if working_unlinked:
@@ -1018,8 +1028,13 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
     queued = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'queued']
     blocked = [num for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
     missing = [num for num in pr_numbers if not is_merged(num) and num not in entries]
+    retry_targets = list(missing)
+    if resume_requested:
+        for num in blocked:
+            if num not in retry_targets:
+                retry_targets.append(num)
 
-    if missing:
+    if retry_targets:
         try:
             cache_key = slug.casefold()
             if open_prs_cache is not None and cache_key in open_prs_cache:
@@ -1029,7 +1044,7 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
                 if open_prs_cache is not None:
                     open_prs_cache[cache_key] = open_prs
             to_enqueue = []
-            for num in missing:
+            for num in retry_targets:
                 if num in open_prs:
                     to_enqueue.append(open_prs[num])
                 else:
@@ -1519,6 +1534,14 @@ def sync_board(
                 if status not in trigger_statuses or not raw_project_path:
                     continue
 
+                if ticket.get('resume_requested'):
+                    ticket.pop('resume_requested', None)
+                    ticket.pop('paused', None)
+                    ticket.pop('needs_attention', None)
+                    ticket.pop('error', None)
+                    _clear_error_record(store, ticket_id)
+                    ticket['updated_at'] = _utc_now()
+
                 if bool(ticket.get('paused')) or _ticket_project_paused(store, ticket):
                     if ticket.get('progress') != 'En pause':
                         ticket['progress'] = 'En pause'
@@ -1615,6 +1638,42 @@ def sync_board(
                         feedback_error_ids.add(job_id)
                         errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
                     continue
+                resume_requested = bool(ticket.get('resume_requested')) and ticket.get('status') != 'merge'
+                if resume_requested:
+                    ticket.pop('resume_requested', None)
+                    ticket['updated_at'] = _utc_now()
+                    if live or _has_working_merge(factory, ticket):
+                        continue
+                    ticket.pop('paused', None)
+                    pause.unpause_job(factory, job_id, dispatch=False, sync_kanban=False)
+                    ticket.pop('needs_attention', None)
+                    ticket.pop('error', None)
+                    if job_data['state'] == 'failed':
+                        try:
+                            factory.resume(job_id)
+                            resumed.append(job_id)
+                        except FactoryError as exc:
+                            message = _clean_text(str(exc), limit=360) or 'Impossible de reprendre la tâche'
+                            ticket['needs_attention'] = True
+                            ticket['error'] = message
+                            feedback_error_ids.add(job_id)
+                            errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': message})
+                    elif job_data['state'] == 'running':
+                        profile = dict(job_data['profile'])
+                        profile['attempts'] = max(int(profile.get('attempts', 2)), int(job_data['attempt']) + 1)
+                        store.record(
+                            job_id,
+                            'resumed',
+                            'Reprise demandée depuis le Kanban.',
+                            state='retry',
+                            profile=json.dumps(profile),
+                            feedback='Tentative interrompue. Examiner le candidat disponible.',
+                        )
+                        resumed.append(job_id)
+                    elif job_data['state'] in ('queued', 'retry', 'design_resume', 'verify_resume'):
+                        resumed.append(job_id)
+                    continue
+
                 task_paused = bool(ticket.get('paused')) or pause.is_paused(
                     store,
                     job_data['project'],

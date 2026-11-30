@@ -770,6 +770,110 @@ class KanbanBridgeTest(unittest.TestCase):
         # Card 4 created concurrently was never wiped
         self.assertIn('CARD-NEW-CONCURRENT', after)
 
+    def test_resume_requested_resumes_failed_card_in_place(self):
+        factory = self.factory
+        kanban.configure(factory.store, self.board, max_parallel=2)
+        factory.register('alpha', self.repo)
+        job_id = factory.submit('alpha', 'Corriger un bug bloqué', source='mimpli:CARD-FAIL')
+        factory.store.record(job_id, 'failed', 'Tests en échec', state='failed', feedback='Tests en échec')
+        kanban.write_board(self.board, {'version': 1, 'tickets': [
+            {
+                'id': 'CARD-FAIL',
+                'title': 'Corriger un bug bloqué',
+                'description': '',
+                'status': 'in_progress',
+                'project_name': 'alpha',
+                'project_path': str(self.repo),
+                'job_id': job_id,
+                'needs_attention': False,
+                'resume_requested': True,
+                'progress': 'Reprise…',
+                'created_at': '2026-11-30T11:00:00Z',
+                'updated_at': '2026-11-30T11:00:05Z',
+            }
+        ]})
+        launched = []
+        res = kanban.sync_board(
+            factory,
+            launch=True,
+            launcher=launched.append,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertEqual(res['resumed'], [job_id])
+        self.assertEqual(launched, [job_id])
+        self.assertEqual(factory.store.job(job_id)['state'], 'retry')
+        ticket = self._read_tickets()[0]
+        self.assertEqual(ticket['status'], 'in_progress')
+        self.assertFalse(ticket.get('resume_requested', False))
+        self.assertFalse(ticket.get('needs_attention', False))
+        self.assertIsNone(ticket.get('error'))
+
+    def test_resume_requested_requeues_blocked_merge_card(self):
+        from softwarefactory import merge_queue, pull_inbox
+
+        factory = self.factory
+        kanban.configure(factory.store, self.board, max_parallel=2)
+        factory.register('alpha', self.repo)
+        job_id = factory.submit('alpha', 'PR bloquée en fusion', source='mimpli:CARD-MERGE')
+        factory.store.record(job_id, 'pr_opened', 'https://github.com/org/alpha/pull/42')
+        factory.store.record(job_id, 'verified', 'ok', state='verified')
+        merge_queue.enqueue(
+            factory.store,
+            'org/alpha',
+            [{'number': 42, 'title': 'PR 42', 'head': 'oldsha', 'base': 'dev'}],
+            'agent',
+            'codex',
+            'alpha',
+        )
+        with factory.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='blocked', detail='Conflit' WHERE slug='org/alpha' AND number=42")
+
+        kanban.write_board(self.board, {'version': 1, 'tickets': [
+            {
+                'id': 'CARD-MERGE',
+                'title': 'PR bloquée en fusion',
+                'description': '',
+                'status': 'merge',
+                'project_name': 'alpha',
+                'project_path': str(self.repo),
+                'job_id': job_id,
+                'pr_url': 'https://github.com/org/alpha/pull/42',
+                'pr_urls': ['https://github.com/org/alpha/pull/42'],
+                'resume_requested': True,
+                'progress': 'Reprise fusion…',
+                'created_at': '2026-11-30T11:00:00Z',
+                'updated_at': '2026-11-30T11:00:05Z',
+            }
+        ]})
+
+        merges_launched = []
+        with patch.object(kanban, 'github_origin', return_value=('origin', 'org/alpha')), \
+                patch.object(
+                    pull_inbox,
+                    'list_open',
+                    return_value=[{'number': 42, 'title': 'PR 42', 'head': 'newsha42', 'base': 'dev'}],
+                ):
+            res = kanban.sync_board(
+                factory,
+                launch=True,
+                launcher=lambda j: None,
+                merge_launcher=lambda r, s: merges_launched.append(s),
+                ideas_launcher=lambda p: None,
+                unblock_launcher=lambda j: None,
+            )
+
+        self.assertEqual(merges_launched, ['org/alpha'])
+        self.assertEqual([item['pr'] for item in res['merged_queued']], [42])
+        entries = merge_queue.entries(factory.store, 'org/alpha')
+        self.assertEqual(entries[0]['state'], 'queued')
+        self.assertEqual(entries[0]['head'], 'newsha42')
+        ticket = self._read_tickets()[0]
+        self.assertEqual(ticket['status'], 'merge')
+        self.assertEqual(ticket['progress'], 'Fusion en file · PR #42')
+        self.assertFalse(ticket.get('resume_requested', False))
+        self.assertFalse(ticket.get('needs_attention', False))
+
 
 if __name__ == '__main__':
     unittest.main()
