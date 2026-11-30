@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import time
@@ -33,7 +34,70 @@ def pull_requests(store, job):
     return rows
 
 
-def merge_revision(repo, bare, url, slug, pr, *, expected_base=None):
+def _has_commit(bare, sha):
+    return (
+        subprocess.run(
+            ['git', 'cat-file', '-e', f'{sha}^{{commit}}'],
+            cwd=bare,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _synthesize_local_merge(bare, url, number, base_ref, target_base, head):
+    if not _has_commit(bare, target_base):
+        try:
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, f'refs/heads/{base_ref}')
+        except FactoryError:
+            pass
+        if not _has_commit(bare, target_base):
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, target_base)
+    if not _has_commit(bare, head):
+        try:
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, f'refs/pull/{number}/head')
+        except FactoryError:
+            pass
+        if not _has_commit(bare, head):
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, head)
+    try:
+        tree = git(bare, 'merge-tree', '--write-tree', target_base, head)
+    except FactoryError as exc:
+        msg = str(exc).lower()
+        if 'merge-tree' in msg or 'conflict' in msg:
+            raise FactoryError(f'Conflit avec {base_ref} : merge-tree a échoué') from exc
+        raise
+    tree = tree.splitlines()[0].strip()
+    commit_env = dict(
+        os.environ,
+        GIT_AUTHOR_DATE='1970-01-01T00:00:00Z',
+        GIT_COMMITTER_DATE='1970-01-01T00:00:00Z',
+        GIT_AUTHOR_NAME='SoftwareFactory',
+        GIT_AUTHOR_EMAIL='agent@softwarefactory.local',
+        GIT_COMMITTER_NAME='SoftwareFactory',
+        GIT_COMMITTER_EMAIL='agent@softwarefactory.local',
+    )
+    return git(
+        bare,
+        'commit-tree',
+        tree,
+        '-p',
+        target_base,
+        '-p',
+        head,
+        '-m',
+        'Intégration locale',
+        env=commit_env,
+    )
+
+
+def _revisions_match(first, second):
+    if first.get('synthetic') or second.get('synthetic'):
+        return (first['number'], first['base'], first['head']) == (second['number'], second['base'], second['head'])
+    return first == second
+
+
+def merge_revision(repo, bare, url, slug, pr, *, expected_base=None, allow_local_merge=False):
     parsed = urlparse(pr['url'])
     match = re.fullmatch('/' + re.escape(slug) + r'/pull/(\d+)/?', parsed.path, re.I)
     if parsed.hostname != 'github.com' or not match:
@@ -53,13 +117,23 @@ def merge_revision(repo, bare, url, slug, pr, *, expected_base=None):
     target_base = live_base or expected_base or info['baseRefOid']
     ref = 'refs/pull/' + number + '/merge'
     listing = git(bare, 'ls-remote', url, ref).split()
-    if not listing:
+    if listing:
+        sha = listing[0]
+        try:
+            git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, ref)
+            parents = git(bare, 'show', '-s', '--format=%P', sha).split()
+        except FactoryError:
+            if not allow_local_merge:
+                raise
+            parents = []
+        if parents == [target_base, pr['head']]:
+            return dict(number=number, base=target_base, head=pr['head'], merge=sha)
+        if not allow_local_merge:
+            raise FactoryError('le commit de fusion ne correspond pas aux versions courantes de la PR')
+    elif not allow_local_merge:
         raise FactoryError('commit de fusion GitHub indisponible')
-    sha = listing[0]
-    git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, ref)
-    if git(bare, 'show', '-s', '--format=%P', sha).split() != [target_base, pr['head']]:
-        raise FactoryError('le commit de fusion ne correspond pas aux versions courantes de la PR')
-    return dict(number=number, base=target_base, head=pr['head'], merge=sha)
+    local_sha = _synthesize_local_merge(bare, url, number, pr['base'], target_base, pr['head'])
+    return dict(number=number, base=target_base, head=pr['head'], merge=local_sha, synthetic=True)
 
 
 def has_verifiable_plan(job):
@@ -153,10 +227,12 @@ def applicable_checks(job, *, include_global=True):
     return list((job.get('plan') or {}).get('checks') or [])
 
 
-def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force, expected_base=None):
+def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force, expected_base=None, allow_local_merge=False):
     key = job['id']
     repo = job['profile']['repo']
-    revision = merge_revision(repo, bare, url, slug, pr, expected_base=expected_base)
+    revision = merge_revision(
+        repo, bare, url, slug, pr, expected_base=expected_base, allow_local_merge=allow_local_merge
+    )
     include_global = not _has_unmerged_sibling_tasks(store, job, bare, slug, revision['base'], pr['name'])
     proofs = applicable_proofs(job, pr['name'], include_global=include_global)
     checks = applicable_checks(job, include_global=include_global)
@@ -177,8 +253,9 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force, expected_base
     folder = store.directory(key) / f"pr-{revision['number']}-{time.time_ns()}"
     folder.mkdir()
     sha = revision['merge']
+    status_sha = revision['head'] if revision.get('synthetic') else sha
     deadline = deadline_for(job['profile'])
-    commit_status(repo, slug, sha, 'pending')
+    commit_status(repo, slug, status_sha, 'pending')
     rows = []
     design_rows = []
     check_state = 'non exécutés'
@@ -221,10 +298,13 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force, expected_base
     except (FactoryError, OSError) as exc:
         state = 'failed'
         diagnosis = str(exc)
-    if merge_revision(repo, bare, url, slug, pr, expected_base=expected_base) != revision:
+    latest = merge_revision(
+        repo, bare, url, slug, pr, expected_base=expected_base, allow_local_merge=allow_local_merge
+    )
+    if not _revisions_match(latest, revision):
         raise FactoryError('la cible ou la PR a avancé pendant la vérification')
     report = publish_report(repo, slug, key, revision, state, design_rows + rows, check_state)
-    commit_status(repo, slug, sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)
+    commit_status(repo, slug, status_sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)
     result = dict(url=pr['url'], task=pr['name'], state=state, revision=revision, artifacts=str(folder),
                   detail=diagnosis, report=report, proof_ids=proof_ids, include_global=include_global)
     return result

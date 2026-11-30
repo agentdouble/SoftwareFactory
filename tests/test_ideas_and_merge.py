@@ -1021,6 +1021,187 @@ class MergeConflictResolverTests(unittest.TestCase):
         self.assertEqual(1, len(comment_bodies))
         self.assertIn(f'Base `{self.dev_head}`', comment_bodies[0])
 
+    def test_verify_pr_for_merge_falls_back_to_local_merge_when_ref_stays_stale(self):
+        # Create PR #4 branched from pre-sibling dev (stale_base) adding a non-conflicting file.
+        # Live refs/heads/dev is already at self.dev_head, while refs/pull/4/merge stays stale
+        # across every retry attempt.
+        stale_base = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        git(self.repo, 'checkout', '-b', 'feat/pr-4', stale_base)
+        (self.repo / 'pr4.txt').write_text('from-pr-4\n')
+        git(self.repo, 'add', 'pr4.txt')
+        git(self.repo, 'commit', '-m', 'pr4 change')
+        pr4_head = git(self.repo, 'rev-parse', 'HEAD')
+        git(self.repo, 'push', 'origin', 'feat/pr-4')
+        git(self.remote, 'update-ref', 'refs/pull/4/head', pr4_head)
+
+        stale_tree = git(self.remote, 'merge-tree', '--write-tree', stale_base, pr4_head)
+        stale_merge = git(
+            self.remote,
+            '-c', 'user.name=GitHub',
+            '-c', 'user.email=gh@example.com',
+            'commit-tree', stale_tree,
+            '-p', stale_base,
+            '-p', pr4_head,
+            '-m', 'Stale merge PR #4',
+        )
+        git(self.remote, 'update-ref', 'refs/pull/4/merge', stale_merge)
+
+        job_id = self.factory.submit('conflict-demo', 'Chronically stale merge ref', 'stale-ref-fallback')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.root, 'clone', '--bare', self.remote, bare)
+        pr4_url = f'https://github.com/{self.slug}/pull/4'
+        plan = dict(
+            tasks=[dict(id='task-4', depends_on=[])],
+            proofs=[],
+            checks=[['true']],
+        )
+        self.store.record(job_id, 'verified', state='verified', candidate=pr4_head, plan=json.dumps(plan))
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'task-4', stale_base, pr4_head, pr4_head, 'dev', pr4_url),
+            )
+
+        pr4 = {
+            'number': 4,
+            'title': 'PR #4',
+            'state': 'open',
+            'draft': False,
+            'merged': False,
+            'mergeable': True,
+            'html_url': pr4_url,
+            'head': {'sha': pr4_head, 'ref': 'feat/pr-4', 'repo': {'full_name': self.slug}},
+            'base': {'sha': stale_base, 'ref': 'dev', 'repo': {'full_name': self.slug}},
+        }
+        item = dict(slug=self.slug, number=4, head=pr4_head)
+        gh_info = {
+            'state': 'OPEN',
+            'baseRefName': 'dev',
+            'baseRefOid': stale_base,
+            'headRefOid': pr4_head,
+            'isCrossRepository': False,
+        }
+        sleep_calls = []
+        status_paths = []
+        checked_contents = []
+
+        def fake_pull_api(repo, path, data=None, method='GET', pages=False):
+            return json.loads(json.dumps(pr4))
+
+        def fake_evidence_api(repo, path, payload=None, pages=False):
+            if path == 'user':
+                return {'login': 'runner'}
+            if pages:
+                return [[]]
+            if '/statuses/' in path:
+                status_paths.append((path, payload['state']))
+                return {}
+            return {'user': {'login': 'runner'}, 'body': payload['body'], 'html_url': f'{pr4_url}#issuecomment-1'}
+
+        def fake_run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=None):
+            checked_contents.append((
+                sha,
+                (checkout / 'notes.txt').read_text(),
+                (checkout / 'pr4.txt').read_text(),
+            ))
+
+        with (
+            patch('softwarefactory.pull_inbox.api', side_effect=fake_pull_api),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=sleep_calls.append),
+            patch('softwarefactory.pr_verification.gh', return_value=json.dumps(gh_info)),
+            patch('softwarefactory.github_evidence.api', side_effect=fake_evidence_api),
+            patch('softwarefactory.pr_verification.run_proofs', return_value=[]),
+            patch('softwarefactory.pr_verification.run_checks', side_effect=fake_run_checks),
+        ):
+            status, refreshed = pull_inbox._verify_pr_for_merge(
+                self.store,
+                self.repo,
+                str(self.remote),
+                self.slug,
+                f'repos/{self.slug}/pulls/4',
+                item,
+                pr4,
+                self.store.job(job_id),
+                'task-4',
+                force=False,
+                expected_base=self.dev_head,
+            )
+
+        self.assertEqual('ok', status)
+        self.assertEqual(7, len(sleep_calls))
+        self.assertEqual(1, len(checked_contents))
+        self.assertNotEqual(stale_merge, checked_contents[0][0])
+        self.assertIn('line-from-dev', checked_contents[0][1])
+        self.assertEqual('from-pr-4\n', checked_contents[0][2])
+        self.assertEqual(
+            [
+                (f'repos/{self.slug}/statuses/{pr4_head}', 'pending'),
+                (f'repos/{self.slug}/statuses/{pr4_head}', 'success'),
+            ],
+            status_paths,
+        )
+
+    def test_verify_pr_for_merge_returns_conflict_when_local_merge_tree_conflicts_with_stale_mergeable(self):
+        # PR #1 conflicts with self.dev_head on notes.txt, while GitHub's mergeable stays None
+        # and refs/pull/1/merge is missing.
+        stale_base = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        job_id = self.factory.submit('conflict-demo', 'Local merge-tree conflict', 'local-mt-conflict')
+        bare = self.store.directory(job_id) / 'objects.git'
+        git(self.root, 'clone', '--bare', self.remote, bare)
+        plan = dict(
+            tasks=[dict(id='task-1', depends_on=[])],
+            proofs=[],
+            checks=[['true']],
+        )
+        self.store.record(job_id, 'verified', state='verified', candidate=self.pr_head, plan=json.dumps(plan))
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'task-1', stale_base, self.pr_head, self.pr_head, 'dev', self.pr['html_url']),
+            )
+
+        stale_pr = json.loads(json.dumps(self.pr))
+        stale_pr['mergeable'] = None
+        stale_pr['base']['sha'] = stale_base
+        item = dict(slug=self.slug, number=1, head=self.pr_head)
+        gh_info = {
+            'state': 'OPEN',
+            'baseRefName': 'dev',
+            'baseRefOid': stale_base,
+            'headRefOid': self.pr_head,
+            'isCrossRepository': False,
+        }
+        sleep_calls = []
+
+        with (
+            patch('softwarefactory.pull_inbox.api', return_value=stale_pr),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=sleep_calls.append),
+            patch('softwarefactory.pr_verification.gh', return_value=json.dumps(gh_info)),
+            patch('softwarefactory.pr_verification.run_proofs') as run_proofs_mock,
+            patch('softwarefactory.pr_verification.run_checks') as run_checks_mock,
+        ):
+            status, returned_pr = pull_inbox._verify_pr_for_merge(
+                self.store,
+                self.repo,
+                str(self.remote),
+                self.slug,
+                f'repos/{self.slug}/pulls/1',
+                item,
+                stale_pr,
+                self.store.job(job_id),
+                'task-1',
+                force=False,
+                expected_base=self.dev_head,
+            )
+
+        self.assertEqual('conflict', status)
+        self.assertEqual(7, len(sleep_calls))
+        self.assertEqual(self.pr_head, returned_pr['head']['sha'])
+        run_proofs_mock.assert_not_called()
+        run_checks_mock.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

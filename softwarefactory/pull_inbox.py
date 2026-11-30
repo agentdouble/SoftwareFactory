@@ -241,8 +241,11 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                     fd,
                     force=force,
                     expected_base=expected_base,
+                    allow_local_merge=(idx == len(delays)),
                 )
         except FactoryError as exc:
+            if _is_merge_conflict_error(exc) or 'merge-tree' in str(exc).lower():
+                return 'conflict', current
             if not _is_transient_merge_ref_error(exc) or idx >= len(delays):
                 raise
             current = api(repo, path)

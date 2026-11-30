@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError
-from softwarefactory.pr_verification import merge_revision, verify_pull_requests
+from softwarefactory.pr_verification import merge_revision, verify_one, verify_pull_requests
 from softwarefactory.process import git
 
 
@@ -453,3 +453,129 @@ class MergeProofTest(unittest.TestCase):
         self.assertEqual(expected_rev, result['revision'])
         self.assertEqual(['pending', 'success'], [s['state'] for s in self.statuses])
         self.assertIn(f'Base `{advanced_dev}`', self.comments[0]['body'])
+
+    def test_allow_local_merge_synthesizes_deterministic_commit_and_posts_status_to_head(self):
+        # Advance refs/heads/dev after a sibling merge while refs/pull/9/merge stays stale on self.base.
+        git(self.repo, 'switch', 'dev')
+        (self.repo / 'sibling.txt').write_text('from-sibling')
+        git(self.repo, 'add', 'sibling.txt')
+        git(self.repo, 'commit', '-m', 'sibling merge on dev')
+        advanced_dev = git(self.repo, 'rev-parse', 'HEAD')
+        self.assertNotEqual(self.base, advanced_dev)
+
+        pr = dict(name=None, url='https://github.com/test/app/pull/9', head=self.head, base='dev')
+
+        # Default allow_local_merge=False keeps rejecting the stale GitHub merge ref.
+        with self.assertRaises(FactoryError) as ctx:
+            merge_revision(str(self.repo), self.bare, str(self.repo), 'test/app', pr)
+        self.assertEqual(
+            'le commit de fusion ne correspond pas aux versions courantes de la PR',
+            str(ctx.exception),
+        )
+
+        # allow_local_merge=True produces a deterministic local merge commit on [advanced_dev, head].
+        rev1 = merge_revision(
+            str(self.repo), self.bare, str(self.repo), 'test/app', pr, expected_base=advanced_dev, allow_local_merge=True
+        )
+        rev2 = merge_revision(
+            str(self.repo), self.bare, str(self.repo), 'test/app', pr, expected_base=advanced_dev, allow_local_merge=True
+        )
+        self.assertEqual(rev1, rev2)
+        self.assertTrue(rev1.get('synthetic'))
+        self.assertEqual(advanced_dev, rev1['base'])
+        self.assertEqual(self.head, rev1['head'])
+        self.assertNotEqual(self.merge, rev1['merge'])
+        self.assertEqual(
+            [advanced_dev, self.head],
+            git(self.bare, 'show', '-s', '--format=%P', rev1['merge']).split(),
+        )
+
+        # Also works when refs/pull/9/merge is completely missing on remote.
+        git(self.repo, 'update-ref', '-d', 'refs/pull/9/merge')
+        rev_missing = merge_revision(
+            str(self.repo), self.bare, str(self.repo), 'test/app', pr, expected_base=advanced_dev, allow_local_merge=True
+        )
+        self.assertEqual(rev1, rev_missing)
+
+        # verify_one(..., allow_local_merge=True) executes proofs & checks on the combined tree,
+        # posts commit statuses to pr['head'] (not the synthetic merge SHA), and tolerates
+        # GitHub catching up mid-verification on the same (advanced_dev, head).
+        status_calls = []
+        comments = []
+        proof_shas = []
+        checked = []
+
+        def fake_api(repo, path, payload=None, pages=False):
+            if path == 'user':
+                return {'login': 'runner'}
+            if pages:
+                return [comments]
+            if '/statuses/' in path:
+                status_calls.append((path, payload))
+                return {}
+            comment = dict(user={'login': 'runner'}, body=payload['body'], html_url='https://github.com/test/app/pull/9#c1')
+            comments.append(comment)
+            return comment
+
+        def fake_run_proofs(store, key, bare, folder, stage, sha, proofs, deadline, lock_fd, regressions=()):
+            proof_shas.append(sha)
+            # Simulate GitHub catching up refs/pull/9/merge mid-verification for the same (advanced_dev, head).
+            gh_tree = git(self.repo, 'merge-tree', '--write-tree', advanced_dev, self.head)
+            gh_merge = git(self.repo, 'commit-tree', gh_tree, '-p', advanced_dev, '-p', self.head, '-m', 'gh-caught-up')
+            git(self.repo, 'update-ref', 'refs/pull/9/merge', gh_merge)
+            return [dict(id='compact', criterion='Mode compact', state='passed')]
+
+        def fake_run_checks(store, key, sha, checks, checkout, folder, deadline, lock_fd, repo=None):
+            checked.append((sha, (checkout / 'mode').read_text(), (checkout / 'sibling.txt').read_text()))
+
+        with (
+            patch('softwarefactory.github_evidence.api', side_effect=fake_api),
+            patch('softwarefactory.pr_verification.run_proofs', side_effect=fake_run_proofs),
+            patch('softwarefactory.pr_verification.run_checks', side_effect=fake_run_checks),
+            self.store.claim(self.key) as fd,
+        ):
+            result = verify_one(
+                self.store,
+                self.store.job(self.key),
+                self.bare,
+                str(self.repo),
+                'test/app',
+                pr,
+                fd,
+                force=True,
+                expected_base=advanced_dev,
+                allow_local_merge=True,
+            )
+
+        self.assertEqual('passed', result['state'], result)
+        self.assertEqual(rev1, result['revision'])
+        self.assertEqual([rev1['merge']], proof_shas)
+        self.assertEqual([(rev1['merge'], 'compact', 'from-sibling')], checked)
+        self.assertEqual(
+            [f'repos/test/app/statuses/{self.head}', f'repos/test/app/statuses/{self.head}'],
+            [path for path, _ in status_calls],
+        )
+        self.assertEqual(['pending', 'success'], [payload['state'] for _, payload in status_calls])
+        self.assertEqual(1, len(comments))
+        self.assertIn(f'Base `{advanced_dev}`', comments[0]['body'])
+
+    def test_allow_local_merge_reports_conflict_when_merge_tree_fails(self):
+        # Advance dev modifying the same file ('mode') as the PR -> real merge conflict.
+        git(self.repo, 'switch', 'dev')
+        (self.repo / 'mode').write_text('wide')
+        git(self.repo, 'commit', '-am', 'conflicting dev change')
+        conflicting_dev = git(self.repo, 'rev-parse', 'HEAD')
+
+        pr = dict(name=None, url='https://github.com/test/app/pull/9', head=self.head, base='dev')
+        with self.assertRaises(FactoryError) as ctx:
+            merge_revision(
+                str(self.repo),
+                self.bare,
+                str(self.repo),
+                'test/app',
+                pr,
+                expected_base=conflicting_dev,
+                allow_local_merge=True,
+            )
+        self.assertIn('merge-tree', str(ctx.exception).lower())
+        self.assertIn('conflit', str(ctx.exception).lower())
