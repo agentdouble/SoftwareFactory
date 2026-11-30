@@ -492,3 +492,83 @@ class CoordinatorEfficiencyTest(unittest.TestCase):
             ],
             seen,
         )
+
+    def test_design_gate_presence_updates_reviewer_context_and_prompt_guidance(self):
+        class CaptureTeam:
+            def __init__(self):
+                self.prompts = {}
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.prompts[role] = prompt
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': ['greet uses hello prefix'],
+                        'tasks': [{
+                            'id': 'greet',
+                            'instructions': 'Update greet and test_app.py',
+                            'files': ['app.py', 'test_app.py'],
+                            'depends_on': [],
+                            'visual': True,
+                            'hints': ['app.py:1 greet()'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-m', 'unittest', 'test_app']],
+                    }
+                if role == 'worker':
+                    (cwd / 'app.py').write_text('def greet(name):\n    return "hello " + name\n')
+                    (cwd / 'test_app.py').write_text(
+                        'import unittest\nfrom app import greet\n\n'
+                        'class T(unittest.TestCase):\n'
+                        '    def test_greet(self):\n'
+                        '        self.assertEqual("hello bob", greet("bob"))\n'
+                    )
+                    return 'ok'
+                return {
+                    'results': [{'criterion': 'greet uses hello prefix', 'passed': True, 'evidence': 'unittest OK'}],
+                    'findings': [],
+                }
+
+        # Case 1: no design policy configured -> design is None in reviewer_context and both prompts warn accordingly.
+        team_no_design = CaptureTeam()
+        factory_no_design = Factory(self.root / 'state-no-design', team_no_design)
+        factory_no_design.register('demo', self.repo, attempts=1)
+        job_no_design = factory_no_design.submit('demo', 'Mettre à jour la vue', 'no-design-1')
+        res_no_design = factory_no_design.run(job_no_design)
+        self.assertEqual('verified', res_no_design['state'], res_no_design['feedback'])
+
+        coord_prompt = team_no_design.prompts['coordinator']
+        reviewer_prompt = team_no_design.prompts['reviewer']
+        reviewer_ctx = json.loads(reviewer_prompt.splitlines()[-1])
+        self.assertIn('design', reviewer_ctx)
+        self.assertIsNone(reviewer_ctx['design'])
+        self.assertIn('no configured design visual-review gate', coord_prompt)
+        self.assertIn('visual-review screenshot artifacts', coord_prompt)
+        self.assertIn('No design visual-review gate is configured', reviewer_prompt)
+        self.assertIn('Do NOT fail a criterion solely because visual-review screenshots', reviewer_prompt)
+
+        # Case 2: design policy configured -> design summary exposed and no-design-gate caveats omitted.
+        design_policy = {
+            'font': 'Inter',
+            'references': [],
+            'views': [{'id': 'home', 'path': '/', 'ready': 'main'}],
+        }
+        team_with_design = CaptureTeam()
+        factory_with_design = Factory(self.root / 'state-with-design', team_with_design)
+        factory_with_design.register('demo', self.repo, attempts=1)
+        with (
+            patch('softwarefactory.engine.design_settings', return_value=design_policy),
+            patch('softwarefactory.engine.design_gate.inspect', return_value={'state': 'passed', 'errors': [], 'pages': []}),
+            patch('softwarefactory.engine.design_gate.summary', return_value={'state': 'passed'}),
+        ):
+            job_with_design = factory_with_design.submit('demo', 'Mettre à jour la vue', 'with-design-1')
+            res_with_design = factory_with_design.run(job_with_design)
+        self.assertEqual('verified', res_with_design['state'], res_with_design['feedback'])
+
+        coord_prompt_d = team_with_design.prompts['coordinator']
+        reviewer_prompt_d = team_with_design.prompts['reviewer']
+        reviewer_ctx_d = json.loads(reviewer_prompt_d.splitlines()[-1])
+        self.assertEqual(design_policy, reviewer_ctx_d['design'])
+        self.assertNotIn('no configured design visual-review gate', coord_prompt_d)
+        self.assertNotIn('No design visual-review gate is configured', reviewer_prompt_d)
