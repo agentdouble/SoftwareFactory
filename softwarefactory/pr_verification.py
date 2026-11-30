@@ -50,18 +50,16 @@ def merge_revision(repo, bare, url, slug, pr, *, expected_base=None):
     live_base = base_listing[0] if base_listing else ''
     if expected_base and live_base and live_base != expected_base:
         raise FactoryError('la cible ou la PR a avancé pendant la vérification')
-    target_base = live_base or expected_base or ''
-    if target_base and info['baseRefOid'] != target_base:
-        raise FactoryError('le commit de fusion ne correspond pas aux versions courantes de la PR')
+    target_base = live_base or expected_base or info['baseRefOid']
     ref = 'refs/pull/' + number + '/merge'
     listing = git(bare, 'ls-remote', url, ref).split()
     if not listing:
         raise FactoryError('commit de fusion GitHub indisponible')
     sha = listing[0]
     git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', url, ref)
-    if git(bare, 'show', '-s', '--format=%P', sha).split() != [info['baseRefOid'], pr['head']]:
+    if git(bare, 'show', '-s', '--format=%P', sha).split() != [target_base, pr['head']]:
         raise FactoryError('le commit de fusion ne correspond pas aux versions courantes de la PR')
-    return dict(number=number, base=info['baseRefOid'], head=pr['head'], merge=sha)
+    return dict(number=number, base=target_base, head=pr['head'], merge=sha)
 
 
 def has_verifiable_plan(job):

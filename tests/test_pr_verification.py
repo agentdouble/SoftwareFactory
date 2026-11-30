@@ -111,7 +111,16 @@ class MergeProofTest(unittest.TestCase):
         self.assertIn('Design sur mobile et ordinateur', self.comments[0]['body'])
 
     def test_stale_base_or_replaced_head_never_receives_success(self):
-        self.view.side_effect = [json.dumps(self.info), json.dumps(dict(self.info, baseRefOid=self.head))]
+        calls = [0]
+
+        def advance_dev_on_second_view(*args):
+            calls[0] += 1
+            if calls[0] == 2:
+                git(self.repo, 'update-ref', 'refs/heads/dev', self.head)
+                return json.dumps(dict(self.info, baseRefOid=self.head))
+            return json.dumps(self.info)
+
+        self.view.side_effect = advance_dev_on_second_view
         result = self.verify()
         self.assertEqual('inconclusive', result['state'])
         self.assertEqual(['pending'], [s['state'] for s in self.statuses])
@@ -403,3 +412,44 @@ class MergeProofTest(unittest.TestCase):
         run_checks_mock.assert_not_called()
         self.assertEqual([], self.statuses)
         self.assertEqual([], self.comments)
+
+    def test_merge_revision_accepts_fresh_merge_commit_when_base_ref_oid_lags_dev(self):
+        # Advance refs/heads/dev as after a sibling PR merge, and rebuild refs/pull/9/merge
+        # against advanced_dev while gh pr view --json baseRefOid still reports stale self.base.
+        git(self.repo, 'switch', 'dev')
+        (self.repo / 'sibling.txt').write_text('from-sibling')
+        git(self.repo, 'add', 'sibling.txt')
+        git(self.repo, 'commit', '-m', 'sibling merge on dev')
+        advanced_dev = git(self.repo, 'rev-parse', 'HEAD')
+        self.assertNotEqual(self.base, advanced_dev)
+
+        fresh_tree = git(self.repo, 'merge-tree', '--write-tree', advanced_dev, self.head)
+        fresh_merge = git(
+            self.repo, 'commit-tree', fresh_tree, '-p', advanced_dev, '-p', self.head, '-m', 'fresh integration'
+        )
+        git(self.repo, 'update-ref', 'refs/pull/9/merge', fresh_merge)
+
+        # Keep GitHub metadata stale at self.base
+        self.assertEqual(self.base, self.info['baseRefOid'])
+        pr = dict(name=None, url='https://github.com/test/app/pull/9', head=self.head, base='dev')
+        expected_rev = dict(number='9', base=advanced_dev, head=self.head, merge=fresh_merge)
+
+        rev = merge_revision(str(self.repo), self.bare, str(self.repo), 'test/app', pr)
+        self.assertEqual(expected_rev, rev)
+
+        rev_with_expected = merge_revision(
+            str(self.repo), self.bare, str(self.repo), 'test/app', pr, expected_base=advanced_dev
+        )
+        self.assertEqual(expected_rev, rev_with_expected)
+
+        # End-to-end verification records and publishes the live verified base SHA
+        self.merge = fresh_merge
+        with (
+            patch('softwarefactory.pr_verification.run_proofs', return_value=[]),
+            patch('softwarefactory.pr_verification.run_checks'),
+        ):
+            result = self.verify()
+        self.assertEqual('passed', result['state'], result)
+        self.assertEqual(expected_rev, result['revision'])
+        self.assertEqual(['pending', 'success'], [s['state'] for s in self.statuses])
+        self.assertIn(f'Base `{advanced_dev}`', self.comments[0]['body'])
