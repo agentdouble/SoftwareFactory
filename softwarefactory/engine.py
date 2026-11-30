@@ -150,7 +150,7 @@ class Factory:
                 return
             if data['state'] != 'failed':
                 raise FactoryError('Seule une demande en échec ou en cours peut être reprise.')
-            profile = dict(data['profile'])
+            profile = providers.profile_for(self.store, dict(data['profile']))
             design = design_settings(self.store, data['project'], profile)
             if design:
                 profile['design'] = design
@@ -214,7 +214,7 @@ class Factory:
             pr_numbers = self.store.job_pr_numbers(job)
             if slug and pr_numbers:
                 merge_queue.cancel_prs(self.store, slug, pr_numbers)
-            profile = dict(data['profile'])
+            profile = providers.profile_for(self.store, dict(data['profile']))
             design = design_settings(self.store, data['project'], profile)
             if design:
                 profile['design'] = design

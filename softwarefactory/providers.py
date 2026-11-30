@@ -1,6 +1,8 @@
+import hashlib
 import json
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .agents import Codex
@@ -155,6 +157,20 @@ def current(store):
     return role_config(store, 'coordinator')['provider']
 
 
+KEY_ROLES_UPDATED_AT = 'roles_updated_at'
+
+
+def roles_signature(store):
+    payload = json.dumps(role_preferences(store), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+
+
+def roles_updated_at(store):
+    with store.connection() as db:
+        row = db.execute('SELECT value FROM settings WHERE key=?', (KEY_ROLES_UPDATED_AT,)).fetchone()
+    return row['value'] if row else None
+
+
 def select(store, provider, effort=None, model=_UNSET, *, role=None):
     if role is not None:
         validate_role(role)
@@ -162,6 +178,7 @@ def select(store, provider, effort=None, model=_UNSET, *, role=None):
         raise FactoryError(f'Moteur inconnu : {provider}')
     _, efforts = preferences(store)
     models = provider_models(store)
+    now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     if role is None:
         resolved_effort = efforts[provider] if effort is None else effort
         resolved_model = models[provider] if model is _UNSET else normalize_model(model)
@@ -176,6 +193,7 @@ def select(store, provider, effort=None, model=_UNSET, *, role=None):
                 else:
                     db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('model:' + provider, resolved_model))
             db.execute("DELETE FROM settings WHERE key LIKE 'role:%'")
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (KEY_ROLES_UPDATED_AT, now_iso))
         return
     existing = role_preferences(store)[role]
     resolved_effort = (
@@ -192,6 +210,7 @@ def select(store, provider, effort=None, model=_UNSET, *, role=None):
     payload = json.dumps({'provider': provider, 'effort': resolved_effort, 'model': resolved_model})
     with store.connection() as db:
         db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('role:' + role, payload))
+        db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (KEY_ROLES_UPDATED_AT, now_iso))
 
 
 def profile_for(store, profile):

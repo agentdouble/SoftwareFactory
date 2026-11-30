@@ -556,9 +556,16 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         status = 'review'
         progress = 'PR ouverte'
     elif state == 'failed':
+        from . import unblocker
+
         status = 'in_progress'
         needs_attention = True
-        error = _clean_text(job_data.get('feedback'), limit=360) or 'Demande en échec'
+        raw_detail = str(job_data.get('feedback') or '').strip() or 'Demande en échec'
+        error = _clean_text(raw_detail, limit=360) or 'Demande en échec'
+        fp = unblocker.failure_fingerprint(job_id, 'failed', raw_detail)
+        notice = unblocker.latest_terminal_notice(store, job_id, fp)
+        if notice:
+            error = _clean_text(notice, limit=360) or error
     elif state == 'cancelled':
         status = 'todo'
         progress = 'Annulée'
@@ -1071,7 +1078,7 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
         message = _clean_text(raw_detail, limit=360) or f"Fusion bloquée · PR #{blocked[0]}"
         if job_id:
             fp = unblocker.failure_fingerprint(job_id, 'merge_blocked', raw_detail)
-            esc_notice = unblocker.latest_escalation_notice(store, job_id, fp)
+            esc_notice = unblocker.latest_terminal_notice(store, job_id, fp)
             if esc_notice:
                 message = _clean_text(esc_notice, limit=360) or message
         if ticket.get('error') != message or not ticket.get('needs_attention') or ticket.get('progress') != 'Fusion bloquée':

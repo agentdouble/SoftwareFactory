@@ -615,6 +615,137 @@ class UnblockerTests(unittest.TestCase):
                 unblocker._write_active(self.store, None, job_id=j1)
                 fcntl.flock(lock_f, fcntl.LOCK_UN)
 
+    def test_fix_sf_self_repairs_failing_test_in_same_worktree_and_applies(self):
+        j1 = self._create_failed_job('Tâche bloquée', 'Bug SF auto-réparable', 'manual:self-repair')
+        fixer_prompts = []
+
+        class _SelfRepairFixAgent:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                output.mkdir(parents=True, exist_ok=True)
+                if role == 'unblocker':
+                    return {
+                        'category': 'sf_bug',
+                        'action': 'fix_sf',
+                        'summary': 'Bug helper',
+                        'sf_fix_instructions': 'Corriger helper.py',
+                        'sf_test_modules': ['tests/test_helper.py'],
+                        'resume_feedback': 'Reprise',
+                        'human_message': '',
+                        'related_job_ids': [],
+                    }
+                fixer_prompts.append(prompt)
+                if len(fixer_prompts) == 1:
+                    (Path(cwd) / 'softwarefactory' / 'helper.py').write_text(
+                        'def broken_helper():\n    return "still_broken"\n', encoding='utf-8'
+                    )
+                else:
+                    self.assert_prompt_has_failure = 'AssertionError' in prompt or 'FAILED' in prompt
+                    (Path(cwd) / 'softwarefactory' / 'helper.py').write_text(
+                        'def broken_helper():\n    return "fixed"\n', encoding='utf-8'
+                    )
+                return {
+                    'fixed': True,
+                    'summary': 'Fix corrigé après retour de test',
+                    'test_modules': ['tests/test_helper.py'],
+                    'commit_message': 'Fix helper after test feedback',
+                }
+
+        agent = _SelfRepairFixAgent()
+        self.factory.agent = agent
+        report = unblocker.run(self.factory, job_id=j1, sf_repo=self.sf_repo, dispatch=False)
+        self.assertEqual('fixed_sf', report['state'], report)
+        self.assertEqual(2, len(fixer_prompts))
+        self.assertTrue(getattr(agent, 'assert_prompt_has_failure', False))
+        self.assertIn('return "fixed"', (self.sf_repo / 'softwarefactory' / 'helper.py').read_text(encoding='utf-8'))
+
+    def test_blocked_merge_waits_while_sibling_pr_is_still_working_or_queued(self):
+        from softwarefactory import merge_queue
+
+        slug = 'owner/demo'
+        job_id, url15 = self._create_merge_blocked_card('Multi-PR', 15, 'stale merge ref', slug=slug, source_id='MULTI-1')
+        head = self.store.job(job_id)['base']
+        url14 = f'https://github.com/{slug}/pull/14'
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'task-b', head, head, head, 'dev', url14),
+            )
+        merge_queue.enqueue(
+            self.store,
+            slug,
+            [{'number': 14, 'title': 'Sibling', 'head': head, 'base': 'dev'}],
+            'agent',
+            'claude',
+            'demo',
+        )
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='working' WHERE slug=? AND number=14", (slug,))
+        doc = kanban.read_board(self.board)
+        doc['tickets'][-1]['pr_urls'] = [url14, url15]
+        kanban.write_board(self.board, doc)
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)):
+            self.assertEqual([], unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets']))
+            with self.store.connection() as db:
+                db.execute("UPDATE merge_queue SET state='merged' WHERE slug=? AND number=14", (slug,))
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            self.assertEqual([job_id], [c['job_id'] for c in cands])
+
+    def test_provider_change_reopens_escalated_job_refreshes_profile_and_kanban_preserves_notice(self):
+        providers.select(self.store, 'claude', 'high', 'opus', role='reviewer')
+        job_id = self._create_failed_job('Middleware', 'claude a quitté avec le code 1: 429 quota', 'manual:quota-esc')
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        unblocker.policy(self.store, enabled=True, cooldown_seconds=120, max_attempts_per_job=2)
+
+        class _EscalateQuota:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                output.mkdir(parents=True, exist_ok=True)
+                return {
+                    'category': 'needs_human',
+                    'action': 'escalate_human',
+                    'summary': 'Quota Claude atteint',
+                    'sf_fix_instructions': '',
+                    'sf_test_modules': [],
+                    'resume_feedback': '',
+                    'human_message': 'Quota Claude Code épuisé pour le rôle Reviewer.',
+                    'related_job_ids': [],
+                }
+
+        self.factory.agent = _EscalateQuota()
+        esc = unblocker.run(self.factory, job_id=job_id, sf_repo=self.sf_repo, dispatch=False)
+        self.assertEqual('escalated', esc['state'])
+
+        # Kanban sync must preserve Débloqueur notice instead of overwriting with raw stderr
+        launched = []
+        kanban.sync_board(self.factory, launcher=lambda _: None, unblock_launcher=launched.append)
+        self.assertEqual([], launched)
+        card = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job_id)
+        self.assertIn('Quota Claude Code épuisé', card['error'])
+
+        # Switching reviewer provider in settings immediately reopens eligibility & resume refreshes profile!
+        providers.select(self.store, 'codex', 'high', 'gpt-6.2-sol', role='reviewer')
+        cand = next(c for c in unblocker.blocked_candidates(self.store) if c['job_id'] == job_id)
+        self.assertTrue(unblocker.should_auto_unblock(self.store, cand))
+
+        self.factory.resume(job_id, feedback='Relance sur Codex')
+        self.assertEqual('codex', self.store.job(job_id)['profile']['roles']['reviewer']['provider'])
+
+    def test_fixed_sf_does_not_exhaust_same_fp_budget(self):
+        job_id = self._create_failed_job('Multi-PR', 'stale merge ref', 'manual:fixed-sf-budget')
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        cand = next(c for c in unblocker.blocked_candidates(self.store) if c['job_id'] == job_id)
+        unblocker._record_run(
+            self.store, 'unblock-f1', job_id, 'demo', cand['fingerprint'],
+            kind='failed', category='sf_bug', action='fix_sf', state='fixed_sf', summary='Fix 1',
+        )
+        unblocker._record_run(
+            self.store, 'unblock-f2', job_id, 'demo', cand['fingerprint'],
+            kind='failed', category='sf_bug', action='fix_sf', state='fix_failed', error='1 test failed',
+        )
+        cfg = unblocker.policy(self.store, enabled=True, cooldown_seconds=0, max_attempts_per_job=2)
+        self.assertTrue(unblocker.should_auto_unblock(self.store, cand, cfg=cfg))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -377,6 +377,8 @@ def _blocked_merge_info(store, ticket):
     if not slug:
         return None
     entries = {row['number']: row for row in merge_queue.entries(store, slug)}
+    if any(num in entries and entries[num]['state'] in ('working', 'queued') for num in pr_numbers):
+        return None
     blocked = [entries[num] for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
     if not blocked:
         return None
@@ -572,21 +574,68 @@ def _run_phase(row):
     return 'build'
 
 
-def latest_escalation_notice(store, job_id, fingerprint):
+def _read_run_report(row):
+    report_path = Path(str(row.get('report_path') or ''))
+    if not report_path.is_file():
+        return None
+    try:
+        data = json.loads(report_path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _escalation_superseded_by_provider_change(store, job_id, row, current_roles_sig=None):
+    if row.get('state') != 'escalated':
+        return False
+    sig = current_roles_sig if current_roles_sig is not None else providers.roles_signature(store)
+    report = _read_run_report(row)
+    if report is not None and report.get('roles_signature'):
+        return report['roles_signature'] != sig
+    updated_at = _parse_utc(providers.roles_updated_at(store))
+    run_at = _parse_utc(row.get('created_at'))
+    if updated_at is not None and run_at is not None and updated_at > run_at:
+        return True
+    try:
+        job_data = store.job(job_id)
+    except FactoryError:
+        return False
+    job_profile = job_data.get('profile') or {}
+    job_roles = job_profile.get('roles')
+    if not isinstance(job_roles, dict) or not job_roles:
+        return False
+    live_roles = providers.role_preferences(store)
+    for role_name, live_cfg in live_roles.items():
+        snap = job_roles.get(role_name)
+        if isinstance(snap, dict) and snap.get('provider') and snap.get('provider') != live_cfg.get('provider'):
+            return True
+    return False
+
+
+def latest_terminal_notice(store, job_id, fingerprint):
     if not job_id or not fingerprint:
         return None
+    current_roles_sig = providers.roles_signature(store)
     for row in list_runs(store, job_id=job_id, limit=20):
         if row.get('fingerprint') != fingerprint:
             continue
-        if row.get('state') == 'escalated':
+        state = row.get('state')
+        if state == 'escalated' and _escalation_superseded_by_provider_change(
+            store, job_id, row, current_roles_sig
+        ):
+            return None
+        if state in ('escalated', 'fix_failed', 'fix_branch_only'):
             notice = str(row.get('error') or '').strip()
             if notice:
-                return notice
+                return notice if notice.startswith('Débloqueur') else f'Débloqueur · {notice}'
             summary = str(row.get('summary') or '').strip()
             if summary:
                 return f'Débloqueur · {summary}'
         return None
     return None
+
+
+latest_escalation_notice = latest_terminal_notice
 
 
 def should_auto_unblock(store, candidate, *, cfg=None, now=None):
@@ -608,26 +657,49 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     phase_history = [row for row in history if _run_phase(row) == phase]
     if not phase_history:
         return True
+    current_roles_sig = providers.roles_signature(store)
+    latest_row = phase_history[0]
+    latest_superseded = _escalation_superseded_by_provider_change(store, job_id, latest_row, current_roles_sig)
     current_now = now or datetime.now(timezone.utc)
-    last_time = _parse_utc(phase_history[0].get('created_at'))
-    if last_time is not None and settings['cooldown_seconds'] > 0:
+    last_time = _parse_utc(latest_row.get('created_at'))
+    if not latest_superseded and last_time is not None and settings['cooldown_seconds'] > 0:
         if (current_now - last_time).total_seconds() < settings['cooldown_seconds']:
             return False
     same_fp = [row for row in phase_history if row.get('fingerprint') == fp]
-    if any(row.get('state') == 'escalated' for row in same_fp):
+    if any(
+        row.get('state') == 'escalated'
+        and not _escalation_superseded_by_provider_change(store, job_id, row, current_roles_sig)
+        for row in same_fp
+    ):
         return False
 
     def _is_internal_crash(row):
         return row.get('state') == 'failed' and not row.get('category') and not row.get('action')
 
+    def _is_superseded_escalation(row):
+        return _escalation_superseded_by_provider_change(store, job_id, row, current_roles_sig)
+
     same_fp_crashes = [row for row in same_fp if _is_internal_crash(row)]
-    same_fp_effective = [row for row in same_fp if not _is_internal_crash(row)]
+    same_fp_fixed_sf = [row for row in same_fp if row.get('state') == 'fixed_sf']
+    same_fp_effective = [
+        row
+        for row in same_fp
+        if not _is_internal_crash(row)
+        and row.get('state') != 'fixed_sf'
+        and not _is_superseded_escalation(row)
+    ]
     if len(same_fp_effective) >= settings['max_attempts_per_job']:
+        return False
+    if len(same_fp_fixed_sf) >= settings['max_attempts_per_job'] + 2:
         return False
     if len(same_fp_crashes) >= settings['max_attempts_per_job'] + 2:
         return False
     non_sf_fix = [
-        row for row in phase_history if row.get('state') != 'fixed_sf' and not _is_internal_crash(row)
+        row
+        for row in phase_history
+        if row.get('state') != 'fixed_sf'
+        and not _is_internal_crash(row)
+        and not _is_superseded_escalation(row)
     ]
     if len(non_sf_fix) >= settings['max_attempts_per_job'] + 2:
         return False
@@ -831,6 +903,8 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'merge_info': merge_info,
             'task_prs': store.task_prs(job_id) if merge_info else None,
             'plan_summary': plan_summary if merge_info else None,
+            'job_snapshot_roles': (job_data.get('profile') or {}).get('roles'),
+            'current_role_settings': providers.role_preferences(store),
         },
         'recent_events': recent_events,
         'logs': logs,
@@ -1028,100 +1102,126 @@ def _apply_sf_fix(
     tracked_related = [str(j).strip() for j in related_job_ids if str(j).strip()]
 
     try:
-        _write_active(
-            store,
-            {
-                'run_id': run_id,
-                'job_id': diagnostics['target']['job_id'],
-                'project': diagnostics['target'].get('project', ''),
-                'stage': 'fixing_sf',
-                'error_signature': error_signature,
-                'related_job_ids': tracked_related,
-            },
-        )
-        fixer_prompt = (
-            'You are the SoftwareFactory Unblocker Fixer working inside an isolated Git worktree of SoftwareFactory.\n'
-            'A task failed because of a bug in SoftwareFactory itself. Apply a minimal, clean, modular fix '
-            'and add a focused unit test in tests/ proving the regression is fixed.\n'
-            'Rules:\n'
-            '- Edit ONLY files inside softwarefactory/ and tests/ (never touch unrelated modules, .git, or secrets).\n'
-            '- Never run git push or touch external services.\n'
-            '- Return JSON matching the schema with fixed=true/false, a concise French summary, '
-            'the unittest module paths to verify (e.g. ["tests/test_sandbox_env.py"]), and a concise English commit_message.\n\n'
-            'Diagnosis:\n'
-            + json.dumps(diagnosis, ensure_ascii=False)
-            + '\n\nFailing job diagnostics:\n'
-            + json.dumps(diagnostics, ensure_ascii=False)
-        )
-        raw_fix = _invoke_role(
-            factory,
-            profile,
-            'unblocker-fixer',
-            fixer_prompt,
-            worktree,
-            run_dir / 'fixer-agent',
-            deadline,
-            lock_fd,
-            job_id=diagnostics['target']['job_id'],
-            project=diagnostics['target'].get('project', ''),
-        )
-        fix = _validate_sf_fix(raw_fix)
-        if not fix['fixed']:
-            return {
-                'applied': False,
-                'state': 'escalated',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': '',
-                'sf_branch': '',
-                'error': fix['summary'] or 'Le correcteur SF n’a pas pu confirmer la correction.',
-            }
+        fix = None
+        changed = []
+        test_tail = ''
+        max_fix_passes = 2
+        for fix_pass in range(max_fix_passes):
+            _write_active(
+                store,
+                {
+                    'run_id': run_id,
+                    'job_id': diagnostics['target']['job_id'],
+                    'project': diagnostics['target'].get('project', ''),
+                    'stage': 'fixing_sf',
+                    'error_signature': error_signature,
+                    'related_job_ids': tracked_related,
+                },
+            )
+            if fix_pass == 0:
+                fixer_prompt = (
+                    'You are the SoftwareFactory Unblocker Fixer working inside an isolated Git worktree of SoftwareFactory.\n'
+                    'A task failed because of a bug in SoftwareFactory itself. Apply a minimal, clean, modular fix '
+                    'and add a focused unit test in tests/ proving the regression is fixed.\n'
+                    'Rules:\n'
+                    '- Edit ONLY files inside softwarefactory/ and tests/ (never touch unrelated modules, .git, or secrets).\n'
+                    '- Never run git push or touch external services.\n'
+                    '- Return JSON matching the schema with fixed=true/false, a concise French summary, '
+                    'the unittest module paths to verify (e.g. ["tests/test_sandbox_env.py"]), and a concise English commit_message.\n\n'
+                    'Diagnosis:\n'
+                    + json.dumps(diagnosis, ensure_ascii=False)
+                    + '\n\nFailing job diagnostics:\n'
+                    + json.dumps(diagnostics, ensure_ascii=False)
+                )
+                fixer_out = run_dir / 'fixer-agent'
+            else:
+                fixer_prompt = (
+                    'Your SoftwareFactory fix in this isolated Git worktree failed the unit test verification below.\n'
+                    'All your previous edits are still present in this working tree. Inspect the failing test output, '
+                    'fix the issue in softwarefactory/ or tests/, and ensure the full test suite passes cleanly.\n'
+                    'Rules:\n'
+                    '- Edit ONLY files inside softwarefactory/ and tests/ (never touch unrelated modules, .git, or secrets).\n'
+                    '- Never run git push or touch external services.\n'
+                    '- Return JSON matching the schema with fixed=true/false, a concise French summary, '
+                    'the unittest module paths to verify, and a concise English commit_message.\n\n'
+                    'Failing test output:\n'
+                    + test_tail
+                    + '\n\nOriginal diagnosis:\n'
+                    + json.dumps(diagnosis, ensure_ascii=False)
+                )
+                fixer_out = run_dir / f'fixer-agent-repair-{fix_pass}'
+            raw_fix = _invoke_role(
+                factory,
+                profile,
+                'unblocker-fixer',
+                fixer_prompt,
+                worktree,
+                fixer_out,
+                deadline,
+                lock_fd,
+                job_id=diagnostics['target']['job_id'],
+                project=diagnostics['target'].get('project', ''),
+            )
+            fix = _validate_sf_fix(raw_fix)
+            if not fix['fixed']:
+                return {
+                    'applied': False,
+                    'state': 'escalated',
+                    'summary': fix['summary'] or diagnosis['summary'],
+                    'sf_commit': '',
+                    'sf_branch': '',
+                    'error': fix['summary'] or 'Le correcteur SF n’a pas pu confirmer la correction.',
+                }
 
-        git(worktree, 'add', '-A')
-        changed = [
-            line for line in git(worktree, 'diff', '--cached', '--name-only').splitlines() if line.strip()
-        ]
-        if not changed:
-            return {
-                'applied': False,
-                'state': 'fix_failed',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': '',
-                'sf_branch': '',
-                'error': 'Aucun fichier modifié dans le worktree SoftwareFactory.',
-            }
-        disallowed = [p for p in changed if not (p.startswith('softwarefactory/') or p.startswith('tests/'))]
-        if disallowed:
-            return {
-                'applied': False,
-                'state': 'fix_failed',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': '',
-                'sf_branch': '',
-                'error': f"Fichiers hors périmètre autorisé : {', '.join(disallowed)}",
-            }
+            git(worktree, 'add', '-A')
+            changed = [
+                line for line in git(worktree, 'diff', '--cached', '--name-only').splitlines() if line.strip()
+            ]
+            if not changed:
+                return {
+                    'applied': False,
+                    'state': 'fix_failed',
+                    'summary': fix['summary'] or diagnosis['summary'],
+                    'sf_commit': '',
+                    'sf_branch': '',
+                    'error': 'Aucun fichier modifié dans le worktree SoftwareFactory.',
+                }
+            disallowed = [p for p in changed if not (p.startswith('softwarefactory/') or p.startswith('tests/'))]
+            if disallowed:
+                return {
+                    'applied': False,
+                    'state': 'fix_failed',
+                    'summary': fix['summary'] or diagnosis['summary'],
+                    'sf_commit': '',
+                    'sf_branch': '',
+                    'error': f"Fichiers hors périmètre autorisé : {', '.join(disallowed)}",
+                }
 
-        _write_active(
-            store,
-            {
-                'run_id': run_id,
-                'job_id': diagnostics['target']['job_id'],
-                'project': diagnostics['target'].get('project', ''),
-                'stage': 'testing_sf',
-                'error_signature': error_signature,
-                'related_job_ids': tracked_related,
-            },
-        )
-        requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
-        tests_ok, test_tail = _run_sf_tests(worktree, requested_tests, run_dir / 'sf-tests.log')
-        if not tests_ok:
-            return {
-                'applied': False,
-                'state': 'fix_failed',
-                'summary': fix['summary'] or diagnosis['summary'],
-                'sf_commit': '',
-                'sf_branch': '',
-                'error': 'Tests SoftwareFactory en échec : ' + kanban._clean_text(test_tail, limit=300),
-            }
+            _write_active(
+                store,
+                {
+                    'run_id': run_id,
+                    'job_id': diagnostics['target']['job_id'],
+                    'project': diagnostics['target'].get('project', ''),
+                    'stage': 'testing_sf',
+                    'error_signature': error_signature,
+                    'related_job_ids': tracked_related,
+                },
+            )
+            requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
+            log_file = run_dir / ('sf-tests.log' if fix_pass == 0 else f'sf-tests-repair-{fix_pass}.log')
+            tests_ok, test_tail = _run_sf_tests(worktree, requested_tests, log_file)
+            if tests_ok:
+                break
+            if fix_pass + 1 >= max_fix_passes:
+                return {
+                    'applied': False,
+                    'state': 'fix_failed',
+                    'summary': fix['summary'] or diagnosis['summary'],
+                    'sf_commit': '',
+                    'sf_branch': '',
+                    'error': 'Tests SoftwareFactory en échec : ' + kanban._clean_text(test_tail, limit=300),
+                }
 
         commit_msg = fix['commit_message'] or f'Unblocker fix: {diagnosis["summary"][:72]}'
         git(
@@ -1460,7 +1560,9 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     'AND softwarefactory_repo is available. '
                     'Include concrete sf_fix_instructions, sf_test_modules, clean resume_feedback, and any related_job_ids '
                     'in other_blocked_jobs affected by the exact same SF bug.\n'
-                    '- resume_job: transient error, interrupted controller, or solvable task error where clean targeted '
+                    '- resume_job: transient error, interrupted controller, provider quota/auth error ALREADY resolved '
+                    'because current_role_settings now uses a different provider than job_snapshot_roles (resuming '
+                    'refreshes the job profile to current_role_settings), or solvable task error where clean targeted '
                     'resume_feedback will unblock the next attempt.\n'
                     '- revise_job: blocked merge (caused by real code/test defects in the PR) or failed candidate that '
                     'needs code changes via factory.revise().\n'
@@ -1638,6 +1740,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 'project': candidate['project'],
                 'kind': candidate['kind'],
                 'fingerprint': candidate['fingerprint'],
+                'roles_signature': providers.roles_signature(store),
                 'category': category,
                 'action': action,
                 'state': state,
