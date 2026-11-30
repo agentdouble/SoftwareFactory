@@ -26,6 +26,7 @@ TRIGGER_STATUSES = ('todo', 'in_progress')
 KEY_FILE = 'kanban_file'
 KEY_MAX_PARALLEL = 'kanban_max_parallel'
 KEY_TRIGGER_STATUS = 'kanban_trigger_status'
+KEY_PAUSE_SNAPSHOT = 'kanban_pause_snapshot'
 
 SYNC_EVENTS = frozenset({
     'queued',
@@ -956,6 +957,142 @@ def _ticket_project_paused(store, ticket):
     )
 
 
+def _normalize_board_pause(store, raw):
+    if not isinstance(raw, dict):
+        return {'all': False, 'projects': []}
+    paused_all = bool(raw.get('all', False))
+    items = []
+    seen = set()
+    raw_projects = raw.get('projects')
+    if isinstance(raw_projects, list):
+        for entry in raw_projects:
+            if isinstance(entry, str):
+                raw_name, raw_path = entry.strip(), ''
+            elif isinstance(entry, dict):
+                raw_name = str(entry.get('name') or '').strip()
+                raw_path = str(entry.get('path') or '').strip()
+            else:
+                continue
+            if not raw_name and not raw_path:
+                continue
+            try:
+                resolved_name, resolved_repo = pause._resolve_or_name(store, raw_name or None, repo=raw_path or None)
+            except FactoryError:
+                resolved_name = raw_name or Path(raw_path).name
+                resolved_repo = pause._norm_path(raw_path) or ''
+            dedupe_key = resolved_repo.casefold() if resolved_repo else resolved_name.casefold()
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            item = {'name': resolved_name}
+            if resolved_repo:
+                item['path'] = resolved_repo
+            items.append(item)
+    items.sort(key=lambda row: (row['name'].casefold(), row.get('path', '').casefold()))
+    return {'all': paused_all, 'projects': items}
+
+
+def _canonical_pause_key(state):
+    if not isinstance(state, dict):
+        return ''
+    entries = []
+    for item in state.get('projects') or []:
+        if not isinstance(item, dict):
+            continue
+        entries.append((str(item.get('name') or '').casefold(), str(item.get('path') or '').casefold()))
+    entries.sort()
+    return json.dumps({'all': bool(state.get('all', False)), 'projects': entries}, sort_keys=True)
+
+
+def _write_board_pause(doc, sf_state):
+    has_existing = isinstance(doc.get('pause'), dict)
+    if not has_existing and not sf_state['all'] and not sf_state['projects']:
+        return
+    existing = doc.get('pause') if has_existing else {}
+    same_shape = (
+        has_existing
+        and bool(existing.get('all', False)) == bool(sf_state['all'])
+        and existing.get('projects') == sf_state['projects']
+    )
+    if same_shape:
+        return
+    doc['pause'] = {
+        'all': bool(sf_state['all']),
+        'projects': sf_state['projects'],
+        'updated_at': _utc_now(),
+    }
+
+
+def _apply_board_pause_to_sf(factory, sf_state, board_state):
+    if board_state['all'] and not sf_state['all']:
+        pause.pause_all(factory, reason='Pause depuis le Kanban', stop=True, sync_kanban=False)
+    elif not board_state['all'] and sf_state['all']:
+        pause.unpause_all(factory, clear_projects=False, dispatch=False)
+
+    def _entry_key(item):
+        path = str(item.get('path') or '').strip().casefold()
+        return f'path:{path}' if path else f"name:{str(item.get('name') or '').strip().casefold()}"
+
+    sf_by_key = {_entry_key(item): item for item in sf_state['projects']}
+    board_by_key = {_entry_key(item): item for item in board_state['projects']}
+
+    for key, item in board_by_key.items():
+        if key not in sf_by_key:
+            pause.pause_project_ref(
+                factory,
+                item.get('name'),
+                repo=item.get('path'),
+                reason='Pause depuis le Kanban',
+                stop=True,
+                sync_kanban=False,
+            )
+    for key, item in sf_by_key.items():
+        if key not in board_by_key:
+            pause.unpause_project_ref(
+                factory,
+                item.get('name'),
+                repo=item.get('path'),
+                dispatch=False,
+            )
+
+
+def _sync_pause_state(factory, doc):
+    store = factory.store
+    sf_state = pause.board_payload(store)
+    has_board_pause = isinstance(doc.get('pause'), dict)
+    board_state = _normalize_board_pause(store, doc.get('pause'))
+
+    raw_last = _setting(store, KEY_PAUSE_SNAPSHOT)
+    last_synced = None
+    if raw_last:
+        try:
+            parsed = json.loads(raw_last)
+            if isinstance(parsed, dict):
+                last_synced = parsed
+        except ValueError:
+            last_synced = None
+
+    sf_key = _canonical_pause_key(sf_state)
+    board_key = _canonical_pause_key(board_state)
+    last_key = _canonical_pause_key(last_synced) if last_synced is not None else None
+
+    if last_key is None:
+        if has_board_pause and (board_state['all'] or board_state['projects']) and not (sf_state['all'] or sf_state['projects']):
+            _apply_board_pause_to_sf(factory, sf_state, board_state)
+            sf_state = pause.board_payload(store)
+            _write_board_pause(doc, sf_state)
+        else:
+            _write_board_pause(doc, sf_state)
+    elif sf_key != last_key:
+        _write_board_pause(doc, sf_state)
+    elif board_key != last_key:
+        _apply_board_pause_to_sf(factory, sf_state, board_state)
+        sf_state = pause.board_payload(store)
+        _write_board_pause(doc, sf_state)
+
+    _set_setting(store, KEY_PAUSE_SNAPSHOT, json.dumps(sf_state, ensure_ascii=False, sort_keys=True))
+
+
 def sync_board(
     factory,
     *,
@@ -1002,6 +1139,7 @@ def sync_board(
         try:
             doc = read_board(path)
             before = _serialize_board(doc)
+            _sync_pause_state(factory, doc)
             tickets = doc['tickets']
 
             # Step A: Ingest new tickets linked to a project

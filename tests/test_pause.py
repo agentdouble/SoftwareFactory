@@ -304,6 +304,88 @@ class PauseTests(unittest.TestCase):
         self.assertFalse(pause.is_paused(self.factory.store, 'ProjetB'))
         self.assertIn('repris', ws.notice)
 
+    def test_kanban_json_bidirectional_pause_sync(self):
+        job_b = self.factory.submit('ProjetB', 'Task B', source='mimpli:TICKET-SYNC-B')
+        doc = kanban.read_board(self.board_file)
+        doc['tickets'].append(
+            {
+                'id': 'TICKET-SYNC-B',
+                'title': 'Task B',
+                'description': '',
+                'status': 'todo',
+                'project_name': 'ProjetB',
+                'project_path': str(self.repo_b),
+                'job_id': job_b,
+                'created_at': '2026-11-30T00:00:00Z',
+                'updated_at': '2026-11-30T00:00:00Z',
+            }
+        )
+        kanban.write_board(self.board_file, doc)
+
+        # 1. SF CLI pause propagates into kanban.json
+        pause.pause_project(self.factory, 'ProjetB', stop=False, sync_kanban=True)
+        board1 = kanban.read_board(self.board_file)
+        self.assertIsInstance(board1.get('pause'), dict)
+        self.assertFalse(board1['pause']['all'])
+        self.assertEqual([p['name'] for p in board1['pause']['projects']], ['ProjetB'])
+
+        # 2. Mimpli UI unpauses ProjetB by clearing pause.projects in kanban.json
+        board1['pause'] = {'all': False, 'projects': [], 'updated_at': '2026-11-30T01:00:00Z'}
+        kanban.write_board(self.board_file, board1)
+        launched = []
+        kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            launcher=launched.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertFalse(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertIn(job_b, launched)
+
+        # 3. Mimpli UI pauses ProjetB again via kanban.json (and stops a running job)
+        self.factory.store.record(job_b, 'running', '2', state='running', attempt=2)
+        board2 = kanban.read_board(self.board_file)
+        board2['pause'] = {
+            'all': False,
+            'projects': [{'name': 'ProjetB', 'path': str(self.repo_b)}],
+            'updated_at': '2026-11-30T01:05:00Z',
+        }
+        kanban.write_board(self.board_file, board2)
+        launched2 = []
+        kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            launcher=launched2.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertEqual(launched2, [])
+        self.assertEqual(self.factory.store.job(job_b)['state'], 'retry')
+        self.assertGreaterEqual(self.factory.store.job(job_b)['profile']['attempts'], 3)
+
+        # 4. Mimpli UI toggles global pause ON, then SF CLI unpause_all clears kanban.json
+        board3 = kanban.read_board(self.board_file)
+        board3['pause']['all'] = True
+        kanban.write_board(self.board_file, board3)
+        kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=False,
+        )
+        self.assertTrue(pause.is_all_paused(self.factory.store))
+
+        pause.unpause_all(self.factory, dispatch=False)
+        kanban.sync_board(self.factory, kanban_file=self.board_file, launch=False)
+        board4 = kanban.read_board(self.board_file)
+        self.assertFalse(board4['pause']['all'])
+        self.assertEqual(board4['pause']['projects'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -76,9 +76,10 @@ def _load_projects_map(store):
             cleaned[key] = {
                 'paused_at': str(entry.get('paused_at') or ''),
                 'reason': str(entry.get('reason') or ''),
+                'repo': str(entry.get('repo') or ''),
             }
         else:
-            cleaned[key] = {'paused_at': '', 'reason': ''}
+            cleaned[key] = {'paused_at': '', 'reason': '', 'repo': ''}
     return cleaned
 
 
@@ -167,6 +168,15 @@ def pause_info(store, project=None, *, repo=None):
             }
     norm_repo = _norm_path(repo)
     if norm_repo:
+        for name, entry in projects.items():
+            entry_repo = _norm_path(entry.get('repo'))
+            if entry_repo and entry_repo == norm_repo:
+                return {
+                    'scope': 'project',
+                    'project': name,
+                    'paused_at': entry['paused_at'],
+                    'reason': entry['reason'],
+                }
         for name, profile in store.list_projects():
             proj_repo = _norm_path((profile or {}).get('repo'))
             if proj_repo and proj_repo == norm_repo:
@@ -470,6 +480,116 @@ def _sync_board_if_configured(factory, *, launch=False):
         return None
 
 
+def _resolved_repo_for_project(store, name, fallback_repo=None):
+    try:
+        profile = store.profile(name)
+        repo = _norm_path((profile or {}).get('repo'))
+        if repo:
+            return repo
+    except FactoryError:
+        pass
+    return _norm_path(fallback_repo) or ''
+
+
+def board_payload(store):
+    st = status(store)
+    items = []
+    for name, entry in st['projects'].items():
+        repo = _resolved_repo_for_project(store, name, entry.get('repo'))
+        item = {'name': name}
+        if repo:
+            item['path'] = repo
+        items.append(item)
+    items.sort(key=lambda row: (row['name'].casefold(), row.get('path', '').casefold()))
+    return {
+        'all': bool(st['paused_all']),
+        'projects': items,
+    }
+
+
+def _resolve_or_name(store, name=None, *, repo=None):
+    norm_repo = _norm_path(repo)
+    if norm_repo:
+        try:
+            return resolve_project_name(store, norm_repo), norm_repo
+        except FactoryError:
+            pass
+    if name:
+        try:
+            resolved = resolve_project_name(store, name)
+            return resolved, _resolved_repo_for_project(store, resolved, norm_repo)
+        except FactoryError:
+            return str(name).strip(), norm_repo or ''
+    if norm_repo:
+        return Path(norm_repo).name, norm_repo
+    raise FactoryError('Nom de projet ou chemin requis.')
+
+
+def pause_project_ref(factory, name=None, *, repo=None, reason='', stop=True, sync_kanban=True):
+    store = factory.store
+    resolved_name, resolved_repo = _resolve_or_name(store, name, repo=repo)
+    cleaned_reason = str(reason or '').strip()
+    projects = _load_projects_map(store)
+    existing_key = _match_project_key(projects, resolved_name)
+    if existing_key and existing_key != resolved_name:
+        projects.pop(existing_key, None)
+    projects[resolved_name] = {
+        'paused_at': _utc_now(),
+        'reason': cleaned_reason,
+        'repo': resolved_repo,
+    }
+    _save_projects_map(store, projects)
+
+    stopped = (
+        stop_active(store, project=resolved_name, all_projects=False, reason=cleaned_reason)
+        if stop
+        else {'stopped_pids': [], 'paused_jobs': [], 'requeued_merges': []}
+    )
+    if sync_kanban:
+        _sync_board_if_configured(factory, launch=False)
+    return {
+        'paused': True,
+        'scope': 'project',
+        'project': resolved_name,
+        'reason': cleaned_reason,
+        **stopped,
+        'status': status(store),
+    }
+
+
+def unpause_project_ref(factory, name=None, *, repo=None, dispatch=True):
+    store = factory.store
+    projects = _load_projects_map(store)
+    norm_repo = _norm_path(repo)
+    key = None
+    try:
+        resolved_name, _ = _resolve_or_name(store, name, repo=repo)
+        key = _match_project_key(projects, resolved_name)
+    except FactoryError:
+        resolved_name = str(name or '').strip()
+    if key is None and norm_repo:
+        for proj_name, entry in projects.items():
+            entry_repo = _resolved_repo_for_project(store, proj_name, entry.get('repo'))
+            if entry_repo and entry_repo == norm_repo:
+                key = proj_name
+                resolved_name = proj_name
+                break
+    was_paused = key is not None
+    if key is not None:
+        projects.pop(key, None)
+        _save_projects_map(store, projects)
+    dispatched = _sync_board_if_configured(factory, launch=True) if dispatch else None
+    return {
+        'paused': False,
+        'scope': 'project',
+        'project': resolved_name,
+        'was_paused': was_paused,
+        'still_paused_globally': is_all_paused(store),
+        'dispatched': dispatched,
+        'status': status(store),
+    }
+
+
 def pause_project(factory, project, *, reason='', stop=True, sync_kanban=True):
     store = factory.store
     name = resolve_project_name(store, project)
@@ -478,7 +598,11 @@ def pause_project(factory, project, *, reason='', stop=True, sync_kanban=True):
     existing_key = _match_project_key(projects, name)
     if existing_key and existing_key != name:
         projects.pop(existing_key, None)
-    projects[name] = {'paused_at': _utc_now(), 'reason': cleaned_reason}
+    projects[name] = {
+        'paused_at': _utc_now(),
+        'reason': cleaned_reason,
+        'repo': _resolved_repo_for_project(store, name),
+    }
     _save_projects_map(store, projects)
 
     stopped = (
