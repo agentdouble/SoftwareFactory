@@ -9,11 +9,11 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import allocation, kanban, merge_queue, pause, providers, pull_inbox
+from . import allocation, kanban, merge_queue, pause, providers, pull_inbox, sandbox_env, usage
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
-from .storage import Busy, FactoryError
+from .storage import Busy, FactoryError, candidate_ready_for_verify
 from .time_budget import deadline_for
 
 KEY_ENABLED = 'unblock_enabled'
@@ -299,6 +299,23 @@ def failure_fingerprint(job_id, kind, detail):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
 
 
+def shared_error_signature(kind, detail):
+    """Job-agnostic error signature used to deduplicate concurrent unblockers on identical errors."""
+    norm = _normalize_detail(detail)
+    norm = re.sub(r'#\d+\b', '#N', norm)
+    norm = re.sub(r'\bpr-\d+\b', 'pr-N', norm, flags=re.IGNORECASE)
+    raw = f'{kind}|{norm}'
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+
+def active_error_signatures(store):
+    return {
+        str(item.get('error_signature') or '').strip()
+        for item in active_runs(store)
+        if str(item.get('error_signature') or '').strip()
+    }
+
+
 def _blocked_merge_info(store, ticket):
     if str(ticket.get('status') or '') != 'merge':
         return None
@@ -361,6 +378,7 @@ def blocked_candidates(store, tickets=None):
                         'kind': 'merge_blocked',
                         'detail': merge_info['detail'],
                         'fingerprint': failure_fingerprint(job_id, 'merge_blocked', merge_info['detail']),
+                        'error_signature': shared_error_signature('merge_blocked', merge_info['detail']),
                         'merge_info': merge_info,
                         'ticket_id': ticket.get('id'),
                         'paused': bool(ticket.get('paused')),
@@ -391,6 +409,7 @@ def blocked_candidates(store, tickets=None):
                 'kind': 'failed',
                 'detail': detail,
                 'fingerprint': failure_fingerprint(job_id, 'failed', detail),
+                'error_signature': shared_error_signature('failed', detail),
                 'merge_info': None,
                 'ticket_id': ticket.get('id') if ticket else None,
                 'paused': bool(ticket.get('paused')) if ticket else False,
@@ -403,6 +422,7 @@ def blocked_candidates(store, tickets=None):
                 'kind': 'interrupted',
                 'detail': detail,
                 'fingerprint': failure_fingerprint(job_id, 'interrupted', detail),
+                'error_signature': shared_error_signature('interrupted', detail),
                 'merge_info': None,
                 'ticket_id': ticket.get('id') if ticket else None,
                 'paused': bool(ticket.get('paused')) if ticket else False,
@@ -580,13 +600,17 @@ def find_next_blocked_batch(store, tickets=None, *, limit=None, now=None):
         return []
     selected = []
     seen = set()
+    seen_sigs = active_error_signatures(store)
     for candidate in blocked_candidates(store, tickets):
         jid = candidate['job_id']
-        if jid in seen:
+        sig = candidate.get('error_signature') or ''
+        if jid in seen or (sig and sig in seen_sigs):
             continue
         if should_auto_unblock(store, candidate, cfg=cfg, now=now):
             selected.append(candidate)
             seen.add(jid)
+            if sig:
+                seen_sigs.add(sig)
             if len(selected) >= available:
                 break
     return selected
@@ -808,10 +832,38 @@ def _validate_sf_fix(raw):
     }
 
 
-def _invoke_role(factory, profile, role, prompt, cwd, output, deadline, lock_fd):
-    cfg = providers.for_role(profile, role)
-    agent = factory.agent if factory.agent is not None else providers.adapter(profile, role)
-    return agent.invoke(role, prompt, cwd, output, deadline, lock_fd, cfg['model'])
+def _invoke_role(factory, profile, role, prompt, cwd, output, deadline, lock_fd, *, job_id='', project=''):
+    effort_override = None
+    if role == 'unblocker-fixer':
+        base_cfg = providers.for_role(profile, role)
+        current = providers.effective_effort(base_cfg['provider'], base_cfg['model'], base_cfg['effort'])
+        escalated = providers.escalate_effort(base_cfg['provider'], base_cfg['effort'], model=base_cfg['model'])
+        if escalated != current:
+            effort_override = escalated
+    cfg = providers.for_role(profile, role, effort_override=effort_override)
+    agent = factory.agent if factory.agent is not None else providers.adapter(profile, role, effort_override=effort_override)
+    status = 'done'
+    try:
+        if role == 'unblocker-fixer' and type(agent) in providers.ADAPTERS.values():
+            with sandbox_env.worker_cache_env() as extra_env:
+                return agent.invoke(role, prompt, cwd, output, deadline, lock_fd, cfg['model'], extra_env=extra_env)
+        return agent.invoke(role, prompt, cwd, output, deadline, lock_fd, cfg['model'])
+    except Exception:
+        status = 'error'
+        raise
+    finally:
+        usage.record_from_log(
+            factory.store,
+            Path(output) / 'agent.log',
+            scope='unblock',
+            job_id=job_id,
+            project=project,
+            role=role,
+            provider=cfg['provider'],
+            model=cfg['model'] or '',
+            effort=cfg['effort'],
+            status=status,
+        )
 
 
 def _safe_test_targets(worktree, requested_modules):
@@ -893,7 +945,7 @@ def _dirty_paths(repo):
     return paths
 
 
-def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics, diagnosis, deadline, lock_fd):
+def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics, diagnosis, deadline, lock_fd, *, error_signature=''):
     sf_repo = Path(sf_repo).resolve()
     sf_head = git(sf_repo, 'rev-parse', 'HEAD')
     bare = run_dir / 'sf.git'
@@ -910,6 +962,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 'job_id': diagnostics['target']['job_id'],
                 'project': diagnostics['target'].get('project', ''),
                 'stage': 'fixing_sf',
+                'error_signature': error_signature,
             },
         )
         fixer_prompt = (
@@ -927,7 +980,16 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
             + json.dumps(diagnostics, ensure_ascii=False)
         )
         raw_fix = _invoke_role(
-            factory, profile, 'unblocker-fixer', fixer_prompt, worktree, run_dir / 'fixer-agent', deadline, lock_fd
+            factory,
+            profile,
+            'unblocker-fixer',
+            fixer_prompt,
+            worktree,
+            run_dir / 'fixer-agent',
+            deadline,
+            lock_fd,
+            job_id=diagnostics['target']['job_id'],
+            project=diagnostics['target'].get('project', ''),
         )
         fix = _validate_sf_fix(raw_fix)
         if not fix['fixed']:
@@ -971,6 +1033,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 'job_id': diagnostics['target']['job_id'],
                 'project': diagnostics['target'].get('project', ''),
                 'stage': 'testing_sf',
+                'error_signature': error_signature,
             },
         )
         requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
@@ -1079,7 +1142,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 pass
 
 
-def _resume_target_jobs(factory, job_ids, feedback, *, ignore_pause=False):
+def _resume_target_jobs(factory, job_ids, feedback, *, ignore_pause=False, verify_only=False):
     store = factory.store
     resumed = []
     seen = set()
@@ -1104,17 +1167,28 @@ def _resume_target_jobs(factory, job_ids, feedback, *, ignore_pause=False):
         state = job_data['state']
         if state == 'failed':
             try:
-                factory.resume(jid, feedback=note)
+                factory.resume(jid, feedback=note, verify_only=verify_only)
                 resumed.append(jid)
             except FactoryError:
                 continue
         elif state == 'running':
+            events = store.events(jid)
+            verify_ready = bool(
+                verify_only
+                and job_data.get('candidate')
+                and job_data.get('plan')
+                and candidate_ready_for_verify(events)
+            )
+            profile = dict(job_data['profile'])
+            if verify_ready:
+                profile['attempts'] = max(int(profile.get('attempts', 2)), int(job_data['attempt']) + 2)
             store.record(
                 jid,
                 'resumed',
                 note or 'Reprise automatique par le Débloqueur.',
-                state='retry',
-                feedback=note or 'Tentative interrompue. Reprendre proprement.',
+                state='verify_resume' if verify_ready else 'retry',
+                profile=json.dumps(profile),
+                feedback='' if verify_ready else (note or 'Tentative interrompue. Reprendre proprement.'),
             )
             resumed.append(jid)
     return resumed
@@ -1248,6 +1322,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
         }
 
     target_job_id = candidate['job_id']
+    target_sig = candidate.get('error_signature') or shared_error_signature(candidate['kind'], candidate['detail'])
     run_id = 'unblock-' + uuid.uuid4().hex[:12]
     lock_file = _job_lock_path(store, target_job_id)
     with lock_file.open('a') as lock:
@@ -1256,6 +1331,8 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             try:
                 if is_job_running(store, target_job_id):
                     raise Busy(f'Le Débloqueur travaille déjà sur {target_job_id}.')
+                if not force and target_sig and target_sig in active_error_signatures(store):
+                    raise Busy('Un autre Débloqueur traite déjà cette même erreur.')
                 if not force and not has_capacity(store, cfg=cfg):
                     raise Busy('Tous les emplacements Débloqueur sont déjà occupés.')
                 try:
@@ -1269,6 +1346,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                         'job_id': target_job_id,
                         'project': candidate['project'],
                         'stage': 'diagnosing',
+                        'error_signature': target_sig,
                     },
                     job_id=target_job_id,
                 )
@@ -1320,7 +1398,16 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     + json.dumps(diagnostics, ensure_ascii=False)
                 )
                 raw_diag = _invoke_role(
-                    factory, profile, 'unblocker', diag_prompt, inspect_tree, run_dir / 'diagnosis-agent', deadline, lock_fd
+                    factory,
+                    profile,
+                    'unblocker',
+                    diag_prompt,
+                    inspect_tree,
+                    run_dir / 'diagnosis-agent',
+                    deadline,
+                    lock_fd,
+                    job_id=target_job_id,
+                    project=candidate['project'],
                 )
             finally:
                 if inspect_tree.exists():
@@ -1340,6 +1427,11 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             state = 'escalated'
 
             candidates_by_job = {c['job_id']: c for c in all_candidates}
+            same_error_siblings = [
+                c['job_id']
+                for c in all_candidates
+                if c['job_id'] != target_job_id and c.get('error_signature') == target_sig
+            ]
 
             if action == 'fix_sf':
                 if not allow_sf_fix or resolved_sf_repo is None:
@@ -1359,6 +1451,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                         diagnosis,
                         deadline,
                         lock_fd,
+                        error_signature=target_sig,
                     )
                     sf_commit = fix_result.get('sf_commit') or ''
                     sf_branch = fix_result.get('sf_branch') or ''
@@ -1367,8 +1460,8 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     if fix_result['applied']:
                         state = 'fixed_sf'
                         clean_note = diagnosis['resume_feedback'] or f'Reprise après correctif SoftwareFactory ({sf_commit[:7]}) : {summary}'
-                        target_ids = [target_job_id, *diagnosis['related_job_ids']]
-                        resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note)
+                        target_ids = [target_job_id, *diagnosis['related_job_ids'], *same_error_siblings]
+                        resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note, verify_only=True)
                         merge_requeued = _requeue_merge_targets(
                             store,
                             candidates_by_job,
@@ -1383,8 +1476,9 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
 
             elif action == 'resume_job':
                 clean_note = diagnosis['resume_feedback'] or f'Reprise guidée par le Débloqueur : {summary}'
-                target_ids = [target_job_id, *diagnosis['related_job_ids']]
-                resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note)
+                is_transient = category == 'transient'
+                target_ids = [target_job_id, *diagnosis['related_job_ids'], *(same_error_siblings if is_transient else ())]
+                resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note, verify_only=is_transient)
                 if resumed_jobs:
                     state = 'resumed'
                 else:
@@ -1409,7 +1503,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 state = 'revised'
 
             elif action == 'requeue_merge':
-                target_ids = [target_job_id, *diagnosis['related_job_ids']]
+                target_ids = [target_job_id, *diagnosis['related_job_ids'], *same_error_siblings]
                 _requeue_blocked_merge(store, candidate)
                 resumed_jobs = [target_job_id]
                 related_merges = _requeue_merge_targets(

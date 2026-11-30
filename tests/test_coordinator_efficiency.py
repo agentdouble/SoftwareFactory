@@ -486,7 +486,7 @@ class CoordinatorEfficiencyTest(unittest.TestCase):
             [
                 ('coordinator', 'gemini-4-carbon-high'),
                 ('coordinator', 'gemini-4-carbon-high'),
-                ('coordinator-repair', 'gemini-4-carbon-high'),
+                ('coordinator-repair', 'gemini-4-carbon-low'),
                 ('worker', 'gemini-4-neon-high'),
                 ('reviewer', 'gemini-4-carbon-medium'),
             ],

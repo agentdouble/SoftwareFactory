@@ -7,8 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, web_health
-from .agents import Agent, validate_findings, validate_plan, verdict
+from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, sandbox_env, usage, web_health
+from .agents import WRITE_ROLES, Agent, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
@@ -19,7 +19,7 @@ from .project_memory import catalog, freeze_regressions, inspect_base
 from .proofs import MAX_PROOF_COMMAND_CHARS, ProofFailure, retry_owners, run_proofs, validate_proofs
 from .repair import RepairNeeded, request_repair, route_revision
 from .repo_digest import build_repo_digest, compact_project_memory
-from .storage import FactoryError, Store
+from .storage import FactoryError, Store, candidate_ready_for_verify
 from .task_prs import check_task_previews, origin, publish_pending
 from .task_tree import RecoveryError, restore_worker
 from .time_budget import can_resume_timeout, deadline_for, legacy_default
@@ -101,6 +101,7 @@ class Factory:
         data['user_notes'] = [e['detail'] for e in data['events'] if e['kind'] == 'user_note']
         data['revisions'] = [e['detail'] for e in data['events'] if e['kind'] == 'revision_requested']
         data['task_prs'] = self.store.task_prs(job)
+        data['usage'] = usage.summary(self.store, job_id=job)
         data['artifacts'] = str(self.store.directory(job))
         return data
 
@@ -141,7 +142,7 @@ class Factory:
                 return
             raise FactoryError(f"Impossible d’ajouter une note dans l’état {state}.")
 
-    def resume(self, job, feedback=''):
+    def resume(self, job, feedback='', *, verify_only=None):
         with self.store.claim(job):
             data = self.store.job(job)
             if (data['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume')
@@ -153,16 +154,17 @@ class Factory:
             design = design_settings(self.store, data['project'], profile)
             if design:
                 profile['design'] = design
-            note = feedback.strip()
-            verify_only = bool(data['candidate'] and data['plan'] and not note)
-            extra = 2 if verify_only else 1
+            note = str(feedback or '').strip()
+            can_verify = bool(data['candidate'] and data['plan'])
+            use_verify_only = (can_verify and not note) if verify_only is None else (bool(verify_only) and can_verify)
+            extra = 2 if use_verify_only else 1
             profile['attempts'] = max(profile.get('attempts', 2), data['attempt'] + extra)
             if (profile.get('timeout') is not None and not legacy_default(profile)
                     and data['elapsed'] >= profile['timeout']):
                 profile['timeout'] = None
                 profile.pop('timeout_explicit', None)
-            next_state = 'verify_resume' if verify_only else 'retry'
-            next_feedback = note if note else ('' if verify_only else data['feedback'])
+            next_state = 'verify_resume' if use_verify_only else 'retry'
+            next_feedback = '' if use_verify_only else (note if note else data['feedback'])
             self.store.record(
                 job,
                 'resumed',
@@ -259,10 +261,18 @@ class Factory:
                 last = next(e for e in reversed(history) if e['kind'] == 'running')
                 age = max(0, time.time() - datetime.fromisoformat(last['time']).timestamp())
                 profile = dict(profile)
-                profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + 1)
-                self.store.record(job, 'interrupted', 'Tentative précédente terminée sans verdict.',
-                                  state='retry', elapsed=data['elapsed'] + age, profile=json.dumps(profile),
-                                  feedback='Tentative interrompue. Examiner le candidat disponible.')
+                verify_ready = bool(data['candidate'] and data['plan'] and candidate_ready_for_verify(history))
+                extra = 2 if verify_ready else 1
+                profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + extra)
+                self.store.record(
+                    job,
+                    'interrupted',
+                    'Tentative précédente terminée sans verdict.',
+                    state='verify_resume' if verify_ready else 'retry',
+                    elapsed=data['elapsed'] + age,
+                    profile=json.dumps(profile),
+                    feedback='' if verify_ready else 'Tentative interrompue. Examiner le candidat disponible.',
+                )
             while True:
                 data = self.store.job(job)
                 profile = data['profile']
@@ -281,7 +291,7 @@ class Factory:
                             repo=(profile or {}).get('repo'),
                             job_id=job,
                         ),
-                        state='retry',
+                        state='verify_resume' if data['state'] == 'verify_resume' else 'retry',
                     )
                     return self.status(job)
                 started = time.monotonic()
@@ -317,8 +327,17 @@ class Factory:
                 except ProofFailure as exc:
                     self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except KeyboardInterrupt:
+                    current = self.store.job(job)
+                    current_events = self.store.events(job)
+                    verify_ready = bool(
+                        current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events)
+                    )
                     updated_profile = dict(profile)
-                    updated_profile['attempts'] = max(int(updated_profile.get('attempts', 2)), attempt + 1)
+                    updated_profile['attempts'] = max(
+                        int(updated_profile.get('attempts', 2)),
+                        attempt + (2 if verify_ready else 1),
+                    )
+                    next_state = 'verify_resume' if verify_ready else 'retry'
                     if not ignore_pause and pause.is_paused(
                         self.store,
                         data['project'],
@@ -341,26 +360,37 @@ class Factory:
                             job,
                             'paused',
                             detail,
-                            state='retry',
+                            state=next_state,
                             profile=json.dumps(updated_profile),
-                            feedback='Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+                            feedback='' if verify_ready else 'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
                         )
                     else:
                         self.store.record(
                             job,
                             'interrupted',
                             'Exécution interrompue.',
-                            state='retry',
+                            state=next_state,
                             profile=json.dumps(updated_profile),
-                            feedback='Exécution interrompue par son opérateur.',
+                            feedback='' if verify_ready else 'Exécution interrompue par son opérateur.',
                         )
                     raise
                 except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    self.store.record(job, 'retry', str(exc), state='retry', feedback=str(exc))
+                    current = self.store.job(job)
+                    current_events = self.store.events(job)
+                    review_in_attempt = False
+                    if current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events):
+                        for ev in reversed(current_events):
+                            if ev['kind'] == 'review_started':
+                                review_in_attempt = True
+                                break
+                            if ev['kind'] == 'running':
+                                break
+                    next_state = 'verify_resume' if review_in_attempt else 'retry'
+                    self.store.record(job, 'retry', str(exc), state=next_state, feedback=str(exc))
                 finally:
                     self.store.record(job, 'duration', str(attempt), elapsed=data['elapsed'] + time.monotonic() - started)
                 updated = self.store.job(job)
-                if updated['state'] != 'retry':
+                if updated['state'] not in ('retry', 'verify_resume'):
                     verify_pull_requests(self.store, updated, lock_fd)
                     return self.status(job)
 
@@ -387,8 +417,18 @@ class Factory:
         previous_plan = None
         if pending_revision and plan is not None and job['candidate']:
             def route_prompt(prompt_text):
-                return self._invoke(key, 'revision-router', '', prompt_text, workspace, folder / 'revision-router',
-                                    deadline, lock_fd, profile['model'])
+                return self._invoke(
+                    key,
+                    'revision-router',
+                    '',
+                    prompt_text,
+                    workspace,
+                    folder / 'revision-router',
+                    deadline,
+                    lock_fd,
+                    profile['model'],
+                    effort_override=providers.LIGHT_ROLE_EFFORTS['revision-router'],
+                )
             decision = route_revision(pending_revision, plan, self.store.task_prs(key), route_prompt)
             self.store.record(key, 'revision_routed', json.dumps(decision, ensure_ascii=False))
             if decision['replan']:
@@ -566,9 +606,10 @@ class Factory:
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
+            worker_effort = self._worker_effort(profile, bool(job['candidate'] and job['feedback']))
             with ThreadPoolExecutor(max_workers=profile['parallel']) as pool:
                 work = [(t, pool.submit(self._worker, key, t, plan['criteria'], worker_context, bare, folder, wave,
-                                        lock_fd, deadline, profile['model'], previous)) for t in ready]
+                                        lock_fd, deadline, profile['model'], previous, worker_effort)) for t in ready]
                 for task, future in work:
                     commit = future.result()
                     if commit != wave:
@@ -638,10 +679,28 @@ class Factory:
             self._repair(exc, plan, job, workspace, folder, deadline, lock_fd)
         review_tree = folder / 'review'
         git(bare, 'worktree', 'add', '--detach', review_tree, sha)
+        previous_reviewed_sha = next(
+            (e['detail'] for e in reversed(events) if e['kind'] == 'review_started' and e.get('detail') not in ('', sha, job['base'])),
+            None,
+        )
         inspection = 'Inspect git diff and actual code.'
+        if previous_reviewed_sha:
+            inspection += (
+                f' A prior review already inspected {previous_reviewed_sha[:8]}; check `git diff {previous_reviewed_sha}..{sha}` '
+                'first to verify the targeted fix and check for regressions before re-reading unchanged hunks.'
+            )
         if providers.for_role(profile, 'reviewer')['provider'] in providers.AGY_PROVIDERS and self.agent is None:
-            patch, measured = agy.review_evidence(folder / 'reviewer', bare, job['base'], sha, measured)
-            inspection = f'Read the controller-generated git diff at {patch}, the proof logs and the actual code using the file viewer.'
+            patch, measured = agy.review_evidence(
+                folder / 'reviewer', bare, job['base'], sha, measured, previous_sha=previous_reviewed_sha
+            )
+            inc_patch = patch.parent / 'incremental.patch'
+            if inc_patch.is_file():
+                inspection = (
+                    f'Read the incremental diff since the previous review at {inc_patch} first, then consult the full '
+                    f'controller-generated diff at {patch}, the proof logs and only the specific surrounding code needed.'
+                )
+            else:
+                inspection = f'Read the controller-generated git diff at {patch}, the proof logs and only the specific surrounding code needed.'
         extra_evidence = []
         if web_report:
             extra_evidence.append({'web_health': {k: web_report.get(k) for k in ('state', 'errors')}})
@@ -649,6 +708,7 @@ class Factory:
             extra_evidence.append({'bug_hunt': {k: hunt_report.get(k) for k in ('state', 'summary', 'findings')}})
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. {inspection} '
+            'The controller already executed all checks and proofs below — do NOT re-run test suites or builds. '
             'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             'Inspect the frozen proof commands. Reject hardcoded observations, masked setup failures, missing '
@@ -692,8 +752,17 @@ class Factory:
         if attempt <= 1 and not has_replan_context:
             return None
         config = providers.for_role(profile, 'coordinator')
-        escalated = providers.escalate_effort(config['provider'], config['effort'])
-        return escalated if escalated != config['effort'] else None
+        current = providers.effective_effort(config['provider'], config['model'], config['effort'])
+        escalated = providers.escalate_effort(config['provider'], config['effort'], model=config['model'])
+        return escalated if escalated != current else None
+
+    def _worker_effort(self, profile, is_repair_pass):
+        if not is_repair_pass:
+            return None
+        config = providers.for_role(profile, 'worker')
+        current = providers.effective_effort(config['provider'], config['model'], config['effort'])
+        escalated = providers.escalate_effort(config['provider'], config['effort'], model=config['model'])
+        return escalated if escalated != current else None
 
     @staticmethod
     def _sanitize_plan_draft(draft):
@@ -769,12 +838,22 @@ class Factory:
             raise RepairNeeded([], str(error))
 
         def diagnose(prompt):
-            return self._invoke(job['id'], 'diagnostician', '', prompt, checkout, folder / 'diagnosis',
-                                deadline, lock_fd, job['profile']['model'])
+            return self._invoke(
+                job['id'],
+                'diagnostician',
+                '',
+                prompt,
+                checkout,
+                folder / 'diagnosis',
+                deadline,
+                lock_fd,
+                job['profile']['model'],
+                effort_override=providers.LIGHT_ROLE_EFFORTS['diagnostician'],
+            )
 
         request_repair(error, plan, diagnose)
 
-    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model, previous):
+    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model, previous, effort_override=None):
         name = task['id']
         tree = folder / ('tree-' + name)
         git(bare, 'worktree', 'add', '--detach', tree, wave)
@@ -794,7 +873,8 @@ class Factory:
             'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +
             json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria) + '\n' + context)
-        self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model)
+        self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model,
+                     effort_override=effort_override)
         git(tree, 'add', '-A')
         changed = set(filter(None, git(tree, 'diff', '--cached', '--no-renames', '--name-only', '-z', wave).split('\0')))
         extra = changed - set(task['files'])
@@ -816,28 +896,50 @@ class Factory:
         def spawned(pid):
             self.store.record(job, 'agent_spawned', json.dumps({**identity, 'pid': pid}))
 
+        job_snapshot = self.store.job(job)
+        profile = job_snapshot['profile']
+        project = job_snapshot['project']
+        config = providers.for_role(profile, role, effort_override=effort_override)
+        status = 'done'
         try:
-            profile = self.store.job(job)['profile']
-            config = providers.for_role(profile, role)
             args = (role, prompt, tree, output, deadline, lock_fd, config['model'])
             agent = self.agent if self.agent is not None else providers.adapter(profile, role, effort_override=effort_override)
             if type(agent) in providers.ADAPTERS.values():
                 if role in ('coordinator', 'worker'):
                     policy = profile.get('design', {})
                     images = [ref['image'] for ref in policy.get('references', [])]
-                if role == 'diagnostician' or (role == 'worker' and self.store.job(job)['feedback']):
+                if role == 'diagnostician' or (role == 'worker' and job_snapshot['feedback']):
                     for kind in ('design', 'web_health'):
                         previous = next((e for e in reversed(self.store.events(job)) if e['kind'] == kind), None)
                         if previous:
                             evidence = json.loads(previous['detail'])
                             if evidence.get('state') == 'failed':
                                 images = [*images, *(p for p in evidence.get('captures', []) if Path(p).is_file())]
-                result = agent.invoke(*args, on_spawn=spawned, images=images)
+                if role in WRITE_ROLES:
+                    with sandbox_env.worker_cache_env() as extra_env:
+                        result = agent.invoke(*args, on_spawn=spawned, images=images, extra_env=extra_env)
+                else:
+                    result = agent.invoke(*args, on_spawn=spawned, images=images)
             else:
                 result = agent.invoke(*args)
         except Exception:
+            status = 'error'
             self.store.record(job, 'agent_exited', json.dumps({**identity, 'state': 'error'}))
             raise
+        finally:
+            usage.record_from_log(
+                self.store,
+                Path(output) / 'agent.log',
+                scope='job',
+                job_id=job,
+                project=project,
+                role=role,
+                task=task,
+                provider=config['provider'],
+                model=config['model'] or '',
+                effort=config['effort'],
+                status=status,
+            )
         self.store.record(job, 'agent_exited', json.dumps({**identity, 'state': 'done'}))
         return result
 

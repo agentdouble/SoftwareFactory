@@ -97,8 +97,9 @@ def appkit_capture(profile, paths, checkout, output, scratch, deadline, fd):
         'details visible over a single control. Give the view a short lowercase kebab-case slug '
         'in name. Do not edit or invent code. If no such location exists return empty strings. Changed paths:\n'
         + json.dumps(paths, ensure_ascii=False))
-    config = providers.for_role(profile, 'screenshot-locator')
-    plan = providers.adapter(profile, 'screenshot-locator').invoke(
+    light_effort = providers.LIGHT_ROLE_EFFORTS['screenshot-locator']
+    config = providers.for_role(profile, 'screenshot-locator', effort_override=light_effort)
+    plan = providers.adapter(profile, 'screenshot-locator', effort_override=light_effort).invoke(
         'screenshot-locator', prompt, checkout, output / 'locator', deadline, fd, config['model']
     )
     if not isinstance(plan, dict) or not all(isinstance(plan.get(k), str) and plan[k].strip()

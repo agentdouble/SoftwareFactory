@@ -134,6 +134,29 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS unblock_runs_job ON unblock_runs(job_id, created_at);
                 CREATE INDEX IF NOT EXISTS unblock_runs_fp ON unblock_runs(fingerprint, created_at);
+                CREATE TABLE IF NOT EXISTS agent_usage(
+                    seq INTEGER PRIMARY KEY,
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    scope TEXT NOT NULL DEFAULT 'job',
+                    job_id TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL,
+                    task TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    effort TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds REAL NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS agent_usage_job ON agent_usage(job_id, seq);
+                CREATE INDEX IF NOT EXISTS agent_usage_project ON agent_usage(project, seq);
             """)
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}
@@ -381,3 +404,18 @@ def latest_task_prs(db, job):
         (SELECT coalesce(min(CASE WHEN state!='opened' THEN seq END), max(seq))
          FROM task_outputs WHERE job=? GROUP BY task) ORDER BY seq
     """, (job,))]
+
+
+def candidate_ready_for_verify(events):
+    """Return True when the latest attempt already integrated a candidate without a subsequent repair/revision."""
+    seen_integrated = False
+    for ev in reversed(events):
+        kind = ev.get('kind')
+        if kind in ('repair', 'revision_requested', 'worker_started'):
+            return False
+        if kind == 'integrated':
+            seen_integrated = True
+            break
+        if kind == 'running':
+            break
+    return seen_integrated

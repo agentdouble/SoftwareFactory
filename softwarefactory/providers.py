@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -212,7 +213,54 @@ def profile_for(store, profile):
     )
 
 
-def for_role(profile, role=None):
+_AGY_EFFORT_FAMILIES = {
+    'gemini-4-neon': ('low', 'medium', 'high', 'xhigh'),
+    'gemini-4-hydrogen': ('low', 'medium', 'high', 'xhigh'),
+    'gemini-4-carbon': ('low', 'medium', 'high'),
+    'gemini-4-argon': ('low', 'medium', 'high'),
+    'gemini-3.8-flash': ('low', 'medium', 'high'),
+    'claude-opus-5-5': ('low', 'medium', 'high'),
+    'claude-sonnet-5-5': ('low', 'medium', 'high'),
+}
+_AGY_MODEL_TIER_RE = re.compile(r'^(?P<base>.+)-(?P<tier>minimal|low|medium|high|xhigh|max)$', re.IGNORECASE)
+
+LIGHT_ROLE_EFFORTS = {
+    'coordinator-repair': 'low',
+    'revision-router': 'low',
+    'screenshot-locator': 'low',
+    'diagnostician': 'medium',
+}
+
+
+def effective_effort(provider, model, effort):
+    if provider in AGY_PROVIDERS and model:
+        match = _AGY_MODEL_TIER_RE.match(model)
+        if match:
+            tier = match.group('tier').lower()
+            if tier in EFFORTS.get(provider, COMMON_EFFORTS):
+                return tier
+    return effort
+
+
+def resolve_model_for_effort(provider, model, effort_override):
+    if not effort_override or provider not in AGY_PROVIDERS or not model:
+        return model
+    match = _AGY_MODEL_TIER_RE.match(model)
+    if not match:
+        return model
+    base_raw = match.group('base')
+    tiers = _AGY_EFFORT_FAMILIES.get(base_raw.lower())
+    if not tiers:
+        return model
+    target = str(effort_override).lower()
+    if target in tiers:
+        return f'{base_raw}-{target}'
+    if target in ('xhigh', 'max') and 'high' in tiers:
+        return f'{base_raw}-high'
+    return model
+
+
+def for_role(profile, role=None, *, effort_override=None):
     base_provider = profile.get('provider', 'codex')
     base_effort = profile.get('effort', 'high')
     base_model = normalize_model(profile.get('model'))
@@ -231,19 +279,23 @@ def for_role(profile, role=None):
         )
     else:
         provider, effort, model = base_provider, base_effort, base_model
+    if effort_override:
+        effort = effort_override
+        model = resolve_model_for_effort(provider, model, effort_override)
     validate(provider, effort, model)
     return {'provider': provider, 'effort': effort, 'model': model}
 
 
-def escalate_effort(provider, effort):
+def escalate_effort(provider, effort, *, model=None):
+    current_effort = effective_effort(provider, model, effort)
     step_up = {'low': 'medium', 'medium': 'high'}
-    candidate = step_up.get(effort, effort)
+    candidate = step_up.get(current_effort, current_effort)
     allowed = EFFORTS.get(provider, COMMON_EFFORTS)
-    return candidate if candidate in allowed else effort
+    return candidate if candidate in allowed else current_effort
 
 
 def adapter(profile, role=None, *, effort_override=None):
-    config = for_role(profile, role)
+    config = for_role(profile, role, effort_override=effort_override)
     effort = effort_override or config['effort']
     validate(config['provider'], effort, config['model'])
     return ADAPTERS[config['provider']](effort)

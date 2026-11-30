@@ -150,3 +150,29 @@ def prepared_sandbox(checkout, *, repo=None):
             cleanup_node_modules(dest)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
+
+
+@contextmanager
+def worker_cache_env():
+    """Provide writable isolated build caches in /tmp for write-role agents without polluting the git worktree."""
+    scratch = Path(tempfile.mkdtemp(prefix='sfactory-agent-cache-'))
+    try:
+        clang_cache = scratch / 'clang-module-cache'
+        swiftpm_cache = scratch / 'swiftpm-cache'
+        xdg_cache = scratch / 'xdg-cache'
+        go_cache = scratch / 'go-build'
+        go_tmp = scratch / 'go-tmp'
+        for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp):
+            folder.mkdir(parents=True, exist_ok=True)
+        yield {
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'CLANG_MODULE_CACHE_PATH': str(clang_cache),
+            'SWIFTPM_MODULECACHE_OVERRIDE': str(clang_cache),
+            'SWIFT_PACKAGE_CACHE_PATH': str(swiftpm_cache),
+            'XDG_CACHE_HOME': str(xdg_cache),
+            'GOCACHE': str(go_cache),
+            'GOTMPDIR': str(go_tmp),
+            'GOTELEMETRY': 'off',
+        }
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)

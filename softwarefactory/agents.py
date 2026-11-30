@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -234,7 +235,7 @@ class CommandAgent:
 
 
 class Codex(CommandAgent):
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=(), extra_env=None):
         output.mkdir(parents=True, exist_ok=True)
         message = output / 'message.txt'
         command = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
@@ -250,7 +251,11 @@ class Codex(CommandAgent):
             schema_file = output / 'schema.json'
             schema_file.write_text(json.dumps(schema))
             command.extend(['--output-schema', str(schema_file)])
-        execute([*command, '-'], cwd, output / 'agent.log', deadline, lock_fd, prompt, on_spawn=on_spawn)
+        env = None
+        if extra_env:
+            env = dict(os.environ)
+            env.update(extra_env)
+        execute([*command, '-'], cwd, output / 'agent.log', deadline, lock_fd, prompt, env=env, on_spawn=on_spawn)
         if not message.exists():
             raise FactoryError(f'{role}: réponse absente')
         result = message.read_text().strip()

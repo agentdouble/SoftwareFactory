@@ -6,11 +6,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import bugs, kanban, pause, providers
+from . import bugs, kanban, pause, providers, usage
 from .branches import development_base
 from .monitor import lock_held
 from .process import git
 from .project_memory import repository
+from .repo_digest import build_repo_digest
 from .storage import Busy, FactoryError
 from .time_budget import deadline_for
 
@@ -18,6 +19,7 @@ DEFAULT_MAX_IDEAS = 4
 MIN_MAX_IDEAS = 1
 MAX_MAX_IDEAS = 20
 AUTO_COOLDOWN_SECONDS = 300
+SAME_SHA_COOLDOWN_SECONDS = 1800
 DOC_CANDIDATES = ('SPEC.md', 'PRD.md', 'ROADMAP.md', 'README.md')
 
 
@@ -176,6 +178,14 @@ def should_auto_generate(store, project, profile, tickets, *, now=None):
             age = (current_now - finished_at).total_seconds()
             if age < AUTO_COOLDOWN_SECONDS and (recent.get('state') != 'ok' or int(recent.get('created_count') or 0) == 0):
                 return False
+            if age < SAME_SHA_COOLDOWN_SECONDS and recent.get('state') == 'ok' and recent.get('sha'):
+                try:
+                    target_rev = profile.get('branch') or development_base(repo)
+                    current_sha = git(repo, 'rev-parse', target_rev)
+                except (FactoryError, OSError):
+                    current_sha = ''
+                if current_sha and current_sha == recent.get('sha'):
+                    return False
     return True
 
 
@@ -193,10 +203,27 @@ def _read_docs(checkout):
     return docs
 
 
-def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_fd):
+def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_fd, *, project=''):
     config = providers.for_role(profile, 'ideator')
     agent = factory.agent if factory.agent is not None else providers.adapter(profile, 'ideator')
-    return agent.invoke('ideator', prompt, checkout, output, deadline, lock_fd, config['model'])
+    status = 'done'
+    try:
+        return agent.invoke('ideator', prompt, checkout, output, deadline, lock_fd, config['model'])
+    except Exception:
+        status = 'error'
+        raise
+    finally:
+        usage.record_from_log(
+            factory.store,
+            Path(output) / 'agent.log',
+            scope='ideas',
+            project=project,
+            role='ideator',
+            provider=config['provider'],
+            model=config['model'] or '',
+            effort=config['effort'],
+            status=status,
+        )
 
 
 def _ticket_summary(ticket):
@@ -323,7 +350,7 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
             git(bare, 'fetch', '--no-tags', repo, sha)
             git(bare, 'worktree', 'add', '--detach', checkout, sha)
             try:
-                tracked = git(checkout, 'ls-files').splitlines()[:250]
+                repo_digest = build_repo_digest(checkout)
                 recent_commits = git(checkout, 'log', '-n', '15', '--oneline')
                 docs = _read_docs(checkout)
                 context = {
@@ -331,7 +358,7 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                     'sha': sha[:12],
                     'requested_count': needed,
                     'guidance': cfg['guidance'],
-                    'tracked_files': tracked,
+                    'repo_digest': repo_digest,
                     'recent_commits': recent_commits[:8000],
                     'docs': docs,
                     'existing_ideas': [_ticket_summary(t) for t in existing_ideas],
@@ -355,6 +382,9 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                     'Act as a Product & Engineering Idea Generator for SoftwareFactory inspecting this read-only '
                     f'repository at commit {sha[:12]}.\n'
                     + guidance_block
+                    + 'Start from repo_digest and docs before opening files. Explore surgically using targeted search '
+                    '(rg -n) and bounded line-range reads (typically 8-15 focused files max; never dump the whole codebase '
+                    'or run builds/tests).\n'
                     + f'Propose up to {needed} concrete, independent, high-value tasks ready to be executed as '
                     'SoftwareFactory runs. Each idea must:\n'
                     '- be grounded in the real codebase (never invent non-existent files or unrelated products),\n'
@@ -368,7 +398,9 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                     'Project context:\n'
                     + json.dumps(context, ensure_ascii=False)
                 )
-                raw = _invoke_ideator(factory, profile, prompt, checkout, run_dir / 'agent', deadline, lock_fd)
+                raw = _invoke_ideator(
+                    factory, profile, prompt, checkout, run_dir / 'agent', deadline, lock_fd, project=project
+                )
             finally:
                 if checkout.exists():
                     git(bare, 'worktree', 'remove', '--force', checkout)

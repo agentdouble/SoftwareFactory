@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import merge_queue, pause, providers, pull_inbox
+from . import merge_queue, pause, providers, pull_inbox, usage
 from .engine import Factory
 from .process import git
 from .storage import FactoryError
@@ -75,15 +75,34 @@ def discuss(store, key):
                     git(tree, 'fetch', '--no-tags', source, sha)
                     git(tree, 'checkout', '--detach', sha)
                     config = providers.for_role(profile, 'conversation')
-                    response = providers.adapter(profile, 'conversation').invoke(
-                        'conversation',
-                        prompt,
-                        tree,
-                        root / f"chat-{event['seq']}",
-                        deadline_for(profile),
-                        lock.fileno(),
-                        config['model'],
-                    )
+                    chat_out = root / f"chat-{event['seq']}"
+                    chat_status = 'done'
+                    try:
+                        response = providers.adapter(profile, 'conversation').invoke(
+                            'conversation',
+                            prompt,
+                            tree,
+                            chat_out,
+                            deadline_for(profile),
+                            lock.fileno(),
+                            config['model'],
+                        )
+                    except Exception:
+                        chat_status = 'error'
+                        raise
+                    finally:
+                        usage.record_from_log(
+                            store,
+                            chat_out / 'agent.log',
+                            scope='chat',
+                            job_id=key,
+                            project=job['project'],
+                            role='conversation',
+                            provider=config['provider'],
+                            model=config['model'] or '',
+                            effort=config['effort'],
+                            status=chat_status,
+                        )
             except Exception as exc:
                 response = f'Réponse indisponible · {exc}'
             store.record(

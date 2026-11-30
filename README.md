@@ -79,7 +79,7 @@ Pour imposer les vérifications d’un projet, ajouter par exemple `--check 'pyt
 | `bug report PROJET TITRE [--observed …] [--expected …] [--repro CMD] [--guardrail …] [--run]` | Enregistre un bug (échappé par défaut), vérifie sa reproduction sur `dev`, mémorise le garde-fou et ouvre la demande de correction (baseline rouge→vert + test durable). |
 | `bug list [PROJET] [--status open\|fixing\|fixed\|wontfix\|all]` | Liste les bugs suivis (attrapés par SF et échappés). |
 | `bug resolve BUG_ID [--guardrail …]` | Clôt un bug et associe un garde-fou réinjecté dans les demandes futures. |
-| `metrics [PROJET]` / `bug metrics [PROJET]` | Mesure le taux de détection de bugs (SF vs humain), le taux d’`inconclusive`, les régressions et les parcours mémoire. |
+| `metrics [PROJET]` / `bug metrics [PROJET]` | Mesure le taux de détection de bugs (SF vs humain), le taux d’`inconclusive`, les régressions, les parcours mémoire et la consommation agrégée de tokens/coûts par rôle et moteur (également exposée dans `sf status ID`). |
 
 ## Culture du test et détection de bugs
 

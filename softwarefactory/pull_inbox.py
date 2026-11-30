@@ -4,7 +4,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import merge_queue, providers
+from . import agy, merge_queue, providers, sandbox_env, usage
 from .agents import BLOCKING_SEVERITIES, validate_findings
 from .checks import sandbox_check, validate_checks
 from .github import gh, origin
@@ -241,9 +241,32 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
             )
             output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / f'conflict-{time.time_ns()}'
             output.mkdir(parents=True)
-            outcome = providers.adapter(profile).invoke(
-                'merge-resolver', prompt, tree, output, deadline, lock_fd, model
-            )
+            agent = providers.adapter(profile)
+            status = 'done'
+            try:
+                if type(agent) in providers.ADAPTERS.values():
+                    with sandbox_env.worker_cache_env() as extra_env:
+                        outcome = agent.invoke(
+                            'merge-resolver', prompt, tree, output, deadline, lock_fd, model, extra_env=extra_env
+                        )
+                else:
+                    outcome = agent.invoke('merge-resolver', prompt, tree, output, deadline, lock_fd, model)
+            except Exception:
+                status = 'error'
+                raise
+            finally:
+                usage.record_from_log(
+                    store,
+                    output / 'agent.log',
+                    scope='merge',
+                    project=item.get('project', ''),
+                    role='merge-resolver',
+                    task=f"pr-{item['number']}",
+                    provider=profile.get('provider', ''),
+                    model=model or '',
+                    effort=profile.get('effort', ''),
+                    status=status,
+                )
             if not isinstance(outcome, dict) or type(outcome.get('resolved')) is not bool:
                 raise FactoryError('merge-resolver : réponse invalide.')
             summary = str(outcome.get('summary') or '').strip() or 'Conflits résolus'
@@ -307,7 +330,38 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
     return refreshed, new_head, summary
 
 
-def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
+def _can_skip_redundant_merge_review(store, tracked, item, expected_base, resolved_conflict, pr_verified_ok):
+    """Fast-path: skip a redundant full LLM merge review when SF's reviewer already verified this exact PR on unchanged dev."""
+    if not tracked or resolved_conflict or not pr_verified_ok:
+        return False
+    job, _task, expected = tracked
+    if expected != item['head']:
+        return False
+    if not expected_base or job.get('base') != expected_base:
+        return False
+    return any(ev['kind'] == 'verified' for ev in store.events(job['id']))
+
+
+def _dev_delta_context(bare, remote, job_base, current_base):
+    if not job_base or not current_base or job_base == current_base:
+        return ''
+    try:
+        if subprocess.run(['git', 'cat-file', '-e', f'{job_base}^{{commit}}'], cwd=bare, capture_output=True).returncode != 0:
+            git(bare, 'fetch', '--no-tags', remote, job_base)
+        commits = git(bare, 'log', '--oneline', '-n', '15', f'{job_base}..{current_base}')
+        stat = git(bare, 'diff', '--stat', '--no-color', job_base, current_base)
+    except FactoryError:
+        return ''
+    if not commits and not stat:
+        return ''
+    return (
+        f'\nNote: SoftwareFactory already verified this PR against base {job_base[:8]}. '
+        f'Focus on interactions and regressions with the new commits on dev ({job_base[:8]}..{current_base[:8]}):\n'
+        f'{commits}\n{stat}\n'
+    )
+
+
+def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None, already_checked=()):
     with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
         root = Path(temp)
         bare, tree = root / 'objects.git', root / 'checkout'
@@ -338,23 +392,49 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
             'Revue de fusion',
         )
         git(bare, 'worktree', 'add', '--detach', tree, sha)
-        patch = git(bare, 'diff', '--no-ext-diff', '--no-color', base, sha)
+        patch = agy.filtered_diff(bare, base, sha)
+        delta_note = ''
+        if tracked:
+            job, _task, _expected = tracked
+            delta_note = _dev_delta_context(bare, remote, job.get('base'), base)
         profile, model = _item_profile(store, repo, item)
         prompt = (
             'Review this proposed merge into dev as an adversarial bug hunter. Read the integrated checkout and '
             'inspect the changes. Check interactions with existing behavior, edge cases, unhandled errors, '
             'security risks, regressions introduced after dev advanced, and missing durable tests. '
+            'Do NOT execute builds or test suites yourself — the controller runs all checks and performs the merge. '
             'Report any defects found in findings (use [] if none); set approve false if any critical/high bug '
             'or unverified behavior remains. Supply meaningful runnable argv checks, and approve only if suitable '
-            'for merging. Give a short reason in French. The controller runs checks and performs the merge. '
-            'PR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
+            'for merging. Give a short reason in French.'
+            + delta_note
+            + '\nPR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
         )
         output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / str(time.time_ns())
         output.mkdir(parents=True)
         deadline = deadline_for(profile)
-        outcome = providers.adapter(profile).invoke(
-            'merge-reviewer', prompt, tree, output, deadline, lock_fd, model
-        )
+        job_id = tracked[0]['id'] if tracked else ''
+        status = 'done'
+        try:
+            outcome = providers.adapter(profile).invoke(
+                'merge-reviewer', prompt, tree, output, deadline, lock_fd, model
+            )
+        except Exception:
+            status = 'error'
+            raise
+        finally:
+            usage.record_from_log(
+                store,
+                output / 'agent.log',
+                scope='merge',
+                job_id=job_id,
+                project=item.get('project', ''),
+                role='merge-reviewer',
+                task=f"pr-{item['number']}",
+                provider=profile.get('provider', ''),
+                model=model or '',
+                effort=profile.get('effort', ''),
+                status=status,
+            )
         findings = validate_findings(outcome.get('findings'))
         blockers = [f for f in findings if f['severity'] in BLOCKING_SEVERITIES]
         if blockers:
@@ -366,8 +446,14 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
         for command in outcome.get('checks', []):
             if command not in checks:
                 checks.append(command)
-        validate_checks(checks)
-        for idx, command in enumerate(checks):
+        already_set = {tuple(cmd) for cmd in already_checked if isinstance(cmd, (list, tuple))}
+        all_for_validation = list(checks)
+        for cmd in already_checked:
+            if cmd not in all_for_validation:
+                all_for_validation.append(cmd)
+        validate_checks(all_for_validation)
+        pending_checks = [command for command in checks if tuple(command) not in already_set]
+        for idx, command in enumerate(pending_checks):
             sandbox_check(tree, command, output / f'check-{idx}.log', deadline, lock_fd, repo=repo)
         if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'diff', '--name-only', 'HEAD'):
             raise FactoryError('Les vérifications ont modifié la version examinée.')
@@ -431,6 +517,8 @@ def merge(store, repo, item, lock_fd):
                 return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
 
         tracked = tracked_job(store, pr['html_url'])
+        pr_verified_ok = False
+        verified_pr_checks = ()
         if tracked:
             job, task, expected = tracked
             if not resolved_conflict and (
@@ -457,23 +545,38 @@ def merge(store, repo, item, lock_fd):
                     if pr['merged']:
                         return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
                     continue
+                pr_verified_ok = True
+                verified_pr_checks = tuple(job['profile'].get('checks') or (job.get('plan') or {}).get('checks') or ())
 
         if item['mode'] == 'agent':
             expected_base = live_base or pr['base']['sha']
-            try:
-                reason = agent_review(store, repo, remote, item, pr, lock_fd, base_sha=expected_base)
-            except FactoryError as exc:
-                if not resolved_conflict and 'merge-tree' in str(exc).lower():
-                    live_base = _remote_dev_sha(repo, remote)
-                    pr, _, conflict_note = resolve_conflicts(
-                        store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+            if _can_skip_redundant_merge_review(store, tracked, item, expected_base, resolved_conflict, pr_verified_ok):
+                reason = 'Déjà vérifiée par le reviewer sur cette base dev (vérification de fusion réussie)'
+            else:
+                try:
+                    reason = agent_review(
+                        store,
+                        repo,
+                        remote,
+                        item,
+                        pr,
+                        lock_fd,
+                        base_sha=expected_base,
+                        tracked=tracked,
+                        already_checked=verified_pr_checks,
                     )
-                    resolved_conflict = True
-                    validate(pr, item)
-                    if pr['merged']:
-                        return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
-                    continue
-                raise
+                except FactoryError as exc:
+                    if not resolved_conflict and 'merge-tree' in str(exc).lower():
+                        live_base = _remote_dev_sha(repo, remote)
+                        pr, _, conflict_note = resolve_conflicts(
+                            store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                        )
+                        resolved_conflict = True
+                        validate(pr, item)
+                        if pr['merged']:
+                            return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+                        continue
+                    raise
             if conflict_note:
                 reason = f'{conflict_note} · {reason}' if reason else conflict_note
         else:

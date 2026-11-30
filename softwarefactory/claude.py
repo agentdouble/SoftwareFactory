@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 from pathlib import Path
 
 from .agents import SCHEMAS, WRITE_ROLES, CommandAgent
@@ -8,7 +9,7 @@ from .storage import FactoryError
 
 
 class Claude(CommandAgent):
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=(), extra_env=None):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
         worker = role in WRITE_ROLES
@@ -20,6 +21,8 @@ class Claude(CommandAgent):
             '--strict-mcp-config',
             '--disable-slash-commands',
             '--no-session-persistence',
+            '--setting-sources',
+            'project',
             '--permission-prompts',
             'none',
             '--effort',
@@ -44,7 +47,11 @@ class Claude(CommandAgent):
             data = base64.b64encode(Path(path).read_bytes()).decode('ascii')
             blocks.append(dict(type='image', source=dict(type='base64', media_type='image/png', data=data)))
         message = dict(type='user', message=dict(role='user', content=blocks))
-        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', on_spawn=on_spawn)
+        env = None
+        if extra_env:
+            env = dict(os.environ)
+            env.update(extra_env)
+        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', env=env, on_spawn=on_spawn)
         result = None
         with log.open() as stream:
             for line in stream:

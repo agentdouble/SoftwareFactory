@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import usage
 from .agents import CATEGORIES, SEVERITIES
 from .branches import development_base
 from .bug_hunt import verify_repro
@@ -431,4 +432,5 @@ def metrics(store, project=None):
             'by_category': dict(Counter(b['category'] for b in bug_rows)),
         },
         'project_memory_journeys': journeys_count,
+        'usage': usage.summary(store, project=project),
     }

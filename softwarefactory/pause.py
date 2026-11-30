@@ -12,7 +12,7 @@ from . import merge_queue
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
-from .storage import Busy, FactoryError
+from .storage import Busy, FactoryError, candidate_ready_for_verify
 
 KEY_PAUSE_ALL = 'pause_all'
 KEY_PAUSE_PROJECTS = 'pause_projects'
@@ -619,7 +619,7 @@ def stop_active(
     paused_jobs = []
     for row in store.list():
         is_signaled = row['id'] in signaled_run_jobs
-        if row['state'] != 'running' and not (is_signaled and row['state'] == 'retry'):
+        if row['state'] != 'running' and not (is_signaled and row['state'] in ('retry', 'verify_resume')):
             continue
         if job_scoped:
             if not target_job or row['id'] != target_job:
@@ -631,13 +631,14 @@ def stop_active(
         try:
             with store.claim(row['id']):
                 data = store.job(row['id'])
-                if data['state'] != 'running' and not (is_signaled and data['state'] == 'retry'):
+                if data['state'] != 'running' and not (is_signaled and data['state'] in ('retry', 'verify_resume')):
                     continue
+                events = store.events(row['id'])
+                verify_ready = bool(data.get('candidate') and data.get('plan') and candidate_ready_for_verify(events))
                 profile = dict(data['profile'])
                 current_attempts = int(profile.get('attempts', 2))
-                min_attempts = max(current_attempts, int(data['attempt']) + 1)
+                min_attempts = max(current_attempts, int(data['attempt']) + (2 if verify_ready else 1))
                 profile['attempts'] = min_attempts
-                events = store.events(row['id'])
                 last_kind = next((e['kind'] for e in reversed(events) if e['kind'] != 'duration'), None)
                 detail = str(reason or '').strip() or (
                     'SoftwareFactory mis en pause globale.'
@@ -649,9 +650,9 @@ def stop_active(
                         row['id'],
                         'paused',
                         detail,
-                        state='retry',
+                        state='verify_resume' if verify_ready else 'retry',
                         profile=json.dumps(profile),
-                        feedback='Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+                        feedback='' if verify_ready else 'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
                     )
                 paused_jobs.append(row['id'])
         except (Busy, FactoryError):

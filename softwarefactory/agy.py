@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 
@@ -8,6 +9,28 @@ from .process import execute, git
 from .storage import FactoryError
 
 _MODEL_EFFORT_RE = re.compile(r'-(?:minimal|low|medium|high|xhigh|max)$', re.IGNORECASE)
+
+DIFF_NOISE_EXCLUDES = (
+    ':(exclude)package-lock.json',
+    ':(exclude)pnpm-lock.yaml',
+    ':(exclude)yarn.lock',
+    ':(exclude)bun.lock',
+    ':(exclude)bun.lockb',
+    ':(exclude)uv.lock',
+    ':(exclude)poetry.lock',
+    ':(exclude)Cargo.lock',
+    ':(exclude)go.sum',
+    ':(exclude)*.png',
+    ':(exclude)*.jpg',
+    ':(exclude)*.jpeg',
+    ':(exclude)*.gif',
+    ':(exclude)*.webp',
+    ':(exclude)*.ico',
+    ':(exclude)*.svg',
+    ':(exclude)*.woff',
+    ':(exclude)*.woff2',
+    ':(exclude)*.map',
+)
 
 
 def _model_has_effort(model):
@@ -19,11 +42,26 @@ def _without_effort(command):
     return command[:index] + command[index + 2:]
 
 
-def review_evidence(output, bare, base, candidate, proofs):
+def filtered_diff(bare, base, candidate):
+    stat = git(bare, 'diff', '--stat', '--no-ext-diff', '--no-color', base, candidate)
+    body = git(bare, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', base, candidate, '--', '.', *DIFF_NOISE_EXCLUDES)
+    if stat and body:
+        return f'# Diff summary\n{stat}\n\n{body}\n'
+    return (body or stat) + ('\n' if (body or stat) else '')
+
+
+def review_evidence(output, bare, base, candidate, proofs, *, previous_sha=None):
     folder = (output / 'evidence').resolve()
     folder.mkdir(parents=True)
     patch = folder / 'changes.patch'
-    git(bare, 'diff', '--no-ext-diff', '--no-textconv', '--output=' + str(patch), base, candidate)
+    patch.write_text(filtered_diff(bare, base, candidate), encoding='utf-8')
+    if previous_sha and previous_sha not in (base, candidate):
+        try:
+            inc = filtered_diff(bare, previous_sha, candidate)
+        except FactoryError:
+            inc = ''
+        if inc.strip():
+            (folder / 'incremental.patch').write_text(inc, encoding='utf-8')
     rows = []
     for index, row in enumerate(proofs):
         log = folder / f'proof-{index + 1}.log'
@@ -35,6 +73,7 @@ def review_evidence(output, bare, base, candidate, proofs):
 HEADLESS_GUIDANCE = (
     'Runtime constraints: headless sandboxed SoftwareFactory session inside the assigned checkout. '
     'Skip personal host-sync instructions (such as work-sync), never pass BypassSandbox=true on run_command, '
+    'never call update_steps, invoke_subagent, define_subagent, run_workflow, swarm, schedule, search_web, or browser tools, '
     'and never push or access external services.'
 )
 
@@ -47,12 +86,23 @@ COORDINATOR_DENIED_COMMANDS = (
     'command(regex:.*\\bnode\\b[^\\n]*\\s(-e|--eval|--input-type)\\b.*)',
 )
 
+READONLY_EXEC_DENIED_ROLES = frozenset({
+    'coordinator',
+    'reviewer',
+    'merge-reviewer',
+    'ideator',
+    'diagnostician',
+    'revision-router',
+    'screenshot-locator',
+    'design-reviewer',
+})
+
 
 class Agy(CommandAgent):
     def environment(self):
         return None
 
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=(), extra_env=None):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
         command = ['agy', '--sandbox', '--disable-slash-commands',
@@ -65,6 +115,7 @@ class Agy(CommandAgent):
             'mcp(*)',
             'read_url(*)',
             'execute_url(*)',
+            'unsandboxed(*)',
             'command(git push)',
             'command(gh)',
             'command(regex:.*work-sync.*)',
@@ -73,7 +124,7 @@ class Agy(CommandAgent):
             command.extend(['--mode', 'accept-edits'])
         else:
             deny.append('write_file(*)')
-        if role == 'coordinator':
+        if role in READONLY_EXEC_DENIED_ROLES:
             deny.extend(COORDINATOR_DENIED_COMMANDS)
         elif role == 'coordinator-repair':
             deny.append('command(*)')
@@ -106,6 +157,10 @@ class Agy(CommandAgent):
         message = {'event': 'user', 'message': {'content': prompt + '\n' + HEADLESS_GUIDANCE}}
         payload = json.dumps(message) + '\n'
         env = self.environment()
+        if extra_env:
+            merged = dict(os.environ if env is None else env)
+            merged.update(extra_env)
+            env = merged
         try:
             execute(command, cwd, log, deadline, lock_fd, payload, env=env, on_spawn=on_spawn)
         except FactoryError as exc:

@@ -4,7 +4,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from . import bug_hunt, bugs, kanban, providers, web_health
+from . import bug_hunt, bugs, kanban, providers, usage, web_health
 from .branches import development_base
 from .checks import sandbox_check
 from .github import origin
@@ -100,10 +100,27 @@ def _create_github_issue(repo, slug, bug, sha):
     return {'url': proc.stdout.strip(), 'created': True}
 
 
-def _invoke_qa_agent(factory, profile, prompt, checkout, output, deadline, lock_fd):
+def _invoke_qa_agent(factory, profile, prompt, checkout, output, deadline, lock_fd, *, project=''):
     config = providers.for_role(profile, 'qa-auditor')
     agent = factory.agent if factory.agent is not None else providers.adapter(profile, 'qa-auditor')
-    return agent.invoke('qa-auditor', prompt, checkout, output, deadline, lock_fd, config['model'])
+    status = 'done'
+    try:
+        return agent.invoke('qa-auditor', prompt, checkout, output, deadline, lock_fd, config['model'])
+    except Exception:
+        status = 'error'
+        raise
+    finally:
+        usage.record_from_log(
+            factory.store,
+            Path(output) / 'agent.log',
+            scope='qa',
+            project=project,
+            role='qa-auditor',
+            provider=config['provider'],
+            model=config['model'] or '',
+            effort=config['effort'],
+            status=status,
+        )
 
 
 def run_audit(
@@ -232,7 +249,9 @@ def run_audit(
                     'your finding. Do not invent hypothetical bugs without code evidence.\n'
                     'Audit context:\n' + json.dumps(qa_context, ensure_ascii=False)
                 )
-                raw = _invoke_qa_agent(factory, profile, prompt, checkout, qa_dir / 'agent', deadline, lock_fd)
+                raw = _invoke_qa_agent(
+                    factory, profile, prompt, checkout, qa_dir / 'agent', deadline, lock_fd, project=project
+                )
                 if not isinstance(raw, dict) or not isinstance(raw.get('summary'), str):
                     raise FactoryError('rapport qa-auditor invalide')
                 agent_summary = raw['summary'].strip()
