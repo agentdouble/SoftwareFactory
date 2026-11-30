@@ -246,6 +246,8 @@ class Factory:
             publish_pending(self.store, job)
             data = self.store.job(job)
             resume = can_resume_timeout(data)
+            if data['state'] == 'cancelled':
+                return self.status(job)
             if not resume and data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
                 verify_pull_requests(self.store, data, lock_fd)
                 return self.status(job)

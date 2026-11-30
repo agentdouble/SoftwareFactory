@@ -10,7 +10,7 @@ STATES = {'working': 'actif', 'done': 'terminé', 'error': 'échec', 'stopped': 
           'queued': 'en file', 'running': 'en cours', 'retry': 'nouvel essai', 'failed': 'échec',
           'verified': 'vérifiée', 'clarify': 'question en attente', 'approved': 'approuvée',
           'pr_opened': 'PR ouverte', 'merged': 'fusionnée', 'interrupted': 'interrompue',
-          'design_resume': 'reprise design', 'verify_resume': 'reprise vérification'}
+          'cancelled': 'annulée', 'design_resume': 'reprise design', 'verify_resume': 'reprise vérification'}
 ROLES = {'worker': 'Worker', 'coordinator': 'Coordinateur', 'reviewer': 'Vérificateur', 'diagnostician': 'Diagnostic',
          'revision-router': 'Révision', 'design-reviewer': 'Revue design', 'bug-hunter': 'Chasseur de bugs',
          'qa-auditor': 'Audit QA'}

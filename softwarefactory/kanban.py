@@ -193,6 +193,11 @@ def _save_link(store, job_id, ticket_id, origin):
         )
 
 
+def _delete_link(store, job_id):
+    with store.connection() as db:
+        db.execute('DELETE FROM kanban_links WHERE job=?', (job_id,))
+
+
 def _error_record(store, ticket_id):
     with store.connection() as db:
         row = db.execute(
@@ -424,6 +429,9 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         status = 'in_progress'
         needs_attention = True
         error = _clean_text(job_data.get('feedback'), limit=360) or 'Demande en échec'
+    elif state == 'cancelled':
+        status = 'todo'
+        progress = 'Annulée'
     else:
         status = 'in_progress'
         progress = state
@@ -457,7 +465,7 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         'branch': branch,
         'needs_attention': needs_attention,
         'error': error,
-        'terminal_or_review': state in ('verified', 'approved', 'pr_opened', 'merged', 'failed', 'clarify'),
+        'terminal_or_review': state in ('verified', 'approved', 'pr_opened', 'merged', 'failed', 'clarify', 'cancelled'),
     }
 
 
@@ -1173,6 +1181,82 @@ def _sync_ticket_pause_state(factory, doc):
     _set_setting(store, KEY_PAUSE_JOBS_SNAPSHOT, json.dumps(updated_sf_paused, ensure_ascii=False))
 
 
+def _retarget_mismatched_tickets(factory, tickets):
+    store = factory.store
+    retargeted = []
+    for ticket in tickets:
+        if not isinstance(ticket, dict):
+            continue
+        if str(ticket.get('status') or '') == 'done':
+            continue
+        job_id = str(ticket.get('job_id') or '').strip()
+        raw_project_path = str(ticket.get('project_path') or '').strip()
+        if not job_id or not raw_project_path:
+            continue
+        try:
+            job_data = store.job(job_id)
+        except FactoryError:
+            continue
+        if job_data['state'] in ('merged', 'cancelled'):
+            continue
+        job_repo_raw = str((job_data.get('profile') or {}).get('repo') or '').strip()
+        if not job_repo_raw:
+            continue
+        try:
+            ticket_repo = _resolve_git_repo(raw_project_path)
+            job_repo = Path(job_repo_raw).expanduser().resolve()
+        except (FactoryError, OSError, ValueError):
+            continue
+        if ticket_repo == job_repo:
+            continue
+
+        pr_numbers = _ticket_pr_numbers(store, ticket)
+        pause.stop_active(
+            store,
+            job_id=job_id,
+            reason='Projet modifié depuis le Kanban.',
+            target_pr_numbers=pr_numbers,
+        )
+        pause.unpause_job(factory, job_id, dispatch=False, sync_kanban=False)
+        old_source = str(job_data.get('source') or '')
+        archived_source = (
+            f'retargeted:{old_source}:{job_id[:8]}'
+            if not old_source.startswith('retargeted:')
+            else old_source
+        )
+        detail = f'Projet modifié depuis le Kanban ({job_repo.name} -> {ticket_repo.name}).'
+        feedback = f'Déplacée vers {ticket_repo.name} depuis le Kanban.'
+        try:
+            with store.claim(job_id):
+                store.record(job_id, 'cancelled', detail, state='cancelled', feedback=feedback)
+        except Exception:
+            try:
+                store.record(job_id, 'cancelled', detail, state='cancelled', feedback=feedback)
+            except Exception:
+                pass
+        with store.connection() as db:
+            db.execute('UPDATE jobs SET source=? WHERE id=?', (archived_source, job_id))
+            db.execute('UPDATE signals SET source=? WHERE job=?', (archived_source, job_id))
+        _delete_link(store, job_id)
+
+        ticket.pop('job_id', None)
+        ticket.pop('branch', None)
+        ticket.pop('pr_url', None)
+        ticket.pop('pr_urls', None)
+        ticket.pop('needs_attention', None)
+        ticket.pop('error', None)
+        ticket.pop('review_feedback', None)
+        if ticket.get('status') in ('in_progress', 'review', 'merge'):
+            ticket['status'] = 'todo'
+        if ticket.get('paused'):
+            ticket['progress'] = 'En pause'
+        else:
+            ticket.pop('progress', None)
+        ticket['updated_at'] = _utc_now()
+        retargeted.append({'ticket_id': ticket.get('id'), 'old_job_id': job_id, 'new_repo': str(ticket_repo)})
+    return retargeted
+
+
 def sync_board(
     factory,
     *,
@@ -1219,9 +1303,10 @@ def sync_board(
         try:
             doc = read_board(path)
             before = _serialize_board(doc)
-            _sync_pause_state(factory, doc)
-            _sync_ticket_pause_state(factory, doc)
             tickets = doc['tickets']
+            _sync_pause_state(factory, doc)
+            _retarget_mismatched_tickets(factory, tickets)
+            _sync_ticket_pause_state(factory, doc)
 
             # Step A: Ingest new tickets linked to a project
             for ticket in tickets:

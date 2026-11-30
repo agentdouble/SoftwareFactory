@@ -588,6 +588,60 @@ class KanbanBridgeTest(unittest.TestCase):
         self.assertEqual('Garder aussi la compatibilité mobile', factory.store.job(j1)['feedback'])
         self.assertNotIn('review_feedback', self._read_tickets()[0])
 
+    def test_retargeting_ticket_project_cancels_wrong_job_and_submits_on_new_project(self):
+        from softwarefactory import unblocker
+
+        factory = self.factory
+        kanban.configure(factory.store, self.board)
+
+        # Create a second git repository for ProjetB
+        repo_b = _init_repo(self.root / 'repos' / 'ProjetB', filename='README.md', content='# ProjetB\n')
+
+        # Initially ticket is submitted on self.repo (wrong project)
+        ticket = self._make_ticket('Confirmer avant suppression de formation', project_path=self.repo)
+        self._write_tickets([ticket])
+        launched1 = []
+        first = kanban.sync_board(factory, launcher=launched1.append)
+        old_job = first['submitted'][0]['job_id']
+        factory.store.record(old_job, 'question', 'Fichier introuvable dans ce dépôt', state='clarify')
+
+        # User fixes the project on the Kanban card to ProjetB
+        tickets = self._read_tickets()
+        tickets[0]['project_name'] = 'ProjetB'
+        tickets[0]['project_path'] = str(repo_b)
+        tickets[0]['replies'] = [{'author': 'user', 'text': 'Page /formations'}]
+        self._write_tickets(tickets)
+
+        launched2 = []
+        second = kanban.sync_board(factory, launcher=launched2.append)
+        self.assertEqual(len(second['submitted']), 1)
+        new_job = second['submitted'][0]['job_id']
+        self.assertNotEqual(new_job, old_job)
+        self.assertEqual(second['submitted'][0]['project'], 'ProjetB')
+        self.assertEqual(launched2, [new_job])
+
+        # Old job is cancelled, excluded from unblocker, and ticket now points to new_job on ProjetB
+        self.assertEqual(factory.store.job(old_job)['state'], 'cancelled')
+        self.assertEqual(factory.store.job(new_job)['project'], 'ProjetB')
+        self.assertEqual(Path(factory.store.job(new_job)['profile']['repo']).resolve(), repo_b.resolve())
+        self.assertIn('Page /formations', factory.store.job(new_job)['request'])
+        self.assertNotIn(old_job, [c['job_id'] for c in unblocker.blocked_candidates(factory.store)])
+
+        after = self._read_tickets()[0]
+        self.assertEqual(after['job_id'], new_job)
+        self.assertEqual(after['project_name'], 'ProjetB')
+
+        # Moving the card back to self.repo later does not collide on UNIQUE(project, source)
+        after['project_name'] = self.repo.name
+        after['project_path'] = str(self.repo)
+        self._write_tickets([after])
+        launched3 = []
+        third = kanban.sync_board(factory, launcher=launched3.append)
+        self.assertEqual(len(third['submitted']), 1)
+        third_job = third['submitted'][0]['job_id']
+        self.assertNotIn(third_job, (old_job, new_job))
+        self.assertEqual(factory.store.job(new_job)['state'], 'cancelled')
+
 
 if __name__ == '__main__':
     unittest.main()
