@@ -1,8 +1,11 @@
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from PIL import Image
 
 from softwarefactory import Factory, web_health
 from softwarefactory.design.policy import configure
@@ -27,7 +30,10 @@ class WebHealthTest(unittest.TestCase):
         for name, content in html_files.items():
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content)
         git(self.repo, 'add', '.')
         git(self.repo, 'commit', '-m', 'change')
         sha = git(self.repo, 'rev-parse', 'HEAD')
@@ -75,6 +81,34 @@ class WebHealthTest(unittest.TestCase):
         self.assertIn('image cassée', joined)
         self.assertIn('débordement horizontal', joined)
         self.assertIn('390 px', joined)
+
+    def test_below_the_fold_lazy_images_load_valid_and_catch_broken(self):
+        buf = io.BytesIO()
+        Image.new('RGB', (80, 80), (34, 139, 34)).save(buf, format='PNG')
+        valid_png = buf.getvalue()
+        valid_report = self._run_health({
+            'avatars/scene.png': valid_png,
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.spacer{height:3200px}</style>'
+                '<main><h1>Accueil</h1><div class="spacer"></div>'
+                '<img src="/avatars/scene.png" alt="scène" width="80" height="80" loading="lazy"></main>'
+            ),
+        })
+        self.assertEqual('passed', valid_report['state'], valid_report['errors'])
+        self.assertEqual([], valid_report['errors'])
+
+        broken_report = self._run_health({
+            'index.html': (
+                '<!doctype html><style>body{margin:0}.spacer{height:3200px}</style>'
+                '<main><h1>Accueil</h1><div class="spacer"></div>'
+                '<img src="/avatars/missing-lazy.png" alt="manquant" width="80" height="80" loading="lazy"></main>'
+            ),
+        })
+        self.assertEqual('failed', broken_report['state'])
+        joined = '\n'.join(broken_report['errors'])
+        self.assertIn('image cassée', joined)
+        self.assertIn('/avatars/missing-lazy.png', joined)
+        self.assertIn('HTTP 404', joined)
 
     def test_catches_failed_app_origin_request_cleanly(self):
         report = self._run_health({

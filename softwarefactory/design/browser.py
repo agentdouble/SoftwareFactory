@@ -57,6 +57,63 @@ RUNTIME_HEALTH_SCRIPT = """() => {
   );
   return {viewportWidth, scrollWidth, overflowPx, overflowing, brokenImages, hasContent};
 }"""
+SETTLE_IMAGES_SCRIPT = """async () => {
+  const pending = [];
+  for (const img of document.querySelectorAll('img')) {
+    if (!img.checkVisibility({opacityProperty: true, visibilityProperty: true})) continue;
+    const picture = img.closest('picture');
+    const hasPictureSource = Boolean(
+      picture &&
+      [...picture.querySelectorAll('source[srcset]')].some(s => (s.getAttribute('srcset') || '').trim())
+    );
+    const hasSource = Boolean(
+      (img.getAttribute('src') || '').trim() ||
+      (img.getAttribute('srcset') || '').trim() ||
+      img.currentSrc ||
+      hasPictureSource
+    );
+    if (!hasSource) continue;
+    if (!img.complete) {
+      pending.push(new Promise(resolve => {
+        let settled = false;
+        const cleanup = () => {
+          img.removeEventListener('load', onLoad);
+          img.removeEventListener('error', finish);
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onLoad = () => {
+          if (settled) return;
+          cleanup();
+          if (img.naturalWidth > 0 && typeof img.decode === 'function') {
+            img.decode().catch(() => {}).finally(finish);
+          } else {
+            finish();
+          }
+        };
+        img.addEventListener('load', onLoad, {once: true});
+        img.addEventListener('error', finish, {once: true});
+        if (img.loading === 'lazy' || (img.getAttribute('loading') || '').toLowerCase() === 'lazy') {
+          img.loading = 'eager';
+        }
+        if (img.complete) {
+          onLoad();
+        }
+      }));
+    } else if (img.naturalWidth > 0 && typeof img.decode === 'function') {
+      pending.push(img.decode().catch(() => {}));
+    }
+  }
+  if (!pending.length) return;
+  await Promise.race([
+    Promise.all(pending),
+    new Promise(resolve => setTimeout(resolve, 5000)),
+  ]);
+}"""
 EXPLORE_TARGETS_SCRIPT = """() => {
   const links = [];
   const seenHref = new Set();
@@ -186,6 +243,8 @@ def rendered(page, view):
 
 def _settle(page):
     page.wait_for_function("document.fonts.status === 'loaded'")
+    page.evaluate('new Promise(ok => requestAnimationFrame(ok))')
+    page.evaluate(SETTLE_IMAGES_SCRIPT)
     page.evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
 
 
