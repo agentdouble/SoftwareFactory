@@ -9,7 +9,13 @@ from tempfile import NamedTemporaryFile
 import time
 
 from .process import execute, git
-from .sandbox_env import normalize_command, prepared_sandbox
+from .sandbox_env import (
+    cleanup_node_modules,
+    command_uses_node,
+    ensure_node_modules,
+    normalize_command,
+    prepared_sandbox,
+)
 from .storage import FactoryError
 
 DEFAULT_CHECK_TIMEOUT = 600
@@ -130,23 +136,36 @@ def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_t
     normalized = normalize_command(check)
     effective_deadline = _effective_check_deadline(deadline, timeout=check_timeout)
     with prepared_sandbox(checkout, repo=repo) as env:
-        sandbox_exec = _sandbox_exec_path()
-        if sandbox_exec:
-            command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
-            execute(command, checkout, log, effective_deadline, lock_fd, env=env)
-            return
-        if shutil.which('codex'):
-            command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
-            execute(command, checkout, log, effective_deadline, lock_fd, env=env)
-            return
-        if not shutil.which('srt'):
-            raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
-        policy = dict(network=dict(allowedDomains=[], deniedDomains=[], allowLocalBinding=True),
-                      filesystem=dict(denyRead=[], allowWrite=[str(Path(checkout).resolve())], denyWrite=['.git']))
-        with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
-            json.dump(policy, settings)
-            settings.flush()
-            execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, effective_deadline, lock_fd, env=env)
+        extra_modules = []
+        try:
+            if command_uses_node(normalized):
+                extra_modules = ensure_node_modules(
+                    checkout,
+                    repo=repo,
+                    command=normalized,
+                    deadline=effective_deadline,
+                    lock_fd=lock_fd,
+                )
+            sandbox_exec = _sandbox_exec_path()
+            if sandbox_exec:
+                command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
+                execute(command, checkout, log, effective_deadline, lock_fd, env=env)
+                return
+            if shutil.which('codex'):
+                command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
+                execute(command, checkout, log, effective_deadline, lock_fd, env=env)
+                return
+            if not shutil.which('srt'):
+                raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
+            policy = dict(network=dict(allowedDomains=[], deniedDomains=[], allowLocalBinding=True),
+                          filesystem=dict(denyRead=[], allowWrite=[str(Path(checkout).resolve())], denyWrite=['.git']))
+            with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
+                json.dump(policy, settings)
+                settings.flush()
+                execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, effective_deadline, lock_fd, env=env)
+        finally:
+            for dest in extra_modules:
+                cleanup_node_modules(dest)
 
 
 def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd, *, repo=None):

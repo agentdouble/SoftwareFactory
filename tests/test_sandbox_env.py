@@ -8,10 +8,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory
-from softwarefactory.checks import DEFAULT_CHECK_TIMEOUT, _effective_check_deadline, _sbpl_quote, _seatbelt_profile, sandbox_check
+from softwarefactory.checks import (
+    DEFAULT_CHECK_TIMEOUT,
+    _effective_check_deadline,
+    _sbpl_quote,
+    _seatbelt_profile,
+    run_checks,
+    sandbox_check,
+)
 from softwarefactory.process import execute, git
 from softwarefactory.storage import FactoryError
-from softwarefactory.sandbox_env import base_env, local_node_modules, normalize_command, prepared_sandbox
+from softwarefactory.sandbox_env import (
+    base_env,
+    command_uses_node,
+    local_node_modules,
+    normalize_command,
+    prepared_sandbox,
+)
 
 
 class SandboxEnvTest(unittest.TestCase):
@@ -525,6 +538,228 @@ class SandboxEnvTest(unittest.TestCase):
             time.sleep(0.05)
         with self.assertRaises(ProcessLookupError):
             os.kill(stray_pid, 0)
+
+    def test_prepared_sandbox_sets_writable_npm_config_logs_dir_inside_scratch(self):
+        with prepared_sandbox(self.repo) as sandbox_env:
+            npm_logs = Path(sandbox_env['npm_config_logs_dir'])
+            self.assertTrue(npm_logs.is_dir())
+            self.assertTrue(npm_logs.resolve().is_relative_to(self.repo.resolve()))
+            self.assertTrue(any(part.startswith('.sfactory-sandbox-') for part in npm_logs.parts))
+            (npm_logs / 'probe-debug.log').write_text('ok')
+            self.assertTrue((npm_logs / 'probe-debug.log').is_file())
+        self.assertFalse(npm_logs.exists())
+        self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
+
+    def test_local_node_modules_reuses_matching_sibling_worker_worktree(self):
+        (self.repo / 'frontend').mkdir()
+        lock_v1 = json.dumps({'name': 'demo', 'lockfileVersion': 3, 'packages': {'': {'version': '1.0.0'}}}) + '\n'
+        lock_v2 = json.dumps({'name': 'demo', 'lockfileVersion': 3, 'packages': {'': {'version': '2.0.0'}}}) + '\n'
+        (self.repo / 'frontend' / 'package.json').write_text(json.dumps({'name': 'demo'}))
+        (self.repo / 'frontend' / 'package-lock.json').write_text(lock_v1)
+        (self.repo / '.gitignore').write_text('frontend/node_modules/\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+        stale = self.repo / 'frontend' / 'node_modules' / 'old-pkg'
+        stale.mkdir(parents=True)
+        (stale / 'index.js').write_text('module.exports = "old";\n')
+
+        attempt = self.root / 'attempt-1'
+        attempt.mkdir()
+        verify = attempt / 'verify'
+        git(self.repo, 'worktree', 'add', '--detach', verify, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', verify))
+        (verify / 'frontend' / 'package-lock.json').write_text(lock_v2)
+
+        # No sibling tree-* yet -> mismatched repo node_modules is never returned
+        self.assertIsNone(local_node_modules(self.repo, verify, 'frontend', 'package-lock.json'))
+
+        sibling = attempt / 'tree-frontend-vitest'
+        (sibling / 'frontend' / 'node_modules' / 'vitest').mkdir(parents=True)
+        (sibling / 'frontend' / 'node_modules' / 'vitest' / 'index.js').write_text('module.exports = "vitest";\n')
+        (sibling / 'frontend' / 'node_modules' / '.vitest').mkdir(parents=True)
+        (sibling / 'frontend' / 'node_modules' / '.vitest' / 'cache.json').write_text('{}')
+        (sibling / 'frontend' / 'package-lock.json').write_text(lock_v2)
+
+        expected_modules = sibling.resolve() / 'frontend' / 'node_modules'
+        self.assertEqual(expected_modules, local_node_modules(self.repo, verify, 'frontend', 'package-lock.json'))
+
+        # Proof checkout nested under attempt/proofs/<stage>/<id>/checkout also finds sibling tree-*
+        proof_checkout = attempt / 'proofs' / 'candidate' / 'ui-proof' / 'checkout'
+        (proof_checkout / 'frontend').mkdir(parents=True)
+        (proof_checkout / 'frontend' / 'package-lock.json').write_text(lock_v2)
+        self.assertEqual(expected_modules, local_node_modules(self.repo, proof_checkout, 'frontend', 'package-lock.json'))
+
+        with prepared_sandbox(verify, repo=self.repo):
+            self.assertTrue((verify / 'frontend' / 'node_modules' / 'vitest' / 'index.js').is_file())
+            self.assertFalse((verify / 'frontend' / 'node_modules' / 'old-pkg').exists())
+            self.assertFalse((verify / 'frontend' / 'node_modules' / '.vitest').exists())
+        self.assertFalse((verify / 'frontend' / 'node_modules').exists())
+        self.assertFalse((verify / 'frontend' / 'node_modules').is_symlink())
+
+    def test_command_uses_node_recognizes_node_toolchains_and_skips_direct_installs(self):
+        for cmd in (
+            ['npm', '--prefix', 'frontend', 'run', 'build'],
+            ['npm', '--prefix', 'frontend', 'test'],
+            ['npx', 'vitest', 'run'],
+            ['pnpm', '--dir', 'web', 'build'],
+            ['yarn', '--cwd', 'frontend', 'test'],
+            ['bun', 'test'],
+            ['node', '--test', 'sandbox/tests/check-module.test.mjs'],
+            ['vitest', 'run'],
+            ['jest'],
+            ['vite', 'build'],
+            ['tsc', '-b'],
+            ['make', 'test'],
+            ['env', 'CI=1', 'npm', 'run', 'build'],
+            ['sh', '-c', 'cd frontend && npm test'],
+        ):
+            self.assertTrue(command_uses_node(cmd), f'expected Node toolchain match for {cmd!r}')
+
+        for cmd in (
+            [],
+            ['go', 'test', './...'],
+            ['python3', '-m', 'unittest'],
+            ['pytest'],
+            ['swift', 'test'],
+            ['npm', '--prefix', 'frontend', 'ci', '--offline'],
+            ['pnpm', '--dir', 'web', 'install', '--frozen-lockfile'],
+            ['yarn', 'install', '--frozen-lockfile'],
+            ['bun', 'install', '--frozen-lockfile'],
+            ['sh', '-c', 'pytest -q'],
+        ):
+            self.assertFalse(command_uses_node(cmd), f'unexpected Node toolchain match for {cmd!r}')
+
+    def test_sandbox_check_lockfile_install_fallback_caches_materializes_and_cleans_up(self):
+        (self.repo / 'frontend' / 'src').mkdir(parents=True)
+        lock_v1 = json.dumps({'name': 'demo', 'lockfileVersion': 3, 'packages': {'': {'version': '1.0.0'}}}) + '\n'
+        lock_v2 = json.dumps({'name': 'demo', 'lockfileVersion': 3, 'packages': {'': {'version': '2.0.0'}}}) + '\n'
+        lock_v3 = json.dumps({'name': 'demo', 'lockfileVersion': 3, 'packages': {'': {'version': '3.0.0'}}}) + '\n'
+        (self.repo / 'frontend' / 'package.json').write_text(json.dumps({'name': 'demo', 'scripts': {'build': 'tsc -b'}}))
+        (self.repo / 'frontend' / 'package-lock.json').write_text(lock_v1)
+        (self.repo / 'frontend' / 'src' / 'candidate-only.ts').write_text('export const secret = 1;\n')
+        (self.repo / '.gitignore').write_text('frontend/node_modules/\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+        # Source repo has stale node_modules for lock_v1
+        stale = self.repo / 'frontend' / 'node_modules' / 'old-pkg'
+        stale.mkdir(parents=True)
+        (stale / 'index.js').write_text('module.exports = "stale";\n')
+
+        attempt = self.root / 'attempt-1'
+        attempt.mkdir()
+        checkout = attempt / 'verify'
+        git(self.repo, 'worktree', 'add', '--detach', checkout, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', checkout))
+        (checkout / 'frontend' / 'package-lock.json').write_text(lock_v2)
+        git(checkout, 'add', 'frontend/package-lock.json')
+        git(checkout, 'commit', '-m', 'update lockfile')
+        candidate_sha = git(checkout, 'rev-parse', 'HEAD')
+
+        install_calls = []
+
+        def fake_installer(cmd, cwd, logfile, deadline, lock_fd, env=None):
+            staging = Path(cwd)
+            entries = sorted(p.name for p in staging.iterdir())
+            install_calls.append({'cmd': list(cmd), 'entries': entries, 'env': dict(env or {})})
+            # Isolated staging directory must contain only package.json and lockfile
+            self.assertEqual(['package-lock.json', 'package.json'], entries)
+            if '--offline' in cmd:
+                raise FactoryError('npm a quitté avec le code 1: ENOTCACHED')
+            if (staging / 'package-lock.json').read_text() == lock_v3:
+                raise FactoryError('npm a quitté avec le code 1: invalid lockfile')
+            bin_dir = staging / 'node_modules' / '.bin'
+            bin_dir.mkdir(parents=True)
+            (bin_dir / 'tsc').write_text('#!/bin/sh\nexit 0\n')
+            vitest_dir = staging / 'node_modules' / 'vitest'
+            vitest_dir.mkdir(parents=True)
+            (vitest_dir / 'index.js').write_text('module.exports = "vitest-v2";\n')
+
+        check_observations = []
+
+        def fake_check_execute(cmd, cwd, logfile, deadline, lock_fd, env=None):
+            root = Path(cwd)
+            npm_logs = Path(env['npm_config_logs_dir'])
+            self.assertTrue(npm_logs.is_dir())
+            self.assertTrue(npm_logs.resolve().is_relative_to(root.resolve()))
+            check_observations.append({
+                'cmd': list(cmd),
+                'has_tsc': (root / 'frontend' / 'node_modules' / '.bin' / 'tsc').is_file(),
+                'has_vitest': (root / 'frontend' / 'node_modules' / 'vitest' / 'index.js').is_file(),
+                'has_stale': (root / 'frontend' / 'node_modules' / 'old-pkg').exists(),
+                'has_node_modules': (root / 'frontend' / 'node_modules').exists(),
+            })
+            Path(logfile).write_text('PASS\n')
+
+        class DummyStore:
+            def __init__(self):
+                self.events = []
+
+            def record(self, job, kind, detail):
+                self.events.append((job, kind, detail))
+
+        store = DummyStore()
+        with (self.root / 'lock').open('a') as lock:
+            with patch('softwarefactory.sandbox_env.execute', side_effect=fake_installer), \
+                    patch('softwarefactory.checks.execute', side_effect=fake_check_execute), \
+                    patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'):
+                reports = run_checks(
+                    store,
+                    'job-1',
+                    candidate_sha,
+                    [
+                        ['npm', '--prefix', 'frontend', 'run', 'build'],
+                        ['npm', '--prefix', 'frontend', 'test'],
+                    ],
+                    checkout,
+                    attempt,
+                    None,
+                    lock.fileno(),
+                    repo=str(self.repo),
+                )
+
+        self.assertEqual(2, len(reports))
+        # First check tried offline then fell back to online; second check reused cached node_modules
+        self.assertEqual(
+            [
+                ['npm', 'ci', '--offline', '--no-audit', '--no-fund', '--ignore-scripts'],
+                ['npm', 'ci', '--no-audit', '--no-fund', '--ignore-scripts'],
+            ],
+            [call['cmd'] for call in install_calls],
+        )
+        self.assertEqual(2, len(check_observations))
+        for obs in check_observations:
+            self.assertTrue(obs['has_tsc'])
+            self.assertTrue(obs['has_vitest'])
+            self.assertFalse(obs['has_stale'])
+        # Materialized node_modules and scratch must be cleaned up after exit
+        self.assertFalse((checkout / 'frontend' / 'node_modules').exists())
+        self.assertFalse((checkout / 'frontend' / 'node_modules').is_symlink())
+        self.assertEqual([], list(checkout.glob('.sfactory-sandbox-*')))
+        self.assertEqual('', git(checkout, 'diff', '--name-only', 'HEAD'))
+        self.assertEqual('', git(checkout, 'status', '--porcelain'))
+        self.assertTrue((attempt / '.sfactory-node-cache').is_dir())
+
+        # When both offline and online install fail (e.g. invalid lockfile), leave node_modules absent
+        (checkout / 'frontend' / 'package-lock.json').write_text(lock_v3)
+        check_observations.clear()
+        with (self.root / 'lock').open('a') as lock:
+            with patch('softwarefactory.sandbox_env.execute', side_effect=fake_installer), \
+                    patch('softwarefactory.checks.execute', side_effect=fake_check_execute), \
+                    patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'):
+                sandbox_check(
+                    checkout,
+                    ['npm', '--prefix', 'frontend', 'run', 'build'],
+                    attempt / 'check-invalid.log',
+                    None,
+                    lock.fileno(),
+                    repo=str(self.repo),
+                )
+        self.assertEqual(1, len(check_observations))
+        self.assertFalse(check_observations[0]['has_node_modules'])
+        self.assertFalse(check_observations[0]['has_stale'])
+        self.assertFalse((checkout / 'frontend' / 'node_modules').exists())
 
 
 if __name__ == '__main__':

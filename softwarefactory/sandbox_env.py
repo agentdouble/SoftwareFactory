@@ -1,15 +1,28 @@
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
+import time
 
-from .process import git
+from .process import execute, git
 from .storage import FactoryError
 
 
 NODE_DIRS = ('', 'frontend', 'web', 'client', 'app')
-NODE_MODULES_CACHE_DIRS = frozenset({'.vite', '.vite-temp', '.cache', '.tmp'})
+NODE_MODULES_CACHE_DIRS = frozenset({'.vite', '.vite-temp', '.vitest', '.cache', '.tmp'})
+NODE_TOOLS = frozenset({
+    'npm', 'npx', 'pnpm', 'yarn', 'bun', 'node',
+    'vitest', 'jest', 'vite', 'tsc', 'make',
+})
+_SHELL_EXECUTABLES = frozenset({'sh', 'bash', 'zsh', 'dash'})
+_INSTALL_SUBCOMMANDS = frozenset({'ci', 'install', 'i'})
+_PM_VALUE_FLAGS = frozenset({'--prefix', '--dir', '--cwd', '-C', '--config', '--loglevel', '--registry'})
+_NODE_TOOL_RE = re.compile(
+    r'(?:^|[\s/;&|(`"\'])(?:npm|npx|pnpm|yarn|bun|node|vitest|jest|vite|tsc|make)(?=$|[\s;&|)`"\'])'
+)
 LOCKFILES = (
     ('package-lock.json', 'npm'),
     ('npm-shrinkwrap.json', 'npm'),
@@ -20,19 +33,51 @@ LOCKFILES = (
 )
 
 
+def _sibling_worktrees(checkout_root):
+    search_parents = [checkout_root.parent]
+    if len(checkout_root.parents) >= 4 and checkout_root.parents[2].name == 'proofs':
+        search_parents.append(checkout_root.parents[3])
+    siblings = []
+    seen = {checkout_root}
+    for parent in search_parents:
+        try:
+            if not parent.is_dir():
+                continue
+            entries = sorted(parent.glob('tree-*'))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                siblings.append(resolved)
+    return siblings
+
+
 def local_node_modules(repo, checkout, install_dir, lockfile):
-    if not repo or not lockfile:
+    if not lockfile or not checkout:
         return None
-    repo_path = Path(repo).resolve()
-    candidates = [repo_path]
-    try:
-        common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
-        common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
-        if common.name == '.git' and common.parent not in candidates:
-            candidates.append(common.parent)
-    except FactoryError:
-        pass
-    target_lock = (checkout / install_dir / lockfile) if install_dir else (checkout / lockfile)
+    checkout_root = Path(checkout).resolve()
+    candidates = []
+    if repo:
+        repo_path = Path(repo).resolve()
+        candidates.append(repo_path)
+        try:
+            common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
+            common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
+            if common.name == '.git' and common.parent not in candidates:
+                candidates.append(common.parent)
+        except FactoryError:
+            pass
+    for sibling in _sibling_worktrees(checkout_root):
+        if sibling not in candidates:
+            candidates.append(sibling)
+    target_lock = (checkout_root / install_dir / lockfile) if install_dir else (checkout_root / lockfile)
     try:
         expected = target_lock.read_bytes()
     except OSError:
@@ -74,8 +119,6 @@ def cleanup_node_modules(dest):
 
 
 def _hydrate_node_modules(checkout, repo):
-    if not repo:
-        return []
     root = Path(checkout).resolve()
     hydrated = []
     seen = set()
@@ -96,6 +139,236 @@ def _hydrate_node_modules(checkout, repo):
                 hydrated.append(dest)
                 seen.add(dest)
                 break
+    return hydrated
+
+
+def _first_pm_subcommand(args):
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == '--':
+            return None
+        if token in _PM_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith('-'):
+            idx += 1
+            continue
+        return token
+    return None
+
+
+def command_uses_node(command):
+    if not command:
+        return False
+    args = [str(arg) for arg in command]
+    idx = 0
+    while idx < len(args) and Path(args[idx]).name.lower() == 'env':
+        idx += 1
+        while idx < len(args):
+            token = args[idx]
+            if token == '--':
+                idx += 1
+                break
+            if token in ('-u', '-C', '-S'):
+                idx += 2
+                continue
+            if token.startswith('-') or '=' in token:
+                idx += 1
+                continue
+            break
+    if idx >= len(args):
+        return False
+    exe = Path(args[idx]).name.lower()
+    if exe in NODE_TOOLS:
+        if exe in ('npm', 'pnpm', 'yarn', 'bun'):
+            sub = _first_pm_subcommand(args[idx + 1:])
+            if sub in _INSTALL_SUBCOMMANDS:
+                return False
+        return True
+    if exe in _SHELL_EXECUTABLES:
+        rest = args[idx + 1:]
+        for pos, token in enumerate(rest):
+            if token.startswith('-') and not token.startswith('--') and 'c' in token[1:]:
+                if pos + 1 < len(rest):
+                    return bool(_NODE_TOOL_RE.search(rest[pos + 1]))
+                break
+    return False
+
+
+def _install_commands(manager):
+    if manager == 'npm':
+        return (
+            ['npm', 'ci', '--offline', '--no-audit', '--no-fund', '--ignore-scripts'],
+            ['npm', 'ci', '--no-audit', '--no-fund', '--ignore-scripts'],
+        )
+    if manager == 'pnpm':
+        return (
+            ['pnpm', 'install', '--frozen-lockfile', '--offline', '--ignore-scripts'],
+            ['pnpm', 'install', '--frozen-lockfile', '--ignore-scripts'],
+        )
+    if manager == 'yarn':
+        return (
+            ['yarn', 'install', '--frozen-lockfile', '--offline', '--ignore-scripts'],
+            ['yarn', 'install', '--frozen-lockfile', '--ignore-scripts'],
+        )
+    if manager == 'bun':
+        return (
+            ['bun', 'install', '--frozen-lockfile', '--offline', '--ignore-scripts'],
+            ['bun', 'install', '--frozen-lockfile', '--ignore-scripts'],
+        )
+    return ()
+
+
+def _lockfile_cache_key(manager, lockfile, lock_bytes):
+    digest = hashlib.sha256()
+    digest.update(manager.encode('utf-8'))
+    digest.update(b'\0')
+    digest.update(lockfile.encode('utf-8'))
+    digest.update(b'\0')
+    digest.update(lock_bytes)
+    return f'{manager}-{digest.hexdigest()[:24]}'
+
+
+def _node_cache_root(checkout, *, repo=None):
+    checkout_root = Path(checkout).resolve()
+    if len(checkout_root.parents) >= 4 and checkout_root.parents[2].name == 'proofs':
+        preferred = checkout_root.parents[3] / '.sfactory-node-cache'
+    elif repo is not None and checkout_root == Path(repo).resolve():
+        preferred = Path(tempfile.gettempdir()) / 'sfactory-node-cache'
+    else:
+        preferred = checkout_root.parent / '.sfactory-node-cache'
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        return preferred
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / 'sfactory-node-cache'
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+@contextmanager
+def _lock_fd_context(lock_fd):
+    if lock_fd is not None:
+        yield lock_fd
+        return
+    with open(os.devnull, 'rb') as handle:
+        yield handle.fileno()
+
+
+def install_lockfile_node_modules(app_dir, lockfile, manager, *, cache_root, deadline=None, lock_fd=None):
+    app_path = Path(app_dir).resolve()
+    pkg_path = app_path / 'package.json'
+    lock_path = app_path / lockfile
+    if not pkg_path.is_file() or pkg_path.is_symlink() or not lock_path.is_file() or lock_path.is_symlink():
+        return None
+    commands = _install_commands(manager)
+    if not commands:
+        return None
+    try:
+        lock_bytes = lock_path.read_bytes()
+    except OSError:
+        return None
+    cache_dir = Path(cache_root).resolve()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    key = _lockfile_cache_key(manager, lockfile, lock_bytes)
+    cached_entry = cache_dir / key
+    cached_modules = cached_entry / 'node_modules'
+    if cached_modules.is_dir():
+        return cached_modules
+
+    staging = None
+    meta_dir = None
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=f'.staging-{key}-', dir=cache_dir))
+        meta_dir = Path(tempfile.mkdtemp(prefix=f'.meta-{key}-', dir=cache_dir))
+        shutil.copy2(pkg_path, staging / 'package.json')
+        shutil.copy2(lock_path, staging / lockfile)
+        logs_dir = meta_dir / 'npm-logs'
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        install_env = base_env()
+        install_env['npm_config_logs_dir'] = str(logs_dir)
+        install_env['npm_config_update_notifier'] = 'false'
+        install_log = meta_dir / 'install.log'
+
+        installed = False
+        with _lock_fd_context(lock_fd) as active_fd:
+            for cmd in commands:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                try:
+                    execute(cmd, staging, install_log, deadline, active_fd, env=install_env)
+                    if (staging / 'node_modules').is_dir():
+                        installed = True
+                        break
+                except (FactoryError, OSError):
+                    cleanup_node_modules(staging / 'node_modules')
+                    continue
+        if not installed:
+            return None
+        try:
+            staging.rename(cached_entry)
+            staging = None
+        except OSError:
+            if not cached_modules.is_dir():
+                shutil.rmtree(cached_entry, ignore_errors=True)
+                staging.rename(cached_entry)
+                staging = None
+        return cached_modules if cached_modules.is_dir() else None
+    except OSError:
+        return None
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        if meta_dir is not None:
+            shutil.rmtree(meta_dir, ignore_errors=True)
+
+
+def ensure_node_modules(checkout, *, repo=None, command=None, deadline=None, lock_fd=None, cache_root=None):
+    if command is not None and not command_uses_node(command):
+        return []
+    root = Path(checkout).resolve()
+    if not root.is_dir():
+        return []
+    hydrated = []
+    seen = set()
+    resolved_cache = None
+    try:
+        for rel in NODE_DIRS:
+            app_dir = (root / rel).resolve() if rel else root
+            if not app_dir.is_relative_to(root) or not app_dir.is_dir():
+                continue
+            dest = app_dir / 'node_modules'
+            if dest in seen or dest.exists() or dest.is_symlink():
+                continue
+            for filename, manager in LOCKFILES:
+                lock_path = app_dir / filename
+                if not lock_path.is_file() or lock_path.is_symlink():
+                    continue
+                source = local_node_modules(repo, root, rel, filename)
+                if source is None:
+                    if resolved_cache is None:
+                        resolved_cache = Path(cache_root).resolve() if cache_root is not None else _node_cache_root(root, repo=repo)
+                    source = install_lockfile_node_modules(
+                        app_dir,
+                        filename,
+                        manager,
+                        cache_root=resolved_cache,
+                        deadline=deadline,
+                        lock_fd=lock_fd,
+                    )
+                if source is not None:
+                    materialize_node_modules(source, dest)
+                    hydrated.append(dest)
+                    seen.add(dest)
+                break
+    except Exception:
+        for dest in hydrated:
+            cleanup_node_modules(dest)
+        raise
     return hydrated
 
 
@@ -134,7 +407,8 @@ def prepared_sandbox(checkout, *, repo=None):
             xdg_cache = scratch / 'xdg-cache'
             go_cache = scratch / 'go-build'
             go_tmp = scratch / 'go-tmp'
-            for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp):
+            npm_logs = scratch / 'npm-logs'
+            for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp, npm_logs):
                 folder.mkdir(parents=True, exist_ok=True)
             env['CLANG_MODULE_CACHE_PATH'] = str(clang_cache)
             env['SWIFTPM_MODULECACHE_OVERRIDE'] = str(clang_cache)
@@ -143,6 +417,7 @@ def prepared_sandbox(checkout, *, repo=None):
             env['GOCACHE'] = str(go_cache)
             env['GOTMPDIR'] = str(go_tmp)
             env['GOTELEMETRY'] = 'off'
+            env['npm_config_logs_dir'] = str(npm_logs)
             linked = _hydrate_node_modules(root, repo)
         yield env
     finally:
@@ -162,7 +437,8 @@ def worker_cache_env():
         xdg_cache = scratch / 'xdg-cache'
         go_cache = scratch / 'go-build'
         go_tmp = scratch / 'go-tmp'
-        for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp):
+        npm_logs = scratch / 'npm-logs'
+        for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp, npm_logs):
             folder.mkdir(parents=True, exist_ok=True)
         yield {
             'PYTHONDONTWRITEBYTECODE': '1',
@@ -173,6 +449,7 @@ def worker_cache_env():
             'GOCACHE': str(go_cache),
             'GOTMPDIR': str(go_tmp),
             'GOTELEMETRY': 'off',
+            'npm_config_logs_dir': str(npm_logs),
         }
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
