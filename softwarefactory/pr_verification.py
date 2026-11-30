@@ -12,7 +12,7 @@ from .github_evidence import commit_status, publish_report
 from .process import git
 from .time_budget import deadline_for
 from .proofs import ProofFailure, run_proofs
-from .storage import FactoryError
+from .storage import FactoryError, pr_number_from_url
 from .task_prs import origin
 
 
@@ -67,18 +67,75 @@ def has_verifiable_plan(job):
     return profile.get('proof_version', 0) >= 2 and bool(profile.get('checks') or plan.get('checks'))
 
 
-def applicable_proofs(job, task):
+def _task_owners(job, task):
+    owners = set()
+    tasks = {
+        t['id']: t
+        for t in (job.get('plan') or {}).get('tasks') or []
+        if isinstance(t, dict) and t.get('id')
+    }
+    if task not in tasks:
+        return {task}
+    pending = [task]
+    while pending:
+        name = pending.pop()
+        if name not in owners:
+            owners.add(name)
+            pending.extend(tasks.get(name, {}).get('depends_on') or [])
+    return owners
+
+
+def _has_unmerged_sibling_tasks(store, job, bare, slug, base_sha, task):
+    if task is None:
+        return False
+    opened = [p for p in store.task_prs(job['id']) if p.get('state') == 'opened' and p.get('task')]
+    if len(opened) <= 1:
+        return False
+    owners = _task_owners(job, task)
+    siblings = [p for p in opened if p['task'] not in owners]
+    if not siblings:
+        return False
+    merged_urls = {
+        e['detail']
+        for e in store.events(job['id'])
+        if e['kind'] in ('merged', 'task_pr_merged') and e.get('detail')
+    }
+    merged_numbers = set()
+    if slug:
+        from . import merge_queue
+
+        merged_numbers = {
+            row['number'] for row in merge_queue.entries(store, slug) if row.get('state') == 'merged'
+        }
+    for sibling in siblings:
+        url = sibling.get('url') or ''
+        if url and url in merged_urls:
+            continue
+        num = pr_number_from_url(url)
+        if num is not None and num in merged_numbers:
+            continue
+        head = sibling.get('head') or ''
+        if head and base_sha and bare is not None and bare.exists():
+            proc = subprocess.run(
+                ['git', 'merge-base', '--is-ancestor', head, base_sha],
+                cwd=bare,
+                capture_output=True,
+            )
+            if proc.returncode == 0:
+                continue
+        return True
+    return False
+
+
+def applicable_proofs(job, task, *, include_global=True):
     proofs = (job.get('plan') or {}).get('proofs') or []
     if task is not None:
-        owners = {''}
-        pending = [task]
-        tasks = {t['id']: t for t in job['plan']['tasks']}
-        while pending:
-            name = pending.pop()
-            if name not in owners:
-                owners.add(name)
-                pending.extend(tasks[name]['depends_on'])
-        proofs = [p for p in proofs if p['owner'] in owners] or proofs
+        owners = _task_owners(job, task)
+        if include_global:
+            owners.add('')
+            proofs = [p for p in proofs if p['owner'] in owners] or proofs
+        else:
+            proofs = [p for p in proofs if p['owner'] in owners]
     return proofs
 
 
@@ -86,18 +143,25 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     key = job['id']
     repo = job['profile']['repo']
     revision = merge_revision(repo, bare, url, slug, pr)
+    include_global = not _has_unmerged_sibling_tasks(store, job, bare, slug, revision['base'], pr['name'])
+    proofs = applicable_proofs(job, pr['name'], include_global=include_global)
+    proof_ids = [p['id'] for p in proofs]
     previous = [json.loads(e['detail']) for e in store.events(key) if e['kind'] == 'pr_verification']
     if not force:
         for result in reversed(previous):
             if result['url'] == pr['url']:
-                if result.get('revision') == revision and result['state'] == 'passed':
+                cached_ids = result.get('proof_ids')
+                if (
+                    result.get('revision') == revision
+                    and result['state'] == 'passed'
+                    and (cached_ids is None or cached_ids == proof_ids)
+                ):
                     return result
                 break
     folder = store.directory(key) / f"pr-{revision['number']}-{time.time_ns()}"
     folder.mkdir()
     sha = revision['merge']
     deadline = deadline_for(job['profile'])
-    proofs = applicable_proofs(job, pr['name'])
     commit_status(repo, slug, sha, 'pending')
     rows = []
     design_rows = []
@@ -144,7 +208,7 @@ def verify_one(store, job, bare, url, slug, pr, lock_fd, *, force):
     report = publish_report(repo, slug, key, revision, state, design_rows + rows, check_state)
     commit_status(repo, slug, sha, {'passed': 'success', 'failed': 'failure', 'inconclusive': 'error'}[state], report)
     result = dict(url=pr['url'], task=pr['name'], state=state, revision=revision, artifacts=str(folder),
-                  detail=diagnosis, report=report)
+                  detail=diagnosis, report=report, proof_ids=proof_ids)
     return result
 
 

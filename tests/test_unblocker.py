@@ -314,6 +314,213 @@ class UnblockerTests(unittest.TestCase):
         self.assertEqual('job123', run_mock.call_args.kwargs['job_id'])
         dispatch_mock.assert_called_once()
 
+    def _create_merge_blocked_card(self, title, pr_number, error_detail, *, slug='owner/demo', source_id='m1'):
+        from softwarefactory import merge_queue
+
+        job_id = self.factory.submit('demo', title, f'mimpli:{source_id}')
+        pr_url = f'https://github.com/{slug}/pull/{pr_number}'
+        head = self.store.job(job_id)['base']
+        self.store.record(job_id, 'verified', state='verified', candidate=head)
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO task_outputs(job,task,wave,source,head,base_ref,state,url)
+                   VALUES (?,?,?,?,?,?,'opened',?)""",
+                (job_id, 'task-a', head, head, head, 'dev', pr_url),
+            )
+        merge_queue.enqueue(
+            self.store,
+            slug,
+            [{'number': pr_number, 'title': title, 'head': head, 'base': 'dev'}],
+            'agent',
+            'claude',
+            'demo',
+        )
+        with self.store.connection() as db:
+            db.execute(
+                "UPDATE merge_queue SET state='blocked', detail=? WHERE slug=? AND number=?",
+                (error_detail, slug, pr_number),
+            )
+        doc = kanban.read_board(self.board)
+        doc['tickets'].append({
+            'id': source_id,
+            'title': title,
+            'description': title,
+            'status': 'merge',
+            'job_id': job_id,
+            'pr_url': pr_url,
+            'pr_urls': [pr_url],
+            'project_name': 'demo',
+            'project_path': str(self.repo),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        })
+        kanban.write_board(self.board, doc)
+        return job_id, pr_url
+
+    def test_merge_blocked_gets_fresh_unblocker_budget_after_prior_build_phase_runs(self):
+        slug = 'owner/demo'
+        job_id, _ = self._create_merge_blocked_card(
+            'Persister contacts', 3, 'end-to-end proof failed', slug=slug, source_id='AAAA-1111'
+        )
+        # Simulate 4 prior build-phase unblocker runs (2 fixed_sf, 1 failed, 1 revised)
+        for idx, (st, cat, act) in enumerate([
+            ('fixed_sf', 'sf_bug', 'fix_sf'),
+            ('failed', '', ''),
+            ('failed', '', ''),
+            ('revised', 'task_guidance', 'revise_job'),
+        ]):
+            unblocker._record_run(
+                self.store,
+                f'unblock-old-{idx}',
+                job_id,
+                'demo',
+                f'old-fp-{idx}',
+                kind='failed',
+                category=cat,
+                action=act,
+                state=st,
+                summary=f'old {idx}',
+            )
+
+        unblocker.policy(self.store, enabled=True, cooldown_seconds=120, max_attempts_per_job=2)
+        launched = []
+        with patch('softwarefactory.kanban.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)):
+            res = kanban.sync_board(
+                self.factory,
+                launcher=lambda _: None,
+                merge_launcher=lambda r, s: None,
+                ideas_launcher=lambda _: None,
+                unblock_launcher=launched.append,
+            )
+            self.assertEqual([job_id], res['unblocks_launched'])
+
+            # Escalating this merge_blocked failure stops auto-retry and is preserved by _sync_merge_ticket
+            class _EscalateMerge:
+                def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                    output.mkdir(parents=True, exist_ok=True)
+                    return {
+                        'category': 'needs_human',
+                        'action': 'escalate_human',
+                        'summary': 'Choix produit requis sur le conflit',
+                        'sf_fix_instructions': '',
+                        'sf_test_modules': [],
+                        'resume_feedback': '',
+                        'human_message': 'Trancher entre les deux libellés de bouton.',
+                        'related_job_ids': [],
+                    }
+
+            self.factory.agent = _EscalateMerge()
+            esc = unblocker.run(self.factory, job_id=job_id, sf_repo=self.sf_repo, dispatch=False)
+            self.assertEqual('escalated', esc['state'])
+
+            launched2 = []
+            kanban.sync_board(
+                self.factory,
+                launcher=lambda _: None,
+                merge_launcher=lambda r, s: None,
+                ideas_launcher=lambda _: None,
+                unblock_launcher=launched2.append,
+            )
+            self.assertEqual([], launched2)
+            card = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job_id)
+            self.assertIn('Trancher entre les deux libellés', card['error'])
+
+    def test_fix_sf_on_merge_blocked_requeues_target_and_related_blocked_merges(self):
+        from softwarefactory import merge_queue
+
+        slug = 'owner/demo'
+        j1, u1 = self._create_merge_blocked_card('PR conflits 6', 6, 'HTTP 405 merge conflicts', slug=slug, source_id='BBBB-1111')
+        j2, u2 = self._create_merge_blocked_card('PR conflits 7', 7, 'HTTP 405 merge conflicts', slug=slug, source_id='CCCC-2222')
+
+        class _FixMergeSF:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                output.mkdir(parents=True, exist_ok=True)
+                if role == 'unblocker':
+                    return {
+                        'category': 'sf_bug',
+                        'action': 'fix_sf',
+                        'summary': 'Bug SF de fusion',
+                        'sf_fix_instructions': 'Corriger helper',
+                        'sf_test_modules': ['tests/test_helper.py'],
+                        'resume_feedback': 'Relancer la fusion',
+                        'human_message': '',
+                        'related_job_ids': [j2],
+                    }
+                (Path(cwd) / 'softwarefactory' / 'helper.py').write_text(
+                    'def broken_helper():\n    return "fixed"\n', encoding='utf-8'
+                )
+                return {
+                    'fixed': True,
+                    'summary': 'Correctif fusion appliqué',
+                    'test_modules': ['tests/test_helper.py'],
+                    'commit_message': 'Fix merge bug',
+                }
+
+        self.factory.agent = _FixMergeSF()
+        head = self.store.job(j1)['base']
+        open_prs = [
+            {'number': 6, 'title': 'PR conflits 6', 'head': head, 'base': 'dev', 'url': u1},
+            {'number': 7, 'title': 'PR conflits 7', 'head': head, 'base': 'dev', 'url': u2},
+        ]
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.pull_inbox.list_open', return_value=open_prs):
+            report = unblocker.run(self.factory, job_id=j1, sf_repo=self.sf_repo, dispatch=False)
+
+        self.assertEqual('fixed_sf', report['state'])
+        self.assertEqual([j1, j2], report['resumed_jobs'])
+        states = {row['number']: row['state'] for row in merge_queue.entries(self.store, slug)}
+        self.assertEqual({6: 'queued', 7: 'queued'}, states)
+
+    def test_merge_card_displays_active_unblocker_progress_and_collects_merge_logs(self):
+        import fcntl
+        from softwarefactory import merge_queue
+
+        slug = 'owner/demo'
+        job_id, _ = self._create_merge_blocked_card('PR 8 bloquée', 8, 'proof failed', slug=slug, source_id='DDDD-3333')
+
+        # Create sample merge-run and merge-proof logs
+        merge_log_dir = merge_queue.directory(self.store, slug) / 'pr-8' / '100'
+        merge_log_dir.mkdir(parents=True, exist_ok=True)
+        (merge_log_dir / 'message.txt').write_text('{"approve": true, "reason": "ok"}', encoding='utf-8')
+        proof_log_dir = self.store.directory(job_id) / 'pr-8-100' / 'proofs' / 'merge' / 'e2e'
+        proof_log_dir.mkdir(parents=True, exist_ok=True)
+        (proof_log_dir / 'output.log').write_text('SFACTORY_OBSERVED missing\n', encoding='utf-8')
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)):
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
+        self.assertTrue(any(k.startswith('merge-msg:pr-8') for k in diag['logs']))
+        self.assertTrue(any(k.startswith('merge-proof:e2e') for k in diag['logs']))
+        self.assertIsNotNone(diag['target']['task_prs'])
+
+        # Hold unblocker lock + active stage -> sync_board must show active Débloqueur status on Merge card
+        lock_path = unblocker._job_lock_path(self.store, job_id)
+        with lock_path.open('a') as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unblocker._write_active(
+                self.store,
+                {'run_id': 'unblock-live', 'job_id': job_id, 'project': 'demo', 'stage': 'fixing_sf'},
+                job_id=job_id,
+            )
+            try:
+                with patch('softwarefactory.kanban.github_origin', return_value=(str(self.repo), slug)):
+                    kanban.sync_board(
+                        self.factory,
+                        launcher=lambda _: None,
+                        merge_launcher=lambda r, s: None,
+                        ideas_launcher=lambda _: None,
+                        unblock_launcher=lambda _: None,
+                    )
+            finally:
+                unblocker._write_active(self.store, None, job_id=job_id)
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+        card = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job_id)
+        self.assertEqual('Débloqueur · corrige SoftwareFactory', card['progress'])
+        self.assertFalse(card.get('needs_attention', False))
+        self.assertIsNone(card.get('error'))
+
 
 if __name__ == '__main__':
     unittest.main()

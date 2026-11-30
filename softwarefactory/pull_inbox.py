@@ -87,13 +87,95 @@ def _has_conflict_markers(tree, paths):
     return marked
 
 
-def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
+def _remote_dev_sha(repo, remote):
+    try:
+        listing = git(repo, 'ls-remote', '--heads', remote, 'refs/heads/dev').split()
+    except (FactoryError, OSError):
+        return ''
+    return listing[0] if listing else ''
+
+
+def _is_merge_conflict_error(exc, observed=None):
+    if isinstance(observed, dict) and observed.get('mergeable') is False:
+        return True
+    msg = str(exc or '').casefold()
+    return any(
+        needle in msg
+        for needle in (
+            'merge conflict',
+            'not mergeable',
+            'cannot be rebased due to conflicts',
+            'pull request is not mergeable',
+        )
+    )
+
+
+def _is_transient_merge_ref_error(exc):
+    msg = str(exc or '').casefold()
+    return any(
+        needle in msg
+        for needle in (
+            'commit de fusion github indisponible',
+            'le commit de fusion ne correspond pas aux versions courantes',
+            'la cible ou la pr a avancé pendant la vérification',
+        )
+    )
+
+
+def _refresh_pr_mergeable(repo, path, pr, *, attempts=4, delay=0.5):
+    current = pr
+    for _ in range(attempts):
+        if current.get('merged') or current.get('mergeable') is not None:
+            return current
+        time.sleep(delay)
+        current = api(repo, path)
+    return current
+
+
+def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *, force):
+    delays = (0.5, 1.0, 1.5, 2.0, 2.0)
+    current = pr
+    for idx in range(len(delays) + 1):
+        try:
+            with store.claim(job['id']) as fd:
+                result = verify_one(
+                    store,
+                    job,
+                    store.directory(job['id']) / 'objects.git',
+                    remote,
+                    slug,
+                    dict(name=task, url=current['html_url'], head=item['head'], base='dev'),
+                    fd,
+                    force=force,
+                )
+        except FactoryError as exc:
+            if not _is_transient_merge_ref_error(exc) or idx >= len(delays):
+                raise
+            current = api(repo, path)
+            validate(current, item)
+            if current['merged']:
+                return 'merged', current
+            if current.get('mergeable') is False:
+                return 'conflict', current
+            time.sleep(delays[idx])
+            continue
+        if result['state'] != 'passed':
+            raise FactoryError(result['detail'] or 'Preuves en échec sur le commit de fusion.')
+        return 'ok', current
+    raise FactoryError('Commit de fusion GitHub indisponible après attente.')
+
+
+def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
     head_info = pr.get('head') or {}
     base_info = pr.get('base') or {}
     head_ref = str(head_info.get('ref') or '').strip()
     head_sha = str(head_info.get('sha') or '').strip()
-    base_sha = str(base_info.get('sha') or '').strip()
-    if not head_ref or not head_sha or not base_sha:
+    resolved_base = (
+        str(base_sha or '').strip()
+        or _remote_dev_sha(repo, remote)
+        or str(base_info.get('sha') or '').strip()
+    )
+    if not head_ref or not head_sha or not resolved_base:
         raise FactoryError('Conflit avec dev · métadonnées de branche PR incomplètes.')
     head_repo = (head_info.get('repo') or {}).get('full_name')
     base_repo = (base_info.get('repo') or {}).get('full_name')
@@ -106,10 +188,10 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
         root = Path(temp)
         bare, tree = root / 'objects.git', root / 'checkout'
         git(root, 'init', '--bare', bare)
-        git(bare, 'fetch', '--no-tags', remote, base_sha, head_sha)
+        git(bare, 'fetch', '--no-tags', remote, resolved_base, head_sha)
         git(bare, 'worktree', 'add', '--detach', tree, head_sha)
         merge_proc = subprocess.run(
-            ['git', 'merge', '--no-commit', '--no-ff', base_sha],
+            ['git', 'merge', '--no-commit', '--no-ff', resolved_base],
             cwd=tree,
             text=True,
             capture_output=True,
@@ -119,6 +201,20 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
             for line in git(tree, 'diff', '--name-only', '--diff-filter=U').splitlines()
             if line.strip()
         ]
+        if merge_proc.returncode == 0 and not unmerged:
+            has_merge_head = (
+                subprocess.run(
+                    ['git', 'rev-parse', '-q', '--verify', 'MERGE_HEAD'],
+                    cwd=tree,
+                    capture_output=True,
+                ).returncode
+                == 0
+            )
+            if not has_merge_head:
+                refreshed = _refresh_pr_mergeable(repo, f"repos/{item['slug']}/pulls/{item['number']}", api(repo, f"repos/{item['slug']}/pulls/{item['number']}"))
+                if refreshed.get('mergeable') is False:
+                    raise FactoryError('Conflit avec dev toujours signalé par GitHub malgré une branche à jour.')
+                return refreshed, head_sha, ''
         summary = 'Mise à jour avec dev'
         if merge_proc.returncode != 0 or unmerged:
             if not unmerged:
@@ -127,7 +223,7 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
             conflict_diff = git(tree, 'diff', '--no-ext-diff', '--no-color')[:70000]
             prompt = (
                 f"You are the SoftwareFactory merge-resolver for PR #{item['number']} ({pr.get('title', '')}).\n"
-                f"We merged base branch dev ({base_sha[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
+                f"We merged base branch dev ({resolved_base[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
                 'and hit Git conflicts in the files listed below.\n'
                 'Rules:\n'
                 '- Edit the conflicted files directly in this working tree to resolve EVERY conflict.\n'
@@ -201,21 +297,23 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd):
     merge_queue.update_head(store, item.get('seq'), new_head)
     path = f"repos/{item['slug']}/pulls/{item['number']}"
     refreshed = api(repo, path)
-    if (refreshed.get('head') or {}).get('sha') != new_head:
-        for _ in range(3):
-            time.sleep(0.5)
-            refreshed = api(repo, path)
-            if (refreshed.get('head') or {}).get('sha') == new_head:
-                break
+    for _ in range(6):
+        head_ready = (refreshed.get('head') or {}).get('sha') == new_head
+        mergeable_ready = refreshed.get('merged') or refreshed.get('mergeable') is not None
+        if head_ready and mergeable_ready:
+            break
+        time.sleep(0.5)
+        refreshed = api(repo, path)
     return refreshed, new_head, summary
 
 
-def agent_review(store, repo, remote, item, pr, lock_fd):
+def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None):
     with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
         root = Path(temp)
         bare, tree = root / 'objects.git', root / 'checkout'
         git(root, 'init', '--bare', bare)
-        head, base = pr['head']['sha'], pr['base']['sha']
+        head = pr['head']['sha']
+        base = str(base_sha or '').strip() or pr['base']['sha']
         head_ref = (pr.get('head') or {}).get('ref')
         try:
             git(bare, 'fetch', '--no-tags', remote, base, f"refs/pull/{item['number']}/head")
@@ -310,103 +408,143 @@ def merge(store, repo, item, lock_fd):
     if not slug or slug.casefold() != item['slug']:
         raise FactoryError('Le dépôt distant du projet a changé.')
     path = f"repos/{slug}/pulls/{item['number']}"
-    pr = api(repo, path)
+    pr = _refresh_pr_mergeable(repo, path, api(repo, path))
     validate(pr, item)
     if pr['merged']:
         return merged_notice(store, pr, pr['merge_commit_sha'])
+
+    resolved_conflict = False
     conflict_note = ''
-    if pr.get('mergeable') is False:
-        if item['mode'] != 'agent':
-            raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
-        pr, _, conflict_note = resolve_conflicts(store, repo, remote, item, pr, lock_fd)
-        validate(pr, item)
-        if pr['merged']:
-            return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
-    tracked = tracked_job(store, pr['html_url'])
-    if tracked:
-        job, task, expected = tracked
-        if not conflict_note and (
-            expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged')
-        ):
-            raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
-        if has_verifiable_plan(job):
-            with store.claim(job['id']) as fd:
-                result = verify_one(
-                    store,
-                    job,
-                    store.directory(job['id']) / 'objects.git',
-                    remote,
-                    slug,
-                    dict(name=task, url=pr['html_url'], head=item['head'], base='dev'),
-                    fd,
-                    force=bool(conflict_note),
-                )
-                if result['state'] != 'passed':
-                    raise FactoryError(result['detail'] or 'Preuves en échec sur le commit de fusion.')
-    if item['mode'] == 'agent':
-        try:
-            reason = agent_review(store, repo, remote, item, pr, lock_fd)
-        except FactoryError as exc:
-            if not conflict_note and 'merge-tree' in str(exc).lower():
-                pr, _, conflict_note = resolve_conflicts(store, repo, remote, item, pr, lock_fd)
-                validate(pr, item)
-                reason = agent_review(store, repo, remote, item, pr, lock_fd)
-            else:
-                raise
-        if conflict_note:
-            reason = f'{conflict_note} · {reason}' if reason else conflict_note
-    else:
-        reason = ''
-    settings = api(repo, f'repos/{slug}')
-    methods = {'merge': 'allow_merge_commit', 'squash': 'allow_squash_merge', 'rebase': 'allow_rebase_merge'}
-    method = next((name for name, setting in methods.items() if settings.get(setting)), None)
-    if not method:
-        raise FactoryError('Aucune méthode de fusion disponible.')
-    latest = api(repo, path)
-    validate(latest, item)
-    if latest['merged']:
-        return merged_notice(store, latest, latest['merge_commit_sha'])
-    if latest['base']['sha'] != pr['base']['sha']:
-        raise FactoryError('dev a avancé pendant la vérification. Remettre cette PR en file.')
-    checks = json.loads(
-        gh(
-            repo,
-            'view',
-            str(item['number']),
-            '--repo',
-            slug,
-            '--json',
-            'reviewDecision,statusCheckRollup,headRefOid,baseRefOid,baseRefName',
-        )
-    )
-    if (checks['headRefOid'], checks['baseRefOid'], checks['baseRefName']) != (
-        item['head'],
-        pr['base']['sha'],
-        'dev',
-    ):
-        raise FactoryError('La branche a avancé depuis la revue.')
-    if checks['reviewDecision'] in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
-        raise FactoryError('GitHub attend une revue ou des corrections.')
-    for check in checks['statusCheckRollup']:
-        result = check.get('conclusion') if check.get('status') == 'COMPLETED' else check.get('state')
-        if result not in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
-            raise FactoryError(
-                'Contrôle GitHub en attente ou en échec · ' + (check.get('name') or check.get('context', ''))
+    for _ in range(2):
+        live_base = _remote_dev_sha(repo, remote)
+        if pr.get('mergeable') is False:
+            if item['mode'] != 'agent':
+                raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+            if resolved_conflict:
+                raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
+            pr, _, conflict_note = resolve_conflicts(
+                store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
             )
-    if latest['draft']:
-        gh(repo, 'ready', str(item['number']), '--repo', slug)
-        ready = api(repo, path)
-        validate(ready, item)
-        if ready['base']['sha'] != pr['base']['sha'] or ready['draft']:
-            raise FactoryError('La PR a changé depuis sa publication.')
-    try:
-        result = api(repo, path + '/merge', dict(sha=item['head'], merge_method=method), method='PUT')
-    except (FactoryError, OSError, subprocess.SubprocessError):
-        observed = api(repo, path)
-        validate(observed, item)
-        if observed['merged']:
-            return merged_notice(store, observed, observed['merge_commit_sha'], reason)
-        raise
-    if result.get('merged') is not True:
-        raise FactoryError(result.get('message', 'GitHub n’a pas confirmé la fusion.'))
-    return merged_notice(store, pr, result['sha'], reason)
+            resolved_conflict = True
+            validate(pr, item)
+            if pr['merged']:
+                return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+
+        tracked = tracked_job(store, pr['html_url'])
+        if tracked:
+            job, task, expected = tracked
+            if not resolved_conflict and (
+                expected != item['head'] or job['state'] not in ('verified', 'approved', 'pr_opened', 'merged')
+            ):
+                raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+            if has_verifiable_plan(job):
+                status, pr = _verify_pr_for_merge(
+                    store, repo, remote, slug, path, item, pr, job, task, force=resolved_conflict
+                )
+                if status == 'merged':
+                    return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+                if status == 'conflict':
+                    if item['mode'] != 'agent':
+                        raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+                    if resolved_conflict:
+                        raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
+                    live_base = _remote_dev_sha(repo, remote)
+                    pr, _, conflict_note = resolve_conflicts(
+                        store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                    )
+                    resolved_conflict = True
+                    validate(pr, item)
+                    if pr['merged']:
+                        return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+                    continue
+
+        if item['mode'] == 'agent':
+            expected_base = live_base or pr['base']['sha']
+            try:
+                reason = agent_review(store, repo, remote, item, pr, lock_fd, base_sha=expected_base)
+            except FactoryError as exc:
+                if not resolved_conflict and 'merge-tree' in str(exc).lower():
+                    live_base = _remote_dev_sha(repo, remote)
+                    pr, _, conflict_note = resolve_conflicts(
+                        store, repo, remote, item, pr, lock_fd, base_sha=live_base or None
+                    )
+                    resolved_conflict = True
+                    validate(pr, item)
+                    if pr['merged']:
+                        return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+                    continue
+                raise
+            if conflict_note:
+                reason = f'{conflict_note} · {reason}' if reason else conflict_note
+        else:
+            expected_base = pr['base']['sha']
+            reason = ''
+
+        accepted_bases = {pr['base']['sha'], expected_base}
+        settings = api(repo, f'repos/{slug}')
+        methods = {'merge': 'allow_merge_commit', 'squash': 'allow_squash_merge', 'rebase': 'allow_rebase_merge'}
+        method = next((name for name, setting in methods.items() if settings.get(setting)), None)
+        if not method:
+            raise FactoryError('Aucune méthode de fusion disponible.')
+        latest = api(repo, path)
+        validate(latest, item)
+        if latest['merged']:
+            return merged_notice(store, latest, latest['merge_commit_sha'])
+        if latest['base']['sha'] not in accepted_bases:
+            raise FactoryError('dev a avancé pendant la vérification. Remettre cette PR en file.')
+        checks = json.loads(
+            gh(
+                repo,
+                'view',
+                str(item['number']),
+                '--repo',
+                slug,
+                '--json',
+                'reviewDecision,statusCheckRollup,headRefOid,baseRefOid,baseRefName',
+            )
+        )
+        if (
+            checks['headRefOid'] != item['head']
+            or checks['baseRefOid'] not in accepted_bases
+            or checks['baseRefName'] != 'dev'
+        ):
+            raise FactoryError('La branche a avancé depuis la revue.')
+        if checks['reviewDecision'] in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
+            raise FactoryError('GitHub attend une revue ou des corrections.')
+        for check in checks['statusCheckRollup']:
+            result = check.get('conclusion') if check.get('status') == 'COMPLETED' else check.get('state')
+            if result not in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+                raise FactoryError(
+                    'Contrôle GitHub en attente ou en échec · ' + (check.get('name') or check.get('context', ''))
+                )
+        if latest['draft']:
+            gh(repo, 'ready', str(item['number']), '--repo', slug)
+            ready = api(repo, path)
+            validate(ready, item)
+            if ready['base']['sha'] not in accepted_bases or ready['draft']:
+                raise FactoryError('La PR a changé depuis sa publication.')
+        try:
+            result = api(repo, path + '/merge', dict(sha=item['head'], merge_method=method), method='PUT')
+        except (FactoryError, OSError, subprocess.SubprocessError) as exc:
+            observed = api(repo, path)
+            validate(observed, item)
+            if observed['merged']:
+                return merged_notice(store, observed, observed['merge_commit_sha'], reason)
+            if _is_merge_conflict_error(exc, observed):
+                if item['mode'] != 'agent':
+                    raise FactoryError('Conflit avec dev. Une résolution est nécessaire.') from exc
+                if not resolved_conflict:
+                    live_base = _remote_dev_sha(repo, remote) or (observed.get('base') or {}).get('sha')
+                    pr, _, conflict_note = resolve_conflicts(
+                        store, repo, remote, item, observed, lock_fd, base_sha=live_base
+                    )
+                    resolved_conflict = True
+                    validate(pr, item)
+                    if pr['merged']:
+                        return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
+                    continue
+            raise
+        if result.get('merged') is not True:
+            raise FactoryError(result.get('message', 'GitHub n’a pas confirmé la fusion.'))
+        return merged_notice(store, pr, result['sha'], reason)
+    raise FactoryError('Fusion impossible après résolution automatique des conflits.')

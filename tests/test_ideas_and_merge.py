@@ -464,6 +464,118 @@ class MergeConflictResolverTests(unittest.TestCase):
         # Remote PR branch was NOT modified
         self.assertEqual(self.pr_head, git(self.remote, 'rev-parse', 'refs/heads/feat/pr-1'))
 
+    def test_agent_resolves_late_http_405_conflict_on_put_merge_against_live_dev(self):
+        # Start with dev NOT conflicting during review, then advance dev right before PUT /merge -> HTTP 405!
+        self.factory.register(
+            'conflict-demo',
+            self.repo,
+            checks=[['python3', '-c', "assert 'line-from-pr' in open('notes.txt').read()"]],
+        )
+        base_sha = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        git(self.remote, 'update-ref', 'refs/heads/dev', base_sha)
+        self.pr['mergeable'] = True
+        self.pr['base']['sha'] = base_sha
+        roles_seen = []
+        put_attempts = [0]
+
+        class FakeMerger:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                roles_seen.append(role)
+                if role == 'merge-resolver':
+                    content = (tree / 'notes.txt').read_text()
+                    assert '<<<<<<<' in content
+                    (tree / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+                    return {'resolved': True, 'summary': 'Conflit tardif résolu'}
+                return {'approve': True, 'reason': 'Fusion propre', 'checks': [], 'findings': []}
+
+        def api_with_late_conflict(repo, path, data=None, method='GET', pages=False):
+            if path == f'repos/{self.slug}/pulls/1/merge' and method == 'PUT':
+                put_attempts[0] += 1
+                if put_attempts[0] == 1:
+                    # Simulate another PR landing on dev right before PUT /merge
+                    git(self.remote, 'update-ref', 'refs/heads/dev', self.dev_head)
+                    self.pr['base']['sha'] = self.dev_head
+                    self.pr['mergeable'] = False
+                    raise pull_inbox.FactoryError('gh: Pull Request has merge conflicts (HTTP 405)')
+            return self._api(repo, path, data=data, method=method, pages=pages)
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=api_with_late_conflict),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=FakeMerger()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('merged', row['state'], row)
+        self.assertEqual(2, put_attempts[0])
+        self.assertEqual(['merge-reviewer', 'merge-resolver', 'merge-reviewer'], roles_seen)
+        merged_content = git(self.remote, 'show', 'refs/heads/dev:notes.txt')
+        self.assertIn('line-from-dev', merged_content)
+        self.assertIn('line-from-pr', merged_content)
+
+    def test_agent_resolves_stale_base_conflict_before_invoking_reviewer(self):
+        # GitHub returns stale base.sha + mergeable=True even though live refs/heads/dev already conflicts
+        stale_base = git(self.remote, 'rev-parse', 'refs/heads/dev~1')
+        self.pr['mergeable'] = True
+        self.pr['base']['sha'] = stale_base
+        roles_seen = []
+
+        class FakeMerger:
+            def invoke(self, role, prompt, tree, output, deadline, fd, model):
+                roles_seen.append(role)
+                if role == 'merge-resolver':
+                    content = (tree / 'notes.txt').read_text()
+                    assert '<<<<<<<' in content
+                    (tree / 'notes.txt').write_text('header\nline-from-dev\nline-from-pr\n')
+                    return {'resolved': True, 'summary': 'Base dev rattrapée'}
+                return {'approve': True, 'reason': 'Revue OK', 'checks': [], 'findings': []}
+
+        def api_refreshes_base_on_push(repo, path, data=None, method='GET', pages=False):
+            if path == f'repos/{self.slug}/pulls/1':
+                current = git(self.remote, 'rev-parse', 'refs/heads/feat/pr-1')
+                if current != self.pr['head']['sha']:
+                    self.pr['base']['sha'] = self.dev_head
+            return self._api(repo, path, data=data, method=method, pages=pages)
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'agent', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=api_refreshes_base_on_push),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter', return_value=FakeMerger()),
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('merged', row['state'], row)
+        self.assertEqual(['merge-resolver', 'merge-reviewer'], roles_seen)
+
+    def test_direct_mode_blocks_on_http_405_without_invoking_resolver(self):
+        self.pr['mergeable'] = True
+
+        def api_405(repo, path, data=None, method='GET', pages=False):
+            if path == f'repos/{self.slug}/pulls/1/merge' and method == 'PUT':
+                self.pr['mergeable'] = False
+                raise pull_inbox.FactoryError('gh: Pull Request has merge conflicts (HTTP 405)')
+            return self._api(repo, path, data=data, method=method, pages=pages)
+
+        merge_queue.enqueue(self.store, self.slug, [pull_inbox.card(self.pr)], 'direct', 'claude', 'conflict-demo')
+        with (
+            patch('softwarefactory.pull_inbox.origin', return_value=(str(self.remote), self.slug)),
+            patch('softwarefactory.pull_inbox.api', side_effect=api_405),
+            patch('softwarefactory.pull_inbox.gh', side_effect=self._gh),
+            patch('softwarefactory.pull_inbox.providers.adapter') as adapter_mock,
+        ):
+            merge_queue.drain(self.store, self.slug, lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd))
+
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertIn('Conflit avec dev', row['detail'])
+        adapter_mock.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

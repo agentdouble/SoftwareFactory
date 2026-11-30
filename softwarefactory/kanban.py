@@ -1055,8 +1055,25 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
         if merge_key not in to_merge and not lock_held(merge_queue.directory(store, slug) / 'lock'):
             to_merge.append(merge_key)
     elif blocked:
+        from . import unblocker
+
+        unblock_label = unblocker.active_label_for_job(store, job_id) if job_id else None
+        if unblock_label:
+            before = (ticket.get('progress'), ticket.get('needs_attention'), ticket.get('error'))
+            ticket['progress'] = unblock_label
+            ticket.pop('needs_attention', None)
+            ticket.pop('error', None)
+            if before != (unblock_label, None, None):
+                ticket['updated_at'] = _utc_now()
+            return
         row = entries[blocked[0]]
-        message = _clean_text(row.get('detail'), limit=360) or f"Fusion bloquée · PR #{blocked[0]}"
+        raw_detail = row.get('detail') or f"Fusion bloquée · PR #{blocked[0]}"
+        message = _clean_text(raw_detail, limit=360) or f"Fusion bloquée · PR #{blocked[0]}"
+        if job_id:
+            fp = unblocker.failure_fingerprint(job_id, 'merge_blocked', raw_detail)
+            esc_notice = unblocker.latest_escalation_notice(store, job_id, fp)
+            if esc_notice:
+                message = _clean_text(esc_notice, limit=360) or message
         if ticket.get('error') != message or not ticket.get('needs_attention') or ticket.get('progress') != 'Fusion bloquée':
             ticket['needs_attention'] = True
             ticket['error'] = message

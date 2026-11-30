@@ -119,6 +119,7 @@ class Store:
                     id TEXT PRIMARY KEY,
                     job_id TEXT NOT NULL DEFAULT '',
                     project TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
                     fingerprint TEXT NOT NULL,
                     category TEXT NOT NULL DEFAULT '',
                     action TEXT NOT NULL DEFAULT '',
@@ -140,6 +141,9 @@ class Store:
                 db.execute("ALTER TABLE merge_queue ADD COLUMN effort TEXT NOT NULL DEFAULT 'high'")
             if 'model' not in columns:
                 db.execute("ALTER TABLE merge_queue ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            unblock_columns = {row['name'] for row in db.execute('PRAGMA table_info(unblock_runs)')}
+            if 'kind' not in unblock_columns:
+                db.execute("ALTER TABLE unblock_runs ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def connection(self):

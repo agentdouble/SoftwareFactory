@@ -452,6 +452,7 @@ def _record_run(
     project,
     fingerprint,
     *,
+    kind='',
     category='',
     action='',
     state,
@@ -465,13 +466,14 @@ def _record_run(
     with store.connection() as db:
         db.execute(
             """INSERT OR REPLACE INTO unblock_runs(
-                   id, job_id, project, fingerprint, category, action, state,
+                   id, job_id, project, kind, fingerprint, category, action, state,
                    summary, sf_commit, sf_branch, resumed_jobs, error, report_path
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 run_id,
                 job_id,
                 project,
+                kind,
                 fingerprint,
                 category,
                 action,
@@ -484,6 +486,50 @@ def _record_run(
                 str(report_path),
             ),
         )
+
+
+def _candidate_phase(candidate):
+    return 'merge' if candidate.get('kind') == 'merge_blocked' else 'build'
+
+
+def _run_phase(row):
+    kind = str(row.get('kind') or '').strip()
+    if kind == 'merge_blocked':
+        return 'merge'
+    if kind:
+        return 'build'
+    if (
+        row.get('category') == 'merge_blocked'
+        or row.get('action') == 'requeue_merge'
+        or row.get('state') == 'requeued_merge'
+    ):
+        return 'merge'
+    report_path = Path(str(row.get('report_path') or ''))
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+            if isinstance(report, dict) and (report.get('kind') == 'merge_blocked' or report.get('merge_info')):
+                return 'merge'
+        except (OSError, ValueError):
+            pass
+    return 'build'
+
+
+def latest_escalation_notice(store, job_id, fingerprint):
+    if not job_id or not fingerprint:
+        return None
+    for row in list_runs(store, job_id=job_id, limit=20):
+        if row.get('fingerprint') != fingerprint:
+            continue
+        if row.get('state') == 'escalated':
+            notice = str(row.get('error') or '').strip()
+            if notice:
+                return notice
+            summary = str(row.get('summary') or '').strip()
+            if summary:
+                return f'Débloqueur · {summary}'
+        return None
+    return None
 
 
 def should_auto_unblock(store, candidate, *, cfg=None, now=None):
@@ -501,17 +547,24 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     history = list_runs(store, job_id=job_id, limit=50)
     if not history:
         return True
+    phase = _candidate_phase(candidate)
+    phase_history = [row for row in history if _run_phase(row) == phase]
+    if not phase_history:
+        return True
     current_now = now or datetime.now(timezone.utc)
-    last_time = _parse_utc(history[0].get('created_at'))
+    last_time = _parse_utc(phase_history[0].get('created_at'))
     if last_time is not None and settings['cooldown_seconds'] > 0:
         if (current_now - last_time).total_seconds() < settings['cooldown_seconds']:
             return False
-    same_fp = [row for row in history if row.get('fingerprint') == fp]
+    same_fp = [row for row in phase_history if row.get('fingerprint') == fp]
     if any(row.get('state') == 'escalated' for row in same_fp):
         return False
     if len(same_fp) >= settings['max_attempts_per_job']:
         return False
-    if len(history) >= settings['max_attempts_per_job'] + 2:
+    non_sf_fix = [row for row in phase_history if row.get('state') != 'fixed_sf']
+    if len(non_sf_fix) >= settings['max_attempts_per_job'] + 2:
+        return False
+    if len(phase_history) >= (settings['max_attempts_per_job'] + 2) * 2:
         return False
     return True
 
@@ -606,6 +659,42 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             if content:
                 logs[label] = content
 
+    merge_info = candidate.get('merge_info')
+    if merge_info:
+        slug = merge_info.get('slug')
+        blocked_nums = [row['number'] for row in (merge_info.get('blocked_rows') or []) if row.get('number') is not None]
+        if slug and blocked_nums:
+            merge_root = merge_queue.directory(store, slug)
+            for num in blocked_nums[:3]:
+                pr_dir = merge_root / f'pr-{num}'
+                if pr_dir.is_dir():
+                    for pattern, prefix, limit_bytes in (
+                        ('*/message.txt', f'merge-msg:pr-{num}', 2000),
+                        ('*/check-*.log', f'merge-check:pr-{num}', 2000),
+                        ('*/agent.log', f'merge-agent:pr-{num}', 2000),
+                    ):
+                        files = sorted(pr_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+                        for path in files[:1]:
+                            content = _tail_text(path, limit=limit_bytes)
+                            if content:
+                                logs[f'{prefix}/{path.parent.name}/{path.name}'] = content
+        if run_root.is_dir():
+            merge_proof_logs = sorted(
+                run_root.glob('pr-*/proofs/merge*/*/output.log'),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for path in merge_proof_logs[:3]:
+                content = _tail_text(path, limit=2500)
+                if content:
+                    logs[f'merge-proof:{path.parent.name}'] = content
+        for row in (merge_info.get('blocked_rows') or [])[:2]:
+            match = re.search(r'Journal:\s*(\S+)', str(row.get('detail') or ''))
+            if match:
+                content = _tail_text(match.group(1), limit=2500)
+                if content:
+                    logs[f"merge-journal:pr-{row['number']}"] = content
+
     sf_context = None
     if sf_repo is not None and Path(sf_repo).is_dir():
         try:
@@ -642,6 +731,20 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
         if other['job_id'] != job_id
     ][:15]
 
+    plan = job_data.get('plan') if isinstance(job_data.get('plan'), dict) else {}
+    plan_summary = {
+        'tasks': [
+            {'id': t.get('id'), 'depends_on': t.get('depends_on') or []}
+            for t in (plan.get('tasks') or [])
+            if isinstance(t, dict)
+        ],
+        'proofs': [
+            {'id': p.get('id'), 'owner': p.get('owner'), 'criterion': p.get('criterion')}
+            for p in (plan.get('proofs') or [])
+            if isinstance(p, dict)
+        ],
+    } if plan else None
+
     return {
         'target': {
             'job_id': job_id,
@@ -654,7 +757,9 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'kind': candidate['kind'],
             'feedback': job_data.get('feedback') or candidate['detail'],
             'request': str(job_data.get('request') or '')[:1500],
-            'merge_info': candidate.get('merge_info'),
+            'merge_info': merge_info,
+            'task_prs': store.task_prs(job_id) if merge_info else None,
+            'plan_summary': plan_summary if merge_info else None,
         },
         'recent_events': recent_events,
         'logs': logs,
@@ -1043,6 +1148,28 @@ def _requeue_blocked_merge(store, candidate):
     return [pr['number'] for pr in to_requeue]
 
 
+def _requeue_merge_targets(store, candidates_by_job, job_ids, *, ignore_pause=False):
+    requeued = []
+    seen = set()
+    for jid in job_ids:
+        if not jid or jid in seen:
+            continue
+        seen.add(jid)
+        cand = candidates_by_job.get(jid)
+        if not cand or cand.get('kind') != 'merge_blocked' or not cand.get('merge_info'):
+            continue
+        if not ignore_pause and (
+            cand.get('paused') or pause.is_paused(store, cand.get('project'), job_id=jid)
+        ):
+            continue
+        try:
+            _requeue_blocked_merge(store, cand)
+            requeued.append(jid)
+        except FactoryError:
+            continue
+    return requeued
+
+
 def _update_ticket_notice(store, job_id, *, error_message=None, kanban_file=None):
     path = kanban.configured_file(store, kanban_file)
     if path is None or not path.exists():
@@ -1167,7 +1294,8 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
 
             try:
                 diag_prompt = (
-                    'Act as the SoftwareFactory Unblocker (Ops Doctor) inspecting a blocked or failed task.\n'
+                    'Act as the SoftwareFactory Unblocker (Ops Doctor) inspecting a blocked or failed task '
+                    '(including blocked merges in the Merge column).\n'
                     'You are running in a read-only checkout of '
                     + ('SoftwareFactory itself (you can read softwarefactory/*.py to confirm framework bugs).'
                        if resolved_sf_repo is not None
@@ -1175,14 +1303,18 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     + '\n'
                     'Diagnose the true root cause from the events, logs, and code, then choose ONE action:\n'
                     '- fix_sf: ONLY when the root cause is a real bug in SoftwareFactory itself (sandbox, permissions, '
-                    'project_memory, kanban, providers, previews, etc.) AND softwarefactory_repo is available. '
+                    'pull_inbox, pr_verification, merge_queue, project_memory, kanban, providers, previews, etc.) '
+                    'AND softwarefactory_repo is available. '
                     'Include concrete sf_fix_instructions, sf_test_modules, clean resume_feedback, and any related_job_ids '
                     'in other_blocked_jobs affected by the exact same SF bug.\n'
                     '- resume_job: transient error, interrupted controller, or solvable task error where clean targeted '
                     'resume_feedback will unblock the next attempt.\n'
-                    '- revise_job: blocked merge or failed candidate that needs code changes via factory.revise().\n'
-                    '- requeue_merge: blocked merge caused by a transient GitHub/network issue that can be retried.\n'
-                    '- escalate_human: genuine product ambiguity, missing credentials/secrets, external account issue, '
+                    '- revise_job: blocked merge (caused by real code/test defects in the PR) or failed candidate that '
+                    'needs code changes via factory.revise().\n'
+                    '- requeue_merge: blocked merge caused by a transient GitHub/network/merge-ref issue or conflict '
+                    'that the merge agent can now retry cleanly.\n'
+                    '- escalate_human: genuine product ambiguity, semantic merge conflict needing a product choice, '
+                    'missing credentials/secrets, external account issue, '
                     'or contradiction requiring a human decision. Provide a clear concise French human_message.\n'
                     'Return JSON matching the schema.\n\nDiagnostics:\n'
                     + json.dumps(diagnostics, ensure_ascii=False)
@@ -1206,6 +1338,8 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             resumed_jobs = []
             error = ''
             state = 'escalated'
+
+            candidates_by_job = {c['job_id']: c for c in all_candidates}
 
             if action == 'fix_sf':
                 if not allow_sf_fix or resolved_sf_repo is None:
@@ -1235,6 +1369,13 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                         clean_note = diagnosis['resume_feedback'] or f'Reprise après correctif SoftwareFactory ({sf_commit[:7]}) : {summary}'
                         target_ids = [target_job_id, *diagnosis['related_job_ids']]
                         resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note)
+                        merge_requeued = _requeue_merge_targets(
+                            store,
+                            candidates_by_job,
+                            [jid for jid in target_ids if jid not in resumed_jobs],
+                            ignore_pause=bool(force),
+                        )
+                        resumed_jobs.extend(merge_requeued)
                     else:
                         state = fix_result['state']
                         notice = f"Débloqueur · {error or summary}"
@@ -1253,22 +1394,41 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
 
             elif action == 'revise_job':
                 note = diagnosis['resume_feedback'] or summary
+                if candidate.get('kind') == 'merge_blocked' and candidate.get('merge_info'):
+                    mi = candidate['merge_info']
+                    try:
+                        merge_queue.cancel_prs(
+                            store,
+                            mi['slug'],
+                            [row['number'] for row in mi.get('blocked_rows') or [] if row.get('number') is not None],
+                        )
+                    except FactoryError:
+                        pass
                 factory.revise(target_job_id, note)
                 resumed_jobs = [target_job_id]
                 state = 'revised'
 
             elif action == 'requeue_merge':
+                target_ids = [target_job_id, *diagnosis['related_job_ids']]
                 _requeue_blocked_merge(store, candidate)
                 resumed_jobs = [target_job_id]
+                related_merges = _requeue_merge_targets(
+                    store,
+                    candidates_by_job,
+                    [jid for jid in target_ids if jid != target_job_id],
+                    ignore_pause=bool(force),
+                )
+                resumed_jobs.extend(related_merges)
                 state = 'requeued_merge'
 
             else:
                 state = 'escalated'
                 human_msg = diagnosis['human_message'] or summary
+                error = f'Débloqueur · {human_msg}'
                 _update_ticket_notice(
                     store,
                     target_job_id,
-                    error_message=f'Débloqueur · {human_msg}',
+                    error_message=error,
                     kanban_file=kanban_file,
                 )
 
@@ -1276,6 +1436,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 'id': run_id,
                 'job_id': target_job_id,
                 'project': candidate['project'],
+                'kind': candidate['kind'],
                 'fingerprint': candidate['fingerprint'],
                 'category': category,
                 'action': action,
@@ -1295,6 +1456,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 target_job_id,
                 candidate['project'],
                 candidate['fingerprint'],
+                kind=candidate['kind'],
                 category=category,
                 action=action,
                 state=state,
@@ -1312,6 +1474,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                 target_job_id,
                 candidate['project'],
                 candidate['fingerprint'],
+                kind=candidate['kind'],
                 state='failed',
                 summary='',
                 error=str(exc),
