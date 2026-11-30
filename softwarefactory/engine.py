@@ -743,7 +743,9 @@ class Factory:
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. {inspection} '
             'The controller already executed all checks and proofs below — do NOT re-run test suites or builds. '
-            'For each exact criterion return passed and specific evidence. Treat a missing implementation as failure. '
+            'For each exact criterion in Criteria, emit EXACTLY one entry in results — copy every criterion string '
+            'verbatim from Criteria without paraphrasing, renumbering, omitting, or duplicating it — with boolean '
+            'passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
             + design_review_instructions +
             'Inspect the frozen proof commands. Reject hardcoded observations, masked setup failures, missing '
@@ -855,7 +857,7 @@ class Factory:
                     key, 'coordinator-repair', '', repair_prompt, workspace, folder / 'coordinator-repair',
                     deadline, lock_fd, profile['model'], effort_override='low',
                 )
-            except (FactoryError, ValueError, OSError):
+            except (FactoryError, ValueError, OSError, subprocess.SubprocessError):
                 raise exc from None
             if not isinstance(repaired, dict) or 'question' not in repaired or repaired == plan:
                 raise exc from None
@@ -901,7 +903,7 @@ class Factory:
                     key, 'reviewer-repair', '', repair_prompt, review_tree, folder / 'reviewer-repair',
                     deadline, lock_fd, profile['model'], effort_override=providers.LIGHT_ROLE_EFFORTS['reviewer-repair'],
                 )
-            except (FactoryError, ValueError, OSError):
+            except (FactoryError, ValueError, OSError, subprocess.SubprocessError):
                 raise exc from None
             if not isinstance(repaired, dict) or repaired == review:
                 raise exc from None

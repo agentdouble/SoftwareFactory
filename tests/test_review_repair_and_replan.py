@@ -512,6 +512,240 @@ class ReviewRepairAndReplanTest(unittest.TestCase):
         self.assertEqual(1, len(result['review_findings']))
         self.assertIn('review_repaired', [e['kind'] for e in result['events']])
 
+    def test_verdict_normalizes_reformatted_criteria_unambiguously_and_rejects_ambiguity(self):
+        criteria = [
+            "ErrorBoundary affiche « Un problème d'affichage » - bouton \"Réessayer\".",
+            'Brouillons sauvegardés après 400 ms;',
+            'Aucune régression sur les tests',
+        ]
+        # Slightly reformatted: leading prefixes, curly quotes/apostrophes, em-dash,
+        # decomposed accent + NBSP (NFKC), collapsed whitespace, trailing punctuation, casefold
+        findings = verdict(
+            {
+                'results': [
+                    {
+                        'criterion': '1. errorboundary affiche « un proble\u0300me d’affichage »\u00a0—  bouton “Réessayer”',
+                        'passed': True,
+                        'evidence': 'ErrorBoundary vérifié',
+                    },
+                    {
+                        'criterion': '[2] Brouillons\n  sauvegardés après 400 ms.',
+                        'passed': True,
+                        'evidence': 'Debounce 400 ms présent',
+                    },
+                    {
+                        'criterion': '- AUCUNE RÉGRESSION SUR LES TESTS;',
+                        'passed': True,
+                        'evidence': 'Suite de tests verte',
+                    },
+                ],
+                'findings': [],
+            },
+            criteria,
+        )
+        self.assertEqual([], findings)
+
+        # Failed criterion matched via canonical normalization still raises plain FactoryError (NOT ReviewFormatError)
+        with self.assertRaises(FactoryError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': '1. Brouillons sauvegardés après 400 ms', 'passed': False, 'evidence': 'debounce absent'},
+                    ],
+                    'findings': [],
+                },
+                ['Brouillons sauvegardés après 400 ms;'],
+            )
+        self.assertNotIsInstance(ctx.exception, ReviewFormatError)
+        self.assertIn('revue en échec', str(ctx.exception))
+        self.assertIn('debounce absent', str(ctx.exception))
+
+        # Exact match runs first, disambiguating the remaining unmatched criterion
+        self.assertEqual(
+            [],
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Option A.', 'passed': True, 'evidence': 'exact'},
+                        {'criterion': 'OPTION A', 'passed': True, 'evidence': 'normalized remaining'},
+                    ],
+                    'findings': [],
+                },
+                ['Option A.', 'Option a'],
+            ),
+        )
+
+        # Ambiguous canonical match against two unmatched criteria -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'option a', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'OPTION A;', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                ['Option A.', 'Option a'],
+            )
+        self.assertIn('critère unique', str(ctx.exception))
+
+        # Duplicate canonical match (two rows normalize to the same single criterion) -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': '1. Critère A', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': '- critère a.', 'passed': True, 'evidence': 'dup'},
+                    ],
+                    'findings': [],
+                },
+                ['Critère A', 'Critère B'],
+            )
+        self.assertIn('critère unique', str(ctx.exception))
+
+        # Non-string or punctuation-only criterion -> ReviewFormatError
+        for bad in (None, 42, '   ', '...'):
+            with self.assertRaises(ReviewFormatError) as ctx:
+                verdict(
+                    {'results': [{'criterion': bad, 'passed': True, 'evidence': 'ok'}], 'findings': []},
+                    ['Critère A'],
+                )
+            self.assertIn('critère unique', str(ctx.exception))
+
+    def test_normalized_criteria_verify_without_calling_reviewer_repair_or_diagnostician(self):
+        class SlightlyReformattedReviewTeam:
+            def __init__(self):
+                self.roles = []
+                self.reviewer_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': [
+                            "L'accès à files.txt est sécurisé - valeur \"safe\".",
+                            'dossier.txt reste intact',
+                        ],
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    self.reviewer_prompt = prompt
+                    return {
+                        'results': [
+                            {
+                                'criterion': '1. L’accès à files.txt est sécurisé — valeur “safe”',
+                                'passed': True,
+                                'evidence': 'files.txt contient safe',
+                            },
+                            {
+                                'criterion': '- Dossier.txt reste intact.',
+                                'passed': True,
+                                'evidence': 'dossier.txt inchangé',
+                            },
+                        ],
+                        'findings': [],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = SlightlyReformattedReviewTeam()
+        factory = Factory(self.root / 'state-rev-norm', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-norm-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(1, result['attempt'])
+        self.assertEqual(['coordinator', 'worker', 'reviewer'], team.roles)
+        self.assertIn('verbatim from Criteria', team.reviewer_prompt)
+        self.assertIn('EXACTLY one entry in results', team.reviewer_prompt)
+        kinds = [e['kind'] for e in result['events']]
+        self.assertNotIn('review_validation_failed', kinds)
+        self.assertNotIn('review_repaired', kinds)
+
+    def test_paraphrased_criterion_is_repaired_by_reviewer_repair_without_diagnostician(self):
+        class ParaphrasedThenRepairedTeam:
+            def __init__(self):
+                self.roles = []
+                self.repair_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': ['files.txt est sécurisé', 'dossier.txt est intact'],
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'Aucun changement sur dossier.txt', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': [],
+                    }
+                if role == 'reviewer-repair':
+                    self.repair_prompt = prompt
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'dossier.txt est intact', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': [],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = ParaphrasedThenRepairedTeam()
+        factory = Factory(self.root / 'state-rev-paraphrase', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-paraphrase-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(1, result['attempt'])
+        self.assertEqual(['coordinator', 'worker', 'reviewer', 'reviewer-repair'], team.roles)
+        self.assertNotIn('diagnostician', team.roles)
+        self.assertIn('résultat de revue sans critère unique', team.repair_prompt)
+        kinds = [e['kind'] for e in result['events']]
+        self.assertIn('review_validation_failed', kinds)
+        self.assertIn('review_repaired', kinds)
+        review_files = list((self.root / 'state-rev-paraphrase' / 'runs' / job).glob('attempt-1-*/review.json'))
+        self.assertEqual(1, len(review_files))
+        persisted = json.loads(review_files[0].read_text(encoding='utf-8'))
+        self.assertEqual(
+            ['files.txt est sécurisé', 'dossier.txt est intact'],
+            [r['criterion'] for r in persisted['review']['results']],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

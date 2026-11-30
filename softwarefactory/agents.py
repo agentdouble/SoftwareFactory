@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -201,18 +202,82 @@ def validate_findings(raw, *, allow_probe=False):
     return findings
 
 
+_CRITERION_TRANSLATION = str.maketrans({
+    '\u2018': "'",
+    '\u2019': "'",
+    '\u201a': "'",
+    '\u201b': "'",
+    '\u2032': "'",
+    '\u02bc': "'",
+    '\u201c': '"',
+    '\u201d': '"',
+    '\u201e': '"',
+    '\u201f': '"',
+    '\u2033': '"',
+    '\u2010': '-',
+    '\u2011': '-',
+    '\u2012': '-',
+    '\u2013': '-',
+    '\u2014': '-',
+    '\u2015': '-',
+    '\u2212': '-',
+})
+_LEADING_INDEX_RE = re.compile(
+    r'^(?:(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|\d+\s*[.):-])|[-*•])\s+'
+)
+
+
+def _normalize_criterion(text):
+    normalized = unicodedata.normalize('NFKC', text).translate(_CRITERION_TRANSLATION)
+    normalized = ' '.join(normalized.split())
+    while True:
+        stripped = _LEADING_INDEX_RE.sub('', normalized)
+        if not stripped or stripped == normalized:
+            break
+        normalized = stripped
+    normalized = normalized.rstrip('.; \t')
+    return normalized.casefold()
+
+
+def _match_review_criteria(rows, criteria):
+    criteria_set = set(criteria)
+    seen = set()
+    unmatched_rows = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('criterion'), str):
+            raise ReviewFormatError('résultat de revue sans critère unique')
+        raw = row['criterion']
+        if raw in criteria_set:
+            if raw in seen:
+                raise ReviewFormatError('résultat de revue sans critère unique')
+            seen.add(raw)
+        else:
+            unmatched_rows.append(row)
+    if unmatched_rows:
+        by_norm = {}
+        for criterion in criteria:
+            if criterion in seen:
+                continue
+            key = _normalize_criterion(criterion)
+            if key:
+                by_norm.setdefault(key, []).append(criterion)
+        for row in unmatched_rows:
+            key = _normalize_criterion(row['criterion'])
+            matches = by_norm.get(key, ())
+            if len(matches) != 1 or matches[0] in seen:
+                raise ReviewFormatError('résultat de revue sans critère unique')
+            seen.add(matches[0])
+
+
 def verdict(review, criteria):
     rows = review.get('results') if isinstance(review, dict) else None
     if not isinstance(rows, list) or len(rows) != len(criteria):
         raise ReviewFormatError('revue incomplète')
-    seen = set()
+    _match_review_criteria(rows, criteria)
     failures = []
     for row in rows:
-        if not isinstance(row, dict) or row.get('criterion') not in criteria or row['criterion'] in seen:
-            raise ReviewFormatError('résultat de revue sans critère unique')
         if type(row.get('passed')) is not bool or not isinstance(row.get('evidence'), str) or not row['evidence'].strip():
             raise ReviewFormatError('preuve de revue manquante')
-        seen.add(row['criterion'])
         if not row['passed']:
             failures.append(row['evidence'])
     try:
