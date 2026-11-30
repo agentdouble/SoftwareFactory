@@ -107,7 +107,7 @@ def serve(route, checkout, policy, *, aborted_external=None):
     checkout = checkout.resolve()
     url = urlsplit(route.request.url)
     if url.netloc != 'sfactory.test' or url.scheme != 'http':
-        if aborted_external is not None:
+        if isinstance(aborted_external, set):
             aborted_external.add(route.request.url)
         return route.abort()
     path = unquote(url.path)
@@ -271,12 +271,109 @@ def capture(checkout, policy, folder, sha, deadline, lock_fd, *, screenshots_onl
     request.write_text(json.dumps(dict(policy=policy, checkout=str(checkout), sha=sha, deadline=deadline,
                                        screenshots_only=screenshots_only, runtime_only=runtime_only,
                                        explore=explore)))
-    execute([sys.executable, '-I', '-W', 'ignore::RuntimeWarning:runpy', '-m', 'softwarefactory.design.browser',
-             str(request)], folder, folder / 'browser.log', deadline, lock_fd)
+    package_root = str(Path(__file__).resolve().parents[2])
+    bootstrap = (
+        'import runpy, sys; '
+        'sys.path.insert(0, sys.argv.pop(1)); '
+        'runpy.run_module("softwarefactory.design.browser", run_name="__main__", alter_sys=True)'
+    )
+    execute([sys.executable, '-B', '-I', '-W', 'ignore::RuntimeWarning:runpy', '-c', bootstrap,
+             package_root, str(request)], folder, folder / 'browser.log', deadline, lock_fd)
     pages = json.loads(result.read_text())
     result.unlink()
     request.unlink()
     return pages
+
+
+def _render_view_width(browser, checkout, policy, folder, sha, deadline, view, width, *,
+                       screenshots_only=False, runtime_only=False, explore=False):
+    remaining = 20000 if deadline is None else int(1000 * (deadline - time.monotonic()))
+    if remaining <= 0:
+        raise FactoryError('budget de capture design épuisé')
+    context = browser.new_context(viewport=dict(width=width, height=HEIGHT), device_scale_factor=1,
+                                  reduced_motion='reduce', service_workers='block', locale='fr-FR')
+    try:
+        aborted_external = set()
+        page_errors = []
+        console_errors = []
+        http_errors = []
+        request_failures = []
+
+        def on_route(route):
+            serve(route, checkout, policy, aborted_external=aborted_external)
+
+        def on_page_error(exc):
+            page_errors.append(str(exc)[:400])
+
+        def on_console(msg):
+            if msg.type != 'error':
+                return
+            location = (msg.location or {}).get('url', '')
+            if location and not location.startswith(ORIGIN) and location in aborted_external:
+                return
+            text = msg.text[:400]
+            if 'ERR_FAILED' in text and aborted_external and not location.startswith(ORIGIN):
+                return
+            console_errors.append(text)
+
+        def on_response(resp):
+            if resp.url.startswith(ORIGIN) and resp.status >= 400:
+                http_errors.append(dict(url=resp.url[len(ORIGIN):], status=resp.status,
+                                        method=resp.request.method))
+
+        def on_request_failed(req):
+            if req.url.startswith(ORIGIN):
+                request_failures.append(dict(url=req.url[len(ORIGIN):], method=req.method,
+                                             error=str(req.failure or 'failed')[:200]))
+
+        context.route('**/*', on_route)
+        context.route_web_socket('**/*', lambda ws: ws.close())
+        page = context.new_page()
+        page.on('pageerror', on_page_error)
+        page.on('console', on_console)
+        page.on('response', on_response)
+        page.on('requestfailed', on_request_failed)
+        page.set_default_timeout(min(remaining, 20000))
+        response = page.goto(ORIGIN + view['path'])
+        if not response or not response.ok:
+            raise FactoryError('vue design indisponible: ' + view['path'])
+        static_preview = (screenshots_only or runtime_only) and view.get('require_content')
+        state = 'attached' if static_preview else 'visible'
+        page.locator(view['ready']).first.wait_for(state=state)
+        _settle(page)
+        action_errors = _run_actions(page, view.get('actions'))
+        dom_health = page.evaluate(RUNTIME_HEALTH_SCRIPT)
+        if screenshots_only and view.get('require_content') and not dom_health['hasContent']:
+            raise FactoryError('vue vide, configurer le build et la vue avec sf design configure')
+        name = f"{view['id']}-{width}"
+        shot = folder / (name + '.png')
+        page.screenshot(path=shot, full_page=True, animations='disabled', caret='hide')
+        explored = _explore_page(page, view['path']) if explore else []
+        runtime = dict(
+            page_errors=page_errors,
+            console_errors=console_errors,
+            http_errors=http_errors,
+            request_failures=request_failures,
+            action_errors=action_errors,
+            broken_images=dom_health['brokenImages'],
+            overflow_px=dom_health['overflowPx'],
+            overflowing=dom_health['overflowing'],
+            has_content=dom_health['hasContent'],
+            explored=explored,
+        )
+        if screenshots_only or runtime_only:
+            return dict(view=view['id'], width=width, image=str(shot), sha=sha, runtime=runtime)
+        rows = rendered(page, view)
+        data = dict(view=view['id'], width=width, image=str(shot), texts=rows, browser=browser.version,
+                    platform=platform.system(), sha=sha, runtime=runtime)
+        baseline = (view.get('baseline') or {}).get(str(width))
+        if baseline:
+            data['comparison'] = compare(shot, baseline['image'], folder / (name + '-diff.png'))
+            data['reference'] = baseline['image']
+        data['fonts'] = sorted({font for row in rows for font in row['fonts']})
+        return data
+    finally:
+        context.close()
 
 
 def render_pages(checkout, policy, folder, sha, deadline, *, screenshots_only=False,
@@ -287,92 +384,15 @@ def render_pages(checkout, policy, folder, sha, deadline, *, screenshots_only=Fa
             browser = playwright.chromium.launch()
         except BrowserError:
             browser = playwright.chromium.launch(channel='chrome')
-        for view in policy['views']:
-            for width in WIDTHS:
-                remaining = 20000 if deadline is None else int(1000 * (deadline - time.monotonic()))
-                if remaining <= 0:
-                    raise FactoryError('budget de capture design épuisé')
-                context = browser.new_context(viewport=dict(width=width, height=HEIGHT), device_scale_factor=1,
-                                              reduced_motion='reduce', service_workers='block', locale='fr-FR')
-                try:
-                    aborted_external = set()
-                    page_errors = []
-                    console_errors = []
-                    http_errors = []
-                    request_failures = []
-                    context.route('**/*', lambda route, ext=aborted_external: serve(
-                        route, checkout, policy, aborted_external=ext))
-                    context.route_web_socket('**/*', lambda ws: ws.close())
-                    page = context.new_page()
-                    page.on('pageerror', lambda exc, out=page_errors: out.append(str(exc)[:400]))
-
-                    def on_console(msg, out=console_errors, ext=aborted_external):
-                        if msg.type != 'error':
-                            return
-                        location = (msg.location or {}).get('url', '')
-                        if location and not location.startswith(ORIGIN) and location in ext:
-                            return
-                        text = msg.text[:400]
-                        if 'ERR_FAILED' in text and ext and not location.startswith(ORIGIN):
-                            return
-                        out.append(text)
-
-                    def on_response(resp, out=http_errors):
-                        if resp.url.startswith(ORIGIN) and resp.status >= 400:
-                            out.append(dict(url=resp.url[len(ORIGIN):], status=resp.status,
-                                            method=resp.request.method))
-
-                    def on_request_failed(req, out=request_failures):
-                        if req.url.startswith(ORIGIN):
-                            out.append(dict(url=req.url[len(ORIGIN):], method=req.method,
-                                            error=str(req.failure or 'failed')[:200]))
-
-                    page.on('console', on_console)
-                    page.on('response', on_response)
-                    page.on('requestfailed', on_request_failed)
-                    page.set_default_timeout(min(remaining, 20000))
-                    response = page.goto(ORIGIN + view['path'])
-                    if not response or not response.ok:
-                        raise FactoryError('vue design indisponible: ' + view['path'])
-                    static_preview = (screenshots_only or runtime_only) and view.get('require_content')
-                    state = 'attached' if static_preview else 'visible'
-                    page.locator(view['ready']).first.wait_for(state=state)
-                    _settle(page)
-                    action_errors = _run_actions(page, view.get('actions'))
-                    dom_health = page.evaluate(RUNTIME_HEALTH_SCRIPT)
-                    if screenshots_only and view.get('require_content') and not dom_health['hasContent']:
-                        raise FactoryError('vue vide, configurer le build et la vue avec sf design configure')
-                    name = f"{view['id']}-{width}"
-                    shot = folder / (name + '.png')
-                    page.screenshot(path=shot, full_page=True, animations='disabled', caret='hide')
-                    explored = _explore_page(page, view['path']) if explore else []
-                    runtime = dict(
-                        page_errors=page_errors,
-                        console_errors=console_errors,
-                        http_errors=http_errors,
-                        request_failures=request_failures,
-                        action_errors=action_errors,
-                        broken_images=dom_health['brokenImages'],
-                        overflow_px=dom_health['overflowPx'],
-                        overflowing=dom_health['overflowing'],
-                        has_content=dom_health['hasContent'],
-                        explored=explored,
-                    )
-                    if screenshots_only or runtime_only:
-                        pages.append(dict(view=view['id'], width=width, image=str(shot), sha=sha, runtime=runtime))
-                        continue
-                    rows = rendered(page, view)
-                    data = dict(view=view['id'], width=width, image=str(shot), texts=rows, browser=browser.version,
-                                platform=platform.system(), sha=sha, runtime=runtime)
-                    baseline = (view.get('baseline') or {}).get(str(width))
-                    if baseline:
-                        data['comparison'] = compare(shot, baseline['image'], folder / (name + '-diff.png'))
-                        data['reference'] = baseline['image']
-                    data['fonts'] = sorted({font for row in rows for font in row['fonts']})
-                    pages.append(data)
-                finally:
-                    context.close()
-        browser.close()
+        try:
+            for view in policy['views']:
+                for width in WIDTHS:
+                    pages.append(_render_view_width(
+                        browser, checkout, policy, folder, sha, deadline, view, width,
+                        screenshots_only=screenshots_only, runtime_only=runtime_only, explore=explore,
+                    ))
+        finally:
+            browser.close()
     return pages
 
 

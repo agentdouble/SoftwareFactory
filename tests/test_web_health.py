@@ -87,6 +87,36 @@ class WebHealthTest(unittest.TestCase):
         self.assertIn('requête échouée', '\n'.join(report['errors']))
         self.assertIn('POST /api/unconfigured', '\n'.join(report['errors']))
 
+    def test_external_stylesheets_and_requests_are_aborted_without_crashing_route_handler(self):
+        from softwarefactory.design import browser
+        import inspect
+
+        report = self._run_health({
+            'index.html': (
+                '<!doctype html>'
+                '<head><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter"></head>'
+                '<body><main><h1>Contact</h1></main>'
+                '<script>fetch("https://external.example.invalid/ping").catch(()=>{});</script>'
+                '<script src="/app.js"></script></body>'
+            ),
+            'app.js': 'fetch("https://external.example.invalid/from-bundle").catch(()=>{});\n',
+        })
+        self.assertEqual('passed', report['state'], report['errors'])
+        self.assertEqual([], report['errors'])
+
+        class FakeRoute:
+            def __init__(self, url):
+                self.request = type('Req', (), {'url': url, 'method': 'GET'})()
+                self.aborted = False
+
+            def abort(self):
+                self.aborted = True
+
+        route = FakeRoute('https://fonts.googleapis.com/css2?family=Inter')
+        browser.serve(route, self.repo, {'mounts': {'/': '.'}}, aborted_external=route.request)
+        self.assertTrue(route.aborted)
+        self.assertIsNotNone(inspect.signature(browser._render_view_width))
+
     def test_interactive_actions_and_post_fixtures_verify_real_flows(self):
         html = (
             '<!doctype html><main><h1>Tâches</h1>'
