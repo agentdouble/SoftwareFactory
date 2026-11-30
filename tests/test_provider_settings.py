@@ -114,12 +114,22 @@ class ProviderTest(unittest.TestCase):
             self.assertEqual('medium', command[command.index('--effort') + 1])
             self.assertEqual('selected-model', command[command.index('--model') + 1])
             self.assertEqual(structured, '--json-schema' in command)
-            rules = json.loads(command[command.index('--settings') + 1])['permissions']['deny']
+            settings = json.loads(command[command.index('--settings') + 1])
+            self.assertEqual('proceed-in-sandbox', settings['toolPermission'])
+            self.assertTrue(settings['enableTerminalSandbox'])
+            self.assertFalse(settings['allowNonWorkspaceAccess'])
+            self.assertIn('read_file(*)', settings['permissions']['allow'])
+            rules = settings['permissions']['deny']
             self.assertEqual(structured, 'write_file(*)' in rules)
-            self.assertIn('command(*)', rules)
+            self.assertNotIn('command(*)', rules)
+            self.assertIn('command(git push)', rules)
+            self.assertIn('command(gh)', rules)
+            self.assertIn('command(regex:.*work-sync.*)', rules)
             folder = Path(command[command.index('--add-dir') + 1])
             self.assertEqual(b'asset', (folder / '1.png').read_bytes())
-            self.assertIn(str(folder / '1.png'), json.loads(prompt)['message']['content'])
+            content = json.loads(prompt)['message']['content']
+            self.assertIn(str(folder / '1.png'), content)
+            self.assertIn('BypassSandbox=true', content)
 
     def test_agy_rejects_error_and_incomplete_final_results(self):
         output = self.root / 'fail'
@@ -313,6 +323,51 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual('sonnet', worker_cmd[worker_cmd.index('--model') + 1])
         self.assertEqual('max', review_cmd[review_cmd.index('--effort') + 1])
         self.assertEqual('gemini-4-neon-high', review_cmd[review_cmd.index('--model') + 1])
+
+    def test_dirty_coordinator_workspace_is_reset_before_worker_integration(self):
+        (self.repo / 'label.txt').write_text('rouge\n')
+        git(self.repo, 'add', 'label.txt')
+        git(
+            self.repo,
+            '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+            'commit', '-m', 'label',
+        )
+        self.factory.register('app', self.repo, [[sys.executable, '-c', 'assert True']])
+        providers.select(self.factory.store, 'agy', 'low')
+
+        def agy_exec(command, cwd, log, *args, **kwargs):
+            if '--mode' in command:
+                (cwd / 'label.txt').write_text('bleu\n')
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+                return
+            schema = json.loads(command[command.index('--json-schema') + 1])
+            if 'tasks' in schema['properties']:
+                # Simulate a coordinator command that left scratch artifacts in integration workspace.
+                (cwd / 'label.txt').write_text('scratch\n')
+                (cwd / 'untracked.tmp').write_text('junk\n')
+                plan = {
+                    'question': '',
+                    'criteria': ['Le libellé devient bleu'],
+                    'tasks': [{
+                        'id': 'label', 'instructions': 'Changer rouge en bleu',
+                        'files': ['label.txt'], 'depends_on': [], 'visual': False,
+                    }],
+                    'proofs': [{
+                        'id': 'label-bleu', 'criterion': 'Le libellé devient bleu', 'owner': 'label',
+                        'command': [sys.executable, '-c', "from pathlib import Path; print('SFACTORY_OBSERVED', Path('label.txt').read_text().strip())"],
+                        'test_files': [], 'steps': ['Lire label.txt'], 'expected': 'bleu', 'baseline': 'rouge',
+                    }],
+                    'recreated_journeys': [], 'checks': [],
+                }
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': plan}}) + '\n')
+            else:
+                review = {'results': [{'criterion': 'Le libellé devient bleu', 'passed': True, 'evidence': 'ok'}], 'findings': []}
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': review}}) + '\n')
+
+        job = self.factory.submit('app', 'Passer le libellé en bleu', 'dirty-coord')
+        with patch('softwarefactory.agy.execute', side_effect=agy_exec):
+            result = self.factory.run(job)
+        self.assertEqual('verified', result['state'], result['feedback'])
 
     def test_cli_settings_reads_updates_resets_and_lists_models(self):
         cli_parser = parser()

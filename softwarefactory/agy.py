@@ -20,6 +20,13 @@ def review_evidence(output, bare, base, candidate, proofs):
     return patch, rows
 
 
+HEADLESS_GUIDANCE = (
+    'Runtime constraints: headless sandboxed SoftwareFactory session inside the assigned checkout. '
+    'Skip personal host-sync instructions (such as work-sync), never pass BypassSandbox=true on run_command, '
+    'and never push or access external services.'
+)
+
+
 class Agy(CommandAgent):
     def environment(self):
         return None
@@ -29,7 +36,15 @@ class Agy(CommandAgent):
         log = output / 'agent.log'
         command = ['agy', '--sandbox', '--disable-slash-commands', '--effort', self.effort,
                    '--input-format', 'stream-json', '--output-format', 'stream-json']
-        deny = ['command(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']
+        allow = ['read_file(*)']
+        deny = [
+            'mcp(*)',
+            'read_url(*)',
+            'execute_url(*)',
+            'command(git push)',
+            'command(gh)',
+            'command(regex:.*work-sync.*)',
+        ]
         if role in WRITE_ROLES:
             command.extend(['--mode', 'accept-edits'])
         else:
@@ -47,15 +62,20 @@ class Agy(CommandAgent):
         if evidence.is_dir():
             command.extend(['--add-dir', str(evidence)])
             deny.append(f'write_file({evidence})')
-        settings = {'agentMode': '', 'allowNonWorkspaceAccess': False, 'toolPermission': 'request-review',
-                    'permissions': {'deny': deny}}
+        settings = {
+            'agentMode': '',
+            'allowNonWorkspaceAccess': False,
+            'enableTerminalSandbox': True,
+            'toolPermission': 'proceed-in-sandbox',
+            'permissions': {'allow': allow, 'deny': deny},
+        }
         command.extend(['--settings', json.dumps(settings)])
         if model:
             command.extend(['--model', model])
         schema = SCHEMAS.get(role)
         if schema:
             command.extend(['--json-schema', json.dumps(schema)])
-        message = {'event': 'user', 'message': {'content': prompt}}
+        message = {'event': 'user', 'message': {'content': prompt + '\n' + HEADLESS_GUIDANCE}}
         execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', env=self.environment(), on_spawn=on_spawn)
         result = None
         with log.open() as stream:

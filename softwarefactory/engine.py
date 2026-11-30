@@ -434,6 +434,9 @@ class Factory:
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
         if job['state'] in ('design_resume', 'verify_resume') or (previous and job['candidate'] and (previous / 'verify').is_dir()):
             complete = {t['id'] for t in plan['tasks']}
+        if git(workspace, 'rev-parse', 'HEAD') != base or git(workspace, 'status', '--porcelain'):
+            git(workspace, 'reset', '--hard', base)
+            git(workspace, 'clean', '-fdx')
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
