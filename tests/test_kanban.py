@@ -350,20 +350,23 @@ class KanbanBridgeTest(unittest.TestCase):
         j1, j2 = [item['job_id'] for item in res['submitted']]
         self.assertEqual([j1], launched)
 
-        # Simulate j1 crashed while in 'running' state (no lock held)
-        self.factory.store.record(j1, 'running', '1', state='running')
+        # Simulate j1 crashed while in 'running' state on its final allowed attempt (no lock held)
+        j1_profile = self.factory.store.job(j1)['profile']
+        final_attempt = int(j1_profile['attempts'])
+        self.factory.store.record(j1, 'running', str(final_attempt), state='running', attempt=final_attempt)
         kanban.sync_board(self.factory, launch=False)
         card1 = self._read_tickets()[0]
         self.assertTrue(card1['needs_attention'])
         self.assertIn('interrompue', card1['error'].lower())
 
-        # Drag interrupted card back to Todo -> resumes cleanly
+        # Drag interrupted card back to Todo -> resumes cleanly and preserves attempt budget
         card1['status'] = 'todo'
         self._write_tickets([card1, self._read_tickets()[1]])
         resumed_launch = []
         res2 = kanban.sync_board(self.factory, launcher=resumed_launch.append)
         self.assertEqual([j1], res2['resumed'])
         self.assertEqual([j1], resumed_launch)
+        self.assertGreaterEqual(self.factory.store.job(j1)['profile']['attempts'], final_attempt + 1)
 
         # When desk_tasks finishes j1 (verified), dispatch_next automatically starts j2
         self.factory.store.record(j1, 'verified', 'abc', state='verified')

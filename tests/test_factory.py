@@ -355,3 +355,45 @@ Factory(sys.argv[1], Crash()).run(sys.argv[2])
         self.assertGreater(sum(1 for role, _ in self.agents.prompts if role == 'worker'), worker_calls_before)
         worker_prompts = [p for role, p in self.agents.prompts if role == 'worker']
         self.assertIn('Police Inter requise', worker_prompts[-1])
+
+    def test_operator_keyboard_interrupt_on_final_attempt_preserves_budget(self):
+        self.register(attempts=1)
+        job = self.submit()
+
+        def interrupt_once(*args):
+            raise KeyboardInterrupt()
+
+        with patch.object(self.agents, 'invoke', side_effect=interrupt_once):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run(job)
+
+        interrupted = self.factory.store.job(job)
+        self.assertEqual(('retry', 1), (interrupted['state'], interrupted['attempt']))
+        self.assertEqual(2, interrupted['profile']['attempts'])
+        self.assertEqual('Exécution interrompue par son opérateur.', interrupted['feedback'])
+        non_duration = [e for e in self.factory.store.events(job) if e['kind'] != 'duration']
+        self.assertEqual('interrupted', non_duration[-1]['kind'])
+
+        data = self.factory.run(job)
+        self.assertEqual(('verified', 2), (data['state'], data['attempt']), data['feedback'])
+
+    def test_crash_recovery_on_final_attempt_preserves_budget(self):
+        self.register(attempts=1)
+        job = self.submit()
+        runner = """
+import os, sys
+from softwarefactory import Factory
+class Crash:
+    def invoke(self, *args):
+        os._exit(22)
+Factory(sys.argv[1], Crash()).run(sys.argv[2])
+"""
+        child = subprocess.run([sys.executable, '-c', runner, str(self.factory.store.home), job])
+        self.assertEqual(22, child.returncode)
+        crashed = self.factory.status(job)
+        self.assertEqual(('running', 1, 1), (crashed['state'], crashed['attempt'], crashed['profile']['attempts']))
+
+        data = self.factory.run(job)
+        self.assertEqual(('verified', 2), (data['state'], data['attempt']), data['feedback'])
+        self.assertGreaterEqual(data['profile']['attempts'], 2)
+        self.assertIn('interrupted', [e['kind'] for e in data['events']])

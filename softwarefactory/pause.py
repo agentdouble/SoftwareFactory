@@ -367,6 +367,7 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
     home_str = _norm_path(store.home)
     target_repo, target_slug = _project_repo_and_slug(store, project) if (project and not all_projects) else (None, None)
     stopped_pids = []
+    signaled_run_jobs = set()
     if kill_processes:
         rows = _process_table()
         protected = _ancestor_pids(rows, os.getpid())
@@ -388,6 +389,8 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
                 target_slug=target_slug,
             ):
                 roots.add(pid)
+                if action == 'run' and action_args:
+                    signaled_run_jobs.add(action_args[0])
         targets = set(roots)
         changed = True
         while changed:
@@ -401,7 +404,8 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
     target_cf = str(project or '').casefold()
     paused_jobs = []
     for row in store.list():
-        if row['state'] != 'running':
+        is_signaled = row['id'] in signaled_run_jobs
+        if row['state'] != 'running' and not (is_signaled and row['state'] == 'retry'):
             continue
         if not all_projects and str(row['project']).casefold() != target_cf:
             continue
@@ -410,21 +414,26 @@ def stop_active(store, *, project=None, all_projects=False, reason='', kill_proc
         try:
             with store.claim(row['id']):
                 data = store.job(row['id'])
-                if data['state'] != 'running':
+                if data['state'] != 'running' and not (is_signaled and data['state'] == 'retry'):
                     continue
                 profile = dict(data['profile'])
-                profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + 1)
+                current_attempts = int(profile.get('attempts', 2))
+                min_attempts = max(current_attempts, int(data['attempt']) + 1)
+                profile['attempts'] = min_attempts
+                events = store.events(row['id'])
+                last_kind = next((e['kind'] for e in reversed(events) if e['kind'] != 'duration'), None)
                 detail = str(reason or '').strip() or (
                     'SoftwareFactory mis en pause globale.' if all_projects else f'Projet {data["project"]} mis en pause.'
                 )
-                store.record(
-                    row['id'],
-                    'paused',
-                    detail,
-                    state='retry',
-                    profile=json.dumps(profile),
-                    feedback='Exécution mise en pause. Examiner le candidat disponible à la reprise.',
-                )
+                if data['state'] == 'running' or last_kind != 'paused' or current_attempts < min_attempts:
+                    store.record(
+                        row['id'],
+                        'paused',
+                        detail,
+                        state='retry',
+                        profile=json.dumps(profile),
+                        feedback='Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+                    )
                 paused_jobs.append(row['id'])
         except (Busy, FactoryError):
             continue

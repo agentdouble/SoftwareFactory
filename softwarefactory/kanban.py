@@ -1273,11 +1273,14 @@ def sync_board(
                         except FactoryError as exc:
                             errors.append({'ticket_id': ticket.get('id'), 'job_id': job_id, 'error': str(exc)})
                     else:
+                        profile = dict(job_data['profile'])
+                        profile['attempts'] = max(int(profile.get('attempts', 2)), int(job_data['attempt']) + 1)
                         store.record(
                             job_id,
                             'resumed',
                             'Reprise demandée depuis le Kanban.',
                             state='retry',
+                            profile=json.dumps(profile),
                             feedback='Tentative interrompue. Examiner le candidat disponible.',
                         )
                         resumed.append(job_id)

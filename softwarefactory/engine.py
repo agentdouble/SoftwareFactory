@@ -255,14 +255,18 @@ class Factory:
                 history = self.store.events(job)
                 last = next(e for e in reversed(history) if e['kind'] == 'running')
                 age = max(0, time.time() - datetime.fromisoformat(last['time']).timestamp())
+                profile = dict(profile)
+                profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + 1)
                 self.store.record(job, 'interrupted', 'Tentative précédente terminée sans verdict.',
-                                  state='retry', elapsed=data['elapsed'] + age, feedback='Tentative interrompue. Examiner le candidat disponible.')
+                                  state='retry', elapsed=data['elapsed'] + age, profile=json.dumps(profile),
+                                  feedback='Tentative interrompue. Examiner le candidat disponible.')
             while True:
                 data = self.store.job(job)
+                profile = data['profile']
                 if not ignore_pause and pause.is_paused(
                     self.store,
                     data['project'],
-                    repo=(data.get('profile') or {}).get('repo'),
+                    repo=(profile or {}).get('repo'),
                 ):
                     self.store.record(
                         job,
@@ -270,7 +274,7 @@ class Factory:
                         pause.paused_message(
                             self.store,
                             data['project'],
-                            repo=(data.get('profile') or {}).get('repo'),
+                            repo=(profile or {}).get('repo'),
                         ),
                         state='retry',
                     )
@@ -308,8 +312,40 @@ class Factory:
                 except ProofFailure as exc:
                     self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except KeyboardInterrupt:
-                    self.store.record(job, 'interrupted', 'Exécution interrompue.', state='retry',
-                                      feedback='Exécution interrompue par son opérateur.')
+                    updated_profile = dict(profile)
+                    updated_profile['attempts'] = max(int(updated_profile.get('attempts', 2)), attempt + 1)
+                    if not ignore_pause and pause.is_paused(
+                        self.store,
+                        data['project'],
+                        repo=updated_profile.get('repo'),
+                    ):
+                        info = pause.pause_info(
+                            self.store,
+                            data['project'],
+                            repo=updated_profile.get('repo'),
+                        )
+                        detail = str((info or {}).get('reason') or '').strip() or pause.paused_message(
+                            self.store,
+                            data['project'],
+                            repo=updated_profile.get('repo'),
+                        )
+                        self.store.record(
+                            job,
+                            'paused',
+                            detail,
+                            state='retry',
+                            profile=json.dumps(updated_profile),
+                            feedback='Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+                        )
+                    else:
+                        self.store.record(
+                            job,
+                            'interrupted',
+                            'Exécution interrompue.',
+                            state='retry',
+                            profile=json.dumps(updated_profile),
+                            feedback='Exécution interrompue par son opérateur.',
+                        )
                     raise
                 except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     self.store.record(job, 'retry', str(exc), state='retry', feedback=str(exc))

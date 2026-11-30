@@ -405,6 +405,101 @@ class PauseTests(unittest.TestCase):
         self.assertFalse(board4['pause']['all'])
         self.assertEqual(board4['pause']['projects'], [])
 
+    def test_factory_run_keyboard_interrupt_while_paused_preserves_budget_and_stop_active_reports_job(self):
+        self.factory.register('ProjetB', self.repo_b, attempts=1)
+        job_b = self.factory.submit('ProjetB', 'Paused SIGTERM task', source='manual:sigterm-pause')
+
+        def pause_and_interrupt(data, bare, folder, lock_fd, deadline, previous):
+            pause.pause_project(
+                self.factory,
+                'ProjetB',
+                reason='Pause demandée par Jeremy',
+                stop=False,
+                sync_kanban=False,
+            )
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(self.factory, '_attempt', side_effect=pause_and_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run(job_b)
+
+        updated = self.factory.store.job(job_b)
+        self.assertEqual(updated['state'], 'retry')
+        self.assertEqual(updated['attempt'], 1)
+        self.assertEqual(updated['profile']['attempts'], 2)
+        self.assertEqual(
+            updated['feedback'],
+            'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+        )
+        events_before_stop = self.factory.store.events(job_b)
+        non_duration = [e for e in events_before_stop if e['kind'] != 'duration']
+        self.assertEqual(non_duration[-1]['kind'], 'paused')
+        self.assertEqual(non_duration[-1]['detail'], 'Pause demandée par Jeremy')
+
+        # stop_active reports a signaled run job that already moved to retry/paused without duplicating 'paused'
+        fake_cmd = f'{sys.executable} -m softwarefactory.desk_tasks {self.factory.store.home} run {job_b}'
+        with mock.patch.object(pause, '_process_table', return_value=[(99991, 1, fake_cmd)]), \
+                mock.patch.object(pause, '_terminate_pids', return_value=[99991]):
+            stop_res = pause.stop_active(
+                self.factory.store,
+                project='ProjetB',
+                reason='Pause demandée par Jeremy',
+                kill_processes=True,
+            )
+        self.assertEqual(stop_res['paused_jobs'], [job_b])
+        self.assertEqual(
+            sum(1 for e in self.factory.store.events(job_b) if e['kind'] == 'paused'),
+            1,
+        )
+
+        # Race case: signaled run job recorded 'interrupted' on its final attempt before pause flag was seen
+        job_race = self.factory.submit('ProjetB', 'Race SIGTERM task', source='manual:sigterm-race')
+        self.factory.store.record(
+            job_race,
+            'interrupted',
+            'Exécution interrompue.',
+            state='retry',
+            attempt=1,
+            feedback='Exécution interrompue par son opérateur.',
+        )
+        self.factory.store.record(job_race, 'duration', '1', elapsed=2.0)
+        fake_race_cmd = f'{sys.executable} -m softwarefactory.desk_tasks {self.factory.store.home} run {job_race}'
+        with mock.patch.object(pause, '_process_table', return_value=[(99992, 1, fake_race_cmd)]), \
+                mock.patch.object(pause, '_terminate_pids', return_value=[99992]):
+            race_res = pause.stop_active(
+                self.factory.store,
+                project='ProjetB',
+                reason='Pause demandée par Jeremy',
+                kill_processes=True,
+            )
+        self.assertEqual(race_res['paused_jobs'], [job_race])
+        raced = self.factory.store.job(job_race)
+        self.assertEqual(raced['state'], 'retry')
+        self.assertEqual(raced['profile']['attempts'], 2)
+        self.assertEqual(
+            raced['feedback'],
+            'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+        )
+        self.assertEqual(self.factory.store.events(job_race)[-1]['kind'], 'paused')
+
+        # Unpausing and re-running succeeds instead of immediately failing from exhausted budget
+        pause.unpause_project(self.factory, 'ProjetB', dispatch=False)
+
+        def succeed_attempt(data, bare, folder, lock_fd, deadline, previous):
+            self.factory.store.record(
+                data['id'],
+                'verified',
+                data['base'],
+                state='verified',
+                candidate=data['base'],
+                feedback='',
+            )
+
+        with mock.patch.object(self.factory, '_attempt', side_effect=succeed_attempt):
+            resumed = self.factory.run(job_b)
+        self.assertEqual(resumed['state'], 'verified')
+        self.assertEqual(resumed['attempt'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()
