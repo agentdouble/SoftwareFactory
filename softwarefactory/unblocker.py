@@ -36,7 +36,7 @@ CORE_SF_TEST_MODULES = (
     'tests/test_sandbox_env.py',
     'tests/test_project_memory.py',
 )
-TEST_TIMEOUT_SECONDS = 180
+TEST_TIMEOUT_SECONDS = 420
 VALID_CATEGORIES = frozenset({'sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human'})
 VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'escalate_human'})
 
@@ -275,7 +275,18 @@ def _write_active(store, payload, *, job_id=None):
 
 
 def active_label_for_job(store, job_id):
-    state = next((item for item in active_runs(store) if item.get('job_id') == job_id), None)
+    runs = active_runs(store)
+    state = next((item for item in runs if item.get('job_id') == job_id), None)
+    if not state:
+        state = next(
+            (
+                item
+                for item in runs
+                if item.get('stage') in ('fixing_sf', 'testing_sf')
+                and job_id in (item.get('related_job_ids') or ())
+            ),
+            None,
+        )
     if not state:
         return None
     stage = state.get('stage')
@@ -314,6 +325,32 @@ def active_error_signatures(store):
         for item in active_runs(store)
         if str(item.get('error_signature') or '').strip()
     }
+
+
+def active_covered_jobs(store):
+    covered = set()
+    for item in active_runs(store):
+        if item.get('job_id'):
+            covered.add(item['job_id'])
+        if item.get('stage') in ('fixing_sf', 'testing_sf'):
+            for rel in item.get('related_job_ids') or ():
+                if rel:
+                    covered.add(rel)
+    return covered
+
+
+def _active_sibling_sf_fix(store, target_job_id, related_job_ids):
+    related_set = {str(jid).strip() for jid in (related_job_ids or ()) if str(jid).strip()}
+    for item in active_runs(store):
+        other_job = item.get('job_id') or ''
+        if not other_job or other_job == target_job_id:
+            continue
+        if item.get('stage') not in ('fixing_sf', 'testing_sf'):
+            continue
+        other_related = {str(jid).strip() for jid in (item.get('related_job_ids') or ()) if str(jid).strip()}
+        if other_job in related_set or target_job_id in other_related:
+            return item
+    return None
 
 
 def _blocked_merge_info(store, ticket):
@@ -579,12 +616,22 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     same_fp = [row for row in phase_history if row.get('fingerprint') == fp]
     if any(row.get('state') == 'escalated' for row in same_fp):
         return False
-    if len(same_fp) >= settings['max_attempts_per_job']:
+
+    def _is_internal_crash(row):
+        return row.get('state') == 'failed' and not row.get('category') and not row.get('action')
+
+    same_fp_crashes = [row for row in same_fp if _is_internal_crash(row)]
+    same_fp_effective = [row for row in same_fp if not _is_internal_crash(row)]
+    if len(same_fp_effective) >= settings['max_attempts_per_job']:
         return False
-    non_sf_fix = [row for row in phase_history if row.get('state') != 'fixed_sf']
+    if len(same_fp_crashes) >= settings['max_attempts_per_job'] + 2:
+        return False
+    non_sf_fix = [
+        row for row in phase_history if row.get('state') != 'fixed_sf' and not _is_internal_crash(row)
+    ]
     if len(non_sf_fix) >= settings['max_attempts_per_job'] + 2:
         return False
-    if len(phase_history) >= (settings['max_attempts_per_job'] + 2) * 2:
+    if len(phase_history) >= (settings['max_attempts_per_job'] + 2) * 3:
         return False
     return True
 
@@ -599,7 +646,7 @@ def find_next_blocked_batch(store, tickets=None, *, limit=None, now=None):
     if available <= 0:
         return []
     selected = []
-    seen = set()
+    seen = active_covered_jobs(store)
     seen_sigs = active_error_signatures(store)
     for candidate in blocked_candidates(store, tickets):
         jid = candidate['job_id']
@@ -892,6 +939,14 @@ def _safe_test_targets(worktree, requested_modules):
     return targets
 
 
+def _decode_subprocess_output(raw):
+    if raw is None:
+        return ''
+    if isinstance(raw, (bytes, bytearray)):
+        return raw.decode('utf-8', errors='replace')
+    return str(raw)
+
+
 def _run_sf_tests(worktree, requested_modules, log_path):
     targets = _safe_test_targets(worktree, requested_modules)
     if targets:
@@ -912,12 +967,15 @@ def _run_sf_tests(worktree, requested_modules, log_path):
             cmd,
             cwd=str(worktree),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=TEST_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or '') + '\n' + (exc.stderr or '') + '\nTimeout des tests SoftwareFactory.'
+        stdout_text = _decode_subprocess_output(exc.stdout)
+        stderr_text = _decode_subprocess_output(exc.stderr)
+        output = stdout_text + '\n' + stderr_text + '\nTimeout des tests SoftwareFactory.'
         Path(log_path).write_text(output, encoding='utf-8')
         return False, output[-2000:]
     combined = (proc.stdout or '') + ('\n' if proc.stdout and proc.stderr else '') + (proc.stderr or '')
@@ -945,7 +1003,21 @@ def _dirty_paths(repo):
     return paths
 
 
-def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics, diagnosis, deadline, lock_fd, *, error_signature=''):
+def _apply_sf_fix(
+    factory,
+    store,
+    profile,
+    sf_repo,
+    run_id,
+    run_dir,
+    diagnostics,
+    diagnosis,
+    deadline,
+    lock_fd,
+    *,
+    error_signature='',
+    related_job_ids=(),
+):
     sf_repo = Path(sf_repo).resolve()
     sf_head = git(sf_repo, 'rev-parse', 'HEAD')
     bare = run_dir / 'sf.git'
@@ -953,6 +1025,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
     git(run_dir, 'init', '--bare', str(bare))
     git(bare, 'fetch', '--no-tags', str(sf_repo), sf_head)
     git(bare, 'worktree', 'add', '--detach', str(worktree), sf_head)
+    tracked_related = [str(j).strip() for j in related_job_ids if str(j).strip()]
 
     try:
         _write_active(
@@ -963,6 +1036,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 'project': diagnostics['target'].get('project', ''),
                 'stage': 'fixing_sf',
                 'error_signature': error_signature,
+                'related_job_ids': tracked_related,
             },
         )
         fixer_prompt = (
@@ -1034,6 +1108,7 @@ def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics
                 'project': diagnostics['target'].get('project', ''),
                 'stage': 'testing_sf',
                 'error_signature': error_signature,
+                'related_job_ids': tracked_related,
             },
         )
         requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
@@ -1440,6 +1515,36 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     _update_ticket_notice(store, target_job_id, error_message=msg, kanban_file=kanban_file)
                     error = msg
                 else:
+                    fix_related = list(dict.fromkeys([*diagnosis['related_job_ids'], *same_error_siblings]))
+                    with _dispatch_lock_path(store).open('a') as admission:
+                        fcntl.flock(admission, fcntl.LOCK_EX)
+                        try:
+                            sibling_fix = _active_sibling_sf_fix(store, target_job_id, fix_related)
+                            if sibling_fix is None:
+                                _write_active(
+                                    store,
+                                    {
+                                        'run_id': run_id,
+                                        'job_id': target_job_id,
+                                        'project': candidate['project'],
+                                        'stage': 'fixing_sf',
+                                        'error_signature': target_sig,
+                                        'related_job_ids': fix_related,
+                                    },
+                                    job_id=target_job_id,
+                                )
+                        finally:
+                            fcntl.flock(admission, fcntl.LOCK_UN)
+                    if sibling_fix is not None:
+                        return {
+                            'id': run_id,
+                            'job_id': target_job_id,
+                            'project': candidate['project'],
+                            'kind': candidate['kind'],
+                            'state': 'deferred',
+                            'summary': f"Correctif SF déjà pris en charge par {sibling_fix.get('run_id') or sibling_fix.get('job_id')}.",
+                            'resumed_jobs': [],
+                        }
                     fix_result = _apply_sf_fix(
                         factory,
                         store,
@@ -1452,6 +1557,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                         deadline,
                         lock_fd,
                         error_signature=target_sig,
+                        related_job_ids=fix_related,
                     )
                     sf_commit = fix_result.get('sf_commit') or ''
                     sf_branch = fix_result.get('sf_branch') or ''

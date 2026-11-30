@@ -86,7 +86,7 @@ def build_plist(
         'StartInterval': int(start_interval),
         'RunAtLoad': True,
         'AbandonProcessGroup': True,
-        'ProcessType': 'Background',
+        'ProcessType': 'Standard',
         'EnvironmentVariables': {
             'HOME': str(Path.home()),
             'PATH': merged_path(path_env),

@@ -433,6 +433,7 @@ class KanbanBridgeTest(unittest.TestCase):
         data = plistlib.loads(plist_file.read_bytes())
         self.assertEqual(kanban_launchd.LABEL, data['Label'])
         self.assertTrue(data['AbandonProcessGroup'])
+        self.assertEqual('Standard', data['ProcessType'])
         self.assertTrue(data['RunAtLoad'])
         self.assertEqual(2, data['ThrottleInterval'])
         self.assertEqual(30, data['StartInterval'])

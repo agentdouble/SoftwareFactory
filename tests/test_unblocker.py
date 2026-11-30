@@ -521,6 +521,100 @@ class UnblockerTests(unittest.TestCase):
         self.assertFalse(card.get('needs_attention', False))
         self.assertIsNone(card.get('error'))
 
+    def test_run_sf_tests_handles_bytes_timeout_output_without_crashing(self):
+        import subprocess
+
+        log_path = self.root / 'timeout-tests.log'
+        timeout_exc = subprocess.TimeoutExpired(
+            cmd=['python', '-m', 'unittest'],
+            timeout=180,
+            output=b'partial stdout \xc3\xa9',
+            stderr=b'partial stderr',
+        )
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=timeout_exc):
+            ok, tail = unblocker._run_sf_tests(self.sf_repo, ['tests/test_helper.py'], log_path)
+        self.assertFalse(ok)
+        self.assertIn('partial stdout é', tail)
+        self.assertIn('partial stderr', tail)
+        self.assertIn('Timeout des tests SoftwareFactory.', log_path.read_text(encoding='utf-8'))
+
+    def test_internal_unblocker_crashes_do_not_exhaust_same_fp_budget(self):
+        job_id = self._create_failed_job('Supprimer formation', 'revue en échec: No visual-review artifact', 'manual:crash-budget')
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        cand = next(c for c in unblocker.blocked_candidates(self.store) if c['job_id'] == job_id)
+        for idx in range(2):
+            unblocker._record_run(
+                self.store,
+                f'unblock-crash-{idx}',
+                job_id,
+                'demo',
+                cand['fingerprint'],
+                kind='failed',
+                category='',
+                action='',
+                state='failed',
+                error='can only concatenate str (not "bytes") to str',
+            )
+        cfg = unblocker.policy(self.store, enabled=True, cooldown_seconds=0, max_attempts_per_job=2)
+        self.assertTrue(unblocker.should_auto_unblock(self.store, cand, cfg=cfg))
+
+    def test_parallel_fix_sf_defers_when_sibling_already_fixing_related_job(self):
+        import fcntl
+
+        j1 = self._create_failed_job('Job A', 'revue incomplète', 'manual:dup-fix-a')
+        j2 = self._create_failed_job('Job B', 'résultat de revue sans critère unique', 'manual:dup-fix-b')
+        kanban.sync_job(self.store, j1, create_if_missing=True)
+        kanban.sync_job(self.store, j2, create_if_missing=True)
+
+        roles = []
+
+        class _DiagOnlyAgent:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                output.mkdir(parents=True, exist_ok=True)
+                roles.append(role)
+                if role == 'unblocker':
+                    return {
+                        'category': 'sf_bug',
+                        'action': 'fix_sf',
+                        'summary': 'Même bug format revue',
+                        'sf_fix_instructions': 'Fix verdict',
+                        'sf_test_modules': ['tests/test_helper.py'],
+                        'resume_feedback': 'Reprise',
+                        'human_message': '',
+                        'related_job_ids': [j1],
+                    }
+                raise AssertionError(f'ne doit pas lancer {role} en doublon')
+
+        self.factory.agent = _DiagOnlyAgent()
+        unblocker.policy(self.store, enabled=True, max_parallel=2, cooldown_seconds=0)
+        # Hold j1 active in fixing_sf covering j2
+        lock_path = unblocker._job_lock_path(self.store, j1)
+        with lock_path.open('a') as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unblocker._write_active(
+                self.store,
+                {
+                    'run_id': 'unblock-sibling',
+                    'job_id': j1,
+                    'project': 'demo',
+                    'stage': 'fixing_sf',
+                    'related_job_ids': [j2],
+                },
+                job_id=j1,
+            )
+            try:
+                # find_next_blocked_batch skips j2 while j1 is covering it
+                self.assertEqual([], unblocker.find_next_blocked_batch(self.store))
+                self.assertEqual('Débloqueur · corrige SoftwareFactory', unblocker.active_label_for_job(self.store, j2))
+                # Even if j2 was already diagnosing in parallel, fix_sf defers cleanly instead of duplicating fixer
+                report = unblocker.run(self.factory, job_id=j2, sf_repo=self.sf_repo, dispatch=False)
+                self.assertEqual('deferred', report['state'])
+                self.assertEqual(['unblocker'], roles)
+                self.assertEqual([], unblocker.list_runs(self.store, job_id=j2))
+            finally:
+                unblocker._write_active(self.store, None, job_id=j1)
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+
 
 if __name__ == '__main__':
     unittest.main()
