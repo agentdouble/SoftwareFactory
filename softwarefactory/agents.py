@@ -76,13 +76,30 @@ MERGE_CONFLICT = obj({
     'resolved': {'type': 'boolean'},
     'summary': STRING,
 })
+UNBLOCK_DIAGNOSIS = obj({
+    'category': {'type': 'string', 'enum': ['sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human']},
+    'action': {'type': 'string', 'enum': ['fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'escalate_human']},
+    'summary': STRING,
+    'sf_fix_instructions': STRING,
+    'sf_test_modules': array(STRING),
+    'resume_feedback': STRING,
+    'human_message': STRING,
+    'related_job_ids': array(STRING),
+})
+UNBLOCK_SF_FIX = obj({
+    'fixed': {'type': 'boolean'},
+    'summary': STRING,
+    'test_modules': array(STRING),
+    'commit_message': STRING,
+})
 
-WRITE_ROLES = frozenset({'worker', 'merge-resolver'})
+WRITE_ROLES = frozenset({'worker', 'merge-resolver', 'unblocker-fixer'})
 
 SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view', 'before', 'name')}),
            'coordinator': PLAN, 'reviewer': REVIEW, 'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE,
            'design-reviewer': DESIGN_REVIEW, 'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT,
-           'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS, 'merge-resolver': MERGE_CONFLICT}
+           'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS, 'merge-resolver': MERGE_CONFLICT,
+           'unblocker': UNBLOCK_DIAGNOSIS, 'unblocker-fixer': UNBLOCK_SF_FIX}
 
 
 def validate_plan(plan, limit, protected):

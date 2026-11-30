@@ -426,6 +426,14 @@ def job_projection(store, job_data, *, running_count=0):
         status = 'in_progress'
         progress = state
 
+    from . import unblocker
+
+    unblock_label = unblocker.active_label_for_job(store, job_id)
+    if unblock_label:
+        progress = unblock_label
+        needs_attention = False
+        error = None
+
     return {
         'status': status,
         'progress': progress,
@@ -917,6 +925,7 @@ def sync_board(
     launcher=None,
     merge_launcher=None,
     ideas_launcher=None,
+    unblock_launcher=None,
 ):
     store = factory.store
     cfg = config(store)
@@ -939,10 +948,12 @@ def sync_board(
     merged_queued = []
     merges_launched = []
     ideas_launched = []
+    unblocks_launched = []
     errors = []
     to_launch = []
     to_merge = []
     to_generate_ideas = []
+    to_unblock = []
     feedback_error_ids = set()
 
     with _board_lock(store):
@@ -1150,11 +1161,22 @@ def sync_board(
 
             # Step F: Auto-replenish Idées agent column when enabled for a project and count hits 0
             if launch:
-                from . import ideas
+                from . import ideas, unblocker
 
                 for proj_name, profile, _cfg in ideas.enabled_projects(store):
                     if ideas.should_auto_generate(store, proj_name, profile, tickets):
                         to_generate_ideas.append(proj_name)
+
+                # Step G: Auto-unblock failed / interrupted / merge-blocked tasks when enabled
+                candidate = unblocker.find_next_blocked(store, tickets)
+                if candidate is not None and candidate['job_id'] not in to_launch:
+                    to_unblock.append(candidate['job_id'])
+                    _, target_ticket = _find_ticket(tickets, job_id=candidate['job_id'])
+                    if target_ticket is not None:
+                        target_ticket['progress'] = 'Débloqueur · analyse le blocage'
+                        target_ticket.pop('needs_attention', None)
+                        target_ticket.pop('error', None)
+                        target_ticket['updated_at'] = _utc_now()
 
             after = _serialize_board(doc)
             wrote = after != before
@@ -1163,7 +1185,7 @@ def sync_board(
         finally:
             _SYNCING.active = False
 
-    if launcher is None or merge_launcher is None or ideas_launcher is None:
+    if launcher is None or merge_launcher is None or ideas_launcher is None or unblock_launcher is None:
         from . import desk_tasks
 
     spawn = launcher if launcher is not None else (lambda jid: desk_tasks.launch(store, 'run', jid))
@@ -1190,6 +1212,15 @@ def sync_board(
             spawn_ideas(proj_name)
             ideas_launched.append(proj_name)
 
+        spawn_unblock = (
+            unblock_launcher
+            if unblock_launcher is not None
+            else (lambda jid: desk_tasks.launch(store, 'unblock', jid))
+        )
+        for jid in to_unblock:
+            spawn_unblock(jid)
+            unblocks_launched.append(jid)
+
     return {
         'kanban_file': str(path),
         'submitted': submitted,
@@ -1200,6 +1231,7 @@ def sync_board(
         'merged_queued': merged_queued,
         'merges_launched': merges_launched,
         'ideas_launched': ideas_launched,
+        'unblocks_launched': unblocks_launched,
         'errors': errors,
         'wrote': wrote,
     }
@@ -1236,6 +1268,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['merged_queued']
             or result['merges_launched']
             or result['ideas_launched']
+            or result['unblocks_launched']
             or result['errors']
         ):
             print(json.dumps(result, ensure_ascii=False), flush=True)

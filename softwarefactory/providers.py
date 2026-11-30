@@ -15,7 +15,7 @@ SHORT_LABELS = {'codex': 'Codex', 'claude': 'Claude', 'agy': 'Agy', 'agy2': 'Agy
 COMMON_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 EFFORTS = {'codex': (*COMMON_EFFORTS, 'ultra'), 'claude': COMMON_EFFORTS, 'agy': COMMON_EFFORTS, 'agy2': COMMON_EFFORTS}
 
-ROLES = ('coordinator', 'worker', 'reviewer', 'bug-hunter', 'ideator', 'merger')
+ROLES = ('coordinator', 'worker', 'reviewer', 'bug-hunter', 'ideator', 'merger', 'unblocker')
 ROLE_LABELS = {
     'coordinator': 'Coordinateur',
     'worker': 'Builder',
@@ -23,6 +23,7 @@ ROLE_LABELS = {
     'bug-hunter': 'Chasseur de bugs',
     'ideator': 'Idées',
     'merger': 'Mergeur',
+    'unblocker': 'Débloqueur',
 }
 ROLE_SHORT_LABELS = {
     'coordinator': 'Coord',
@@ -31,6 +32,7 @@ ROLE_SHORT_LABELS = {
     'bug-hunter': 'Bugs',
     'ideator': 'Idées',
     'merger': 'Merge',
+    'unblocker': 'Débloq',
 }
 ROLE_GROUPS = {
     'coordinator': 'coordinator',
@@ -47,11 +49,14 @@ ROLE_GROUPS = {
     'merger': 'merger',
     'merge-reviewer': 'merger',
     'merge-resolver': 'merger',
+    'unblocker': 'unblocker',
+    'unblocker-fixer': 'unblocker',
 }
 ROLE_FALLBACKS = {
     'bug-hunter': 'reviewer',
     'ideator': 'coordinator',
     'merger': 'reviewer',
+    'unblocker': 'coordinator',
 }
 CLAUDE_MODELS = (
     ('opus', 'Opus'),

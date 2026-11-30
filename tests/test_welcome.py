@@ -115,6 +115,7 @@ class WelcomeTest(unittest.TestCase):
                 'bug-hunter': {'provider': 'claude', 'effort': 'max', 'model': 'opus'},
                 'ideator': {'provider': 'codex', 'effort': 'xhigh', 'model': 'gpt-6.2-sol'},
                 'merger': {'provider': 'agy', 'effort': 'max', 'model': 'gemini-4-neon-high'},
+                'unblocker': {'provider': 'codex', 'effort': 'xhigh', 'model': 'gpt-6.2-sol'},
             },
             roles,
         )
@@ -253,7 +254,7 @@ class WelcomeTest(unittest.TestCase):
         workspace.editor.buffer.cursor_position = 1
         self.assertTrue(workspace._slash_visible())
         self.assertEqual([cmd for cmd, _, _ in workspace._slash_matches()], [
-            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent', '/modifier', '/qa', '/ideas', '/bug'
+            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent', '/modifier', '/qa', '/ideas', '/unblock', '/bug'
         ])
 
         # Filtering with '/p' narrows to /projet and Tab completes it

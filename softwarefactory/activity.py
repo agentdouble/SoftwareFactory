@@ -18,6 +18,8 @@ ROLES = {
     'ideator': 'Agent Idées · prépare des propositions',
     'merge-reviewer': 'Mergeur · vérifie la fusion',
     'merge-resolver': 'Mergeur · résout les conflits',
+    'unblocker': 'Débloqueur · analyse le blocage',
+    'unblocker-fixer': 'Débloqueur · corrige SoftwareFactory',
     'diagnostician': 'Diagnostic · analyse l’échec',
     'revision-router': 'Révision · cible les tâches à modifier',
 }
@@ -87,6 +89,9 @@ def project_activity(desk):
             if lock_held(idea_lock):
                 actions.append(ROLES['ideator'])
                 break
+    unblock_lock = store.home / 'unblock' / 'unblocker.lock'
+    if unblock_lock.exists() and lock_held(unblock_lock):
+        actions.append(ROLES['unblocker'])
     return [printable(action) for action in actions]
 
 

@@ -1,0 +1,1147 @@
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import kanban, merge_queue, providers, pull_inbox
+from .github import origin as github_origin
+from .monitor import controller_present, lock_held
+from .process import git
+from .storage import Busy, FactoryError
+from .time_budget import deadline_for
+
+KEY_ENABLED = 'unblock_enabled'
+KEY_AUTO_FIX_SF = 'unblock_auto_fix_sf'
+KEY_MAX_ATTEMPTS = 'unblock_max_attempts'
+KEY_COOLDOWN = 'unblock_cooldown'
+KEY_SF_REPO = 'unblock_sf_repo'
+
+DEFAULT_ENABLED = False
+DEFAULT_AUTO_FIX_SF = True
+DEFAULT_MAX_ATTEMPTS = 2
+MIN_MAX_ATTEMPTS = 1
+MAX_MAX_ATTEMPTS = 5
+DEFAULT_COOLDOWN_SECONDS = 120
+MIN_COOLDOWN_SECONDS = 0
+MAX_COOLDOWN_SECONDS = 3600
+
+CORE_SF_TEST_MODULES = (
+    'tests/test_kanban.py',
+    'tests/test_sandbox_env.py',
+    'tests/test_project_memory.py',
+)
+TEST_TIMEOUT_SECONDS = 180
+VALID_CATEGORIES = frozenset({'sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human'})
+VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'escalate_human'})
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _parse_utc(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    for fmt in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _setting(store, key, default=None):
+    with store.connection() as db:
+        row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+    return row['value'] if row else default
+
+
+def _set_setting(store, key, value):
+    with store.connection() as db:
+        if value is None:
+            db.execute('DELETE FROM settings WHERE key=?', (key,))
+        else:
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, str(value)))
+
+
+def default_sf_repo():
+    candidate = Path(__file__).resolve().parents[1]
+    if not candidate.is_dir():
+        return None
+    try:
+        root = Path(git(candidate, 'rev-parse', '--show-toplevel')).resolve()
+    except FactoryError:
+        return None
+    if (root / 'softwarefactory').is_dir():
+        return root
+    return None
+
+
+def resolve_sf_repo(store, override=None):
+    raw = override if override is not None else _setting(store, KEY_SF_REPO)
+    if raw:
+        path = Path(str(raw)).expanduser()
+        if path.is_dir():
+            try:
+                return Path(git(path, 'rev-parse', '--show-toplevel')).resolve()
+            except FactoryError:
+                return None
+        return None
+    return default_sf_repo()
+
+
+def policy(store, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None, cooldown_seconds=None, sf_repo=None):
+    if enabled is not None:
+        _set_setting(store, KEY_ENABLED, '1' if enabled else '0')
+    if auto_fix_sf is not None:
+        _set_setting(store, KEY_AUTO_FIX_SF, '1' if auto_fix_sf else '0')
+    if max_attempts_per_job is not None:
+        try:
+            parsed = int(max_attempts_per_job)
+        except (TypeError, ValueError) as exc:
+            raise FactoryError('Le plafond d’interventions doit être un entier.') from exc
+        if not MIN_MAX_ATTEMPTS <= parsed <= MAX_MAX_ATTEMPTS:
+            raise FactoryError(f'Le plafond d’interventions doit être entre {MIN_MAX_ATTEMPTS} et {MAX_MAX_ATTEMPTS}.')
+        _set_setting(store, KEY_MAX_ATTEMPTS, str(parsed))
+    if cooldown_seconds is not None:
+        try:
+            parsed_cd = int(cooldown_seconds)
+        except (TypeError, ValueError) as exc:
+            raise FactoryError('Le délai entre tentatives doit être un entier.') from exc
+        if not MIN_COOLDOWN_SECONDS <= parsed_cd <= MAX_COOLDOWN_SECONDS:
+            raise FactoryError(
+                f'Le délai entre tentatives doit être entre {MIN_COOLDOWN_SECONDS} et {MAX_COOLDOWN_SECONDS} s.'
+            )
+        _set_setting(store, KEY_COOLDOWN, str(parsed_cd))
+    if sf_repo is not None:
+        cleaned = str(sf_repo).strip()
+        if not cleaned:
+            _set_setting(store, KEY_SF_REPO, None)
+        else:
+            root = Path(git(Path(cleaned).expanduser(), 'rev-parse', '--show-toplevel')).resolve()
+            _set_setting(store, KEY_SF_REPO, str(root))
+
+    raw_enabled = _setting(store, KEY_ENABLED)
+    raw_fix = _setting(store, KEY_AUTO_FIX_SF)
+    raw_max = _setting(store, KEY_MAX_ATTEMPTS)
+    raw_cd = _setting(store, KEY_COOLDOWN)
+    try:
+        max_attempts = max(MIN_MAX_ATTEMPTS, min(MAX_MAX_ATTEMPTS, int(raw_max))) if raw_max is not None else DEFAULT_MAX_ATTEMPTS
+    except ValueError:
+        max_attempts = DEFAULT_MAX_ATTEMPTS
+    try:
+        cooldown = max(MIN_COOLDOWN_SECONDS, min(MAX_COOLDOWN_SECONDS, int(raw_cd))) if raw_cd is not None else DEFAULT_COOLDOWN_SECONDS
+    except ValueError:
+        cooldown = DEFAULT_COOLDOWN_SECONDS
+    resolved_repo = resolve_sf_repo(store)
+    return {
+        'enabled': (raw_enabled == '1') if raw_enabled is not None else DEFAULT_ENABLED,
+        'auto_fix_sf': (raw_fix != '0') if raw_fix is not None else DEFAULT_AUTO_FIX_SF,
+        'max_attempts_per_job': max_attempts,
+        'cooldown_seconds': cooldown,
+        'sf_repo': str(resolved_repo) if resolved_repo else None,
+    }
+
+
+def _lock_path(store):
+    folder = store.home / 'unblock'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'unblocker.lock'
+
+
+def _active_path(store):
+    folder = store.home / 'unblock'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'active.json'
+
+
+def is_running(store):
+    path = store.home / 'unblock' / 'unblocker.lock'
+    return path.exists() and lock_held(path)
+
+
+def active_state(store):
+    if not is_running(store):
+        return None
+    path = store.home / 'unblock' / 'active.json'
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_active(store, payload):
+    path = _active_path(store)
+    if payload is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+
+
+def active_label_for_job(store, job_id):
+    state = active_state(store)
+    if not state or state.get('job_id') != job_id:
+        return None
+    stage = state.get('stage')
+    if stage == 'fixing_sf':
+        return 'Débloqueur · corrige SoftwareFactory'
+    if stage == 'testing_sf':
+        return 'Débloqueur · vérifie les tests SF'
+    return 'Débloqueur · analyse le blocage'
+
+
+def _normalize_detail(text):
+    cleaned = str(text or '').strip()
+    cleaned = re.sub(r'attempt-\d+-\d+', 'attempt-N', cleaned)
+    cleaned = re.sub(r'/Users/[^/\s]+/[^\s]+', '<path>', cleaned)
+    cleaned = re.sub(r'\b[0-9a-f]{12,40}\b', '<sha>', cleaned)
+    return ' '.join(cleaned.split())[:260]
+
+
+def failure_fingerprint(job_id, kind, detail):
+    raw = f'{job_id}|{kind}|{_normalize_detail(detail)}'
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+
+def _blocked_merge_info(store, ticket):
+    if str(ticket.get('status') or '') != 'merge':
+        return None
+    pr_numbers = kanban._ticket_pr_numbers(store, ticket)
+    if not pr_numbers:
+        return None
+    job_id = ticket.get('job_id')
+    repo = None
+    if job_id:
+        try:
+            repo = (store.job(job_id).get('profile') or {}).get('repo')
+        except FactoryError:
+            repo = None
+    if not repo:
+        repo = ticket.get('project_path')
+    if not repo or not Path(str(repo)).is_dir():
+        return None
+    try:
+        _, slug = github_origin(Path(str(repo)).resolve())
+    except (FactoryError, OSError):
+        return None
+    if not slug:
+        return None
+    entries = {row['number']: row for row in merge_queue.entries(store, slug)}
+    blocked = [entries[num] for num in pr_numbers if num in entries and entries[num]['state'] == 'blocked']
+    if not blocked:
+        return None
+    return {
+        'slug': slug,
+        'repo': str(Path(str(repo)).resolve()),
+        'blocked_rows': blocked,
+        'detail': blocked[0].get('detail') or f"Fusion bloquée · PR #{blocked[0]['number']}",
+    }
+
+
+def blocked_candidates(store, tickets=None):
+    candidates = []
+    seen_jobs = set()
+    ticket_by_job = {}
+    if tickets is not None:
+        for ticket in tickets:
+            if not isinstance(ticket, dict):
+                continue
+            job_id = ticket.get('job_id')
+            if job_id:
+                ticket_by_job[job_id] = ticket
+            if str(ticket.get('review_feedback') or '').strip():
+                continue
+            merge_info = _blocked_merge_info(store, ticket)
+            if merge_info and job_id:
+                try:
+                    job_data = store.job(job_id)
+                except FactoryError:
+                    continue
+                if not controller_present(store.home, job_id):
+                    seen_jobs.add(job_id)
+                    candidates.append({
+                        'job_id': job_id,
+                        'project': job_data['project'],
+                        'kind': 'merge_blocked',
+                        'detail': merge_info['detail'],
+                        'fingerprint': failure_fingerprint(job_id, 'merge_blocked', merge_info['detail']),
+                        'merge_info': merge_info,
+                        'ticket_id': ticket.get('id'),
+                    })
+
+    jobs_to_scan = list(ticket_by_job.keys()) if tickets is not None else [row['id'] for row in store.list()]
+    for job_id in jobs_to_scan:
+        if job_id in seen_jobs:
+            continue
+        ticket = ticket_by_job.get(job_id)
+        if ticket is not None:
+            if str(ticket.get('status') or '') == 'done':
+                continue
+            if str(ticket.get('review_feedback') or '').strip():
+                continue
+        try:
+            job_data = store.job(job_id)
+        except FactoryError:
+            continue
+        if controller_present(store.home, job_id):
+            continue
+        state = job_data['state']
+        if state == 'failed':
+            detail = str(job_data.get('feedback') or '').strip() or 'Demande en échec'
+            candidates.append({
+                'job_id': job_id,
+                'project': job_data['project'],
+                'kind': 'failed',
+                'detail': detail,
+                'fingerprint': failure_fingerprint(job_id, 'failed', detail),
+                'merge_info': None,
+                'ticket_id': ticket.get('id') if ticket else None,
+            })
+        elif state == 'running':
+            detail = 'Exécution interrompue (contrôleur absent)'
+            candidates.append({
+                'job_id': job_id,
+                'project': job_data['project'],
+                'kind': 'interrupted',
+                'detail': detail,
+                'fingerprint': failure_fingerprint(job_id, 'interrupted', detail),
+                'merge_info': None,
+                'ticket_id': ticket.get('id') if ticket else None,
+            })
+    return candidates
+
+
+def list_runs(store, *, job_id=None, limit=50):
+    where = ' WHERE job_id=?' if job_id else ''
+    params = (job_id, int(limit)) if job_id else (int(limit),)
+    with store.connection() as db:
+        rows = db.execute(f'SELECT * FROM unblock_runs{where} ORDER BY rowid DESC LIMIT ?', params).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item['resumed_jobs'] = json.loads(item.get('resumed_jobs') or '[]')
+        except ValueError:
+            item['resumed_jobs'] = []
+        result.append(item)
+    return result
+
+
+def get_run(store, run_id):
+    with store.connection() as db:
+        row = db.execute('SELECT * FROM unblock_runs WHERE id=?', (run_id,)).fetchone()
+    if row is None:
+        raise FactoryError(f'Exécution Débloqueur inconnue : {run_id}')
+    item = dict(row)
+    try:
+        item['resumed_jobs'] = json.loads(item.get('resumed_jobs') or '[]')
+    except ValueError:
+        item['resumed_jobs'] = []
+    report_path = Path(item.get('report_path') or '')
+    if report_path.is_file():
+        try:
+            item['report'] = json.loads(report_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            pass
+    return item
+
+
+def _record_run(
+    store,
+    run_id,
+    job_id,
+    project,
+    fingerprint,
+    *,
+    category='',
+    action='',
+    state,
+    summary='',
+    sf_commit='',
+    sf_branch='',
+    resumed_jobs=(),
+    error='',
+    report_path='',
+):
+    with store.connection() as db:
+        db.execute(
+            """INSERT OR REPLACE INTO unblock_runs(
+                   id, job_id, project, fingerprint, category, action, state,
+                   summary, sf_commit, sf_branch, resumed_jobs, error, report_path
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                run_id,
+                job_id,
+                project,
+                fingerprint,
+                category,
+                action,
+                state,
+                summary,
+                sf_commit,
+                sf_branch,
+                json.dumps(list(resumed_jobs), ensure_ascii=False),
+                error,
+                str(report_path),
+            ),
+        )
+
+
+def should_auto_unblock(store, candidate, *, cfg=None, now=None):
+    settings = cfg if cfg is not None else policy(store)
+    if not settings['enabled']:
+        return False
+    if is_running(store):
+        return False
+    job_id = candidate['job_id']
+    fp = candidate['fingerprint']
+    history = list_runs(store, job_id=job_id, limit=50)
+    if not history:
+        return True
+    current_now = now or datetime.now(timezone.utc)
+    last_time = _parse_utc(history[0].get('created_at'))
+    if last_time is not None and settings['cooldown_seconds'] > 0:
+        if (current_now - last_time).total_seconds() < settings['cooldown_seconds']:
+            return False
+    same_fp = [row for row in history if row.get('fingerprint') == fp]
+    if any(row.get('state') == 'escalated' for row in same_fp):
+        return False
+    if len(same_fp) >= settings['max_attempts_per_job']:
+        return False
+    if len(history) >= settings['max_attempts_per_job'] + 2:
+        return False
+    return True
+
+
+def find_next_blocked(store, tickets=None, *, now=None):
+    cfg = policy(store)
+    if not cfg['enabled'] or is_running(store):
+        return None
+    for candidate in blocked_candidates(store, tickets):
+        if should_auto_unblock(store, candidate, cfg=cfg, now=now):
+            return candidate
+    return None
+
+
+def _tail_text(path, limit=3500):
+    p = Path(path)
+    if not p.is_file():
+        return ''
+    try:
+        with p.open('rb') as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - limit * 2))
+            raw = stream.read().decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+    return raw[-limit:]
+
+
+def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
+    job_id = candidate['job_id']
+    job_data = store.job(job_id)
+    events = store.events(job_id)
+    recent_events = []
+    failed_proof_logs = []
+    for ev in events[-30:]:
+        detail = ev['detail']
+        if ev['kind'] == 'proof':
+            try:
+                row = json.loads(detail)
+                if row.get('state') != 'passed' and row.get('log'):
+                    failed_proof_logs.append((row.get('id') or 'proof', row.get('stage') or '', row['log']))
+                summary = {
+                    'id': row.get('id'),
+                    'stage': row.get('stage'),
+                    'state': row.get('state'),
+                    'expected': row.get('expected'),
+                    'observed': row.get('observed'),
+                    'detail': str(row.get('detail') or '')[:600],
+                }
+                recent_events.append({'seq': ev['seq'], 'kind': 'proof', 'detail': summary})
+                continue
+            except ValueError:
+                pass
+        recent_events.append({'seq': ev['seq'], 'kind': ev['kind'], 'detail': str(detail)[:700]})
+
+    logs = {}
+    for proof_id, stage, log_path in failed_proof_logs[-3:]:
+        content = _tail_text(log_path, limit=2500)
+        if content:
+            logs[f'proof:{stage}:{proof_id}'] = content
+
+    run_root = store.home / 'runs' / job_id
+    if run_root.is_dir():
+        agent_logs = sorted(run_root.glob('attempt-*/*/agent.log'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in agent_logs[:2]:
+            label = f'agent:{path.parent.parent.name}/{path.parent.name}'
+            content = _tail_text(path, limit=2500)
+            if content:
+                logs[label] = content
+        check_logs = sorted(run_root.glob('attempt-*/checks/*.log'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in check_logs[:2]:
+            label = f'check:{path.name}'
+            content = _tail_text(path, limit=2000)
+            if content:
+                logs[label] = content
+
+    sf_context = None
+    if sf_repo is not None and Path(sf_repo).is_dir():
+        try:
+            branch = git(sf_repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+        except FactoryError:
+            branch = ''
+        try:
+            recent_commits = git(sf_repo, 'log', '-n', '8', '--oneline')
+        except FactoryError:
+            recent_commits = ''
+        try:
+            sf_files = sorted(
+                str(p.relative_to(sf_repo))
+                for p in (Path(sf_repo) / 'softwarefactory').rglob('*.py')
+                if '__pycache__' not in p.parts
+            )
+        except OSError:
+            sf_files = []
+        sf_context = {
+            'repo': str(sf_repo),
+            'branch': branch,
+            'recent_commits': recent_commits,
+            'source_files': sf_files[:80],
+        }
+
+    other_blocked = [
+        {
+            'job_id': other['job_id'],
+            'project': other['project'],
+            'kind': other['kind'],
+            'detail': other['detail'][:300],
+        }
+        for other in all_candidates
+        if other['job_id'] != job_id
+    ][:15]
+
+    return {
+        'target': {
+            'job_id': job_id,
+            'project': job_data['project'],
+            'repo': (job_data.get('profile') or {}).get('repo'),
+            'state': job_data['state'],
+            'attempt': job_data['attempt'],
+            'base': job_data['base'],
+            'candidate': job_data.get('candidate'),
+            'kind': candidate['kind'],
+            'feedback': job_data.get('feedback') or candidate['detail'],
+            'request': str(job_data.get('request') or '')[:1500],
+            'merge_info': candidate.get('merge_info'),
+        },
+        'recent_events': recent_events,
+        'logs': logs,
+        'other_blocked_jobs': other_blocked,
+        'softwarefactory_repo': sf_context,
+    }
+
+
+def _validate_diagnosis(raw):
+    if not isinstance(raw, dict):
+        raise FactoryError('réponse unblocker invalide')
+    category = raw.get('category')
+    action = raw.get('action')
+    if category not in VALID_CATEGORIES or action not in VALID_ACTIONS:
+        raise FactoryError('catégorie ou action unblocker invalide')
+    summary = str(raw.get('summary') or '').strip()
+    if not summary:
+        raise FactoryError('résumé unblocker manquant')
+    sf_test_modules = raw.get('sf_test_modules') or []
+    related_job_ids = raw.get('related_job_ids') or []
+    if not isinstance(sf_test_modules, list) or not isinstance(related_job_ids, list):
+        raise FactoryError('listes unblocker invalides')
+    return {
+        'category': category,
+        'action': action,
+        'summary': summary,
+        'sf_fix_instructions': str(raw.get('sf_fix_instructions') or '').strip(),
+        'sf_test_modules': [str(m).strip() for m in sf_test_modules if isinstance(m, str) and str(m).strip()],
+        'resume_feedback': str(raw.get('resume_feedback') or '').strip(),
+        'human_message': str(raw.get('human_message') or '').strip(),
+        'related_job_ids': [str(j).strip() for j in related_job_ids if isinstance(j, str) and str(j).strip()],
+    }
+
+
+def _validate_sf_fix(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get('fixed'), bool):
+        raise FactoryError('réponse unblocker-fixer invalide')
+    modules = raw.get('test_modules') or []
+    if not isinstance(modules, list):
+        raise FactoryError('liste test_modules invalide')
+    return {
+        'fixed': raw['fixed'],
+        'summary': str(raw.get('summary') or '').strip(),
+        'test_modules': [str(m).strip() for m in modules if isinstance(m, str) and str(m).strip()],
+        'commit_message': str(raw.get('commit_message') or '').strip(),
+    }
+
+
+def _invoke_role(factory, profile, role, prompt, cwd, output, deadline, lock_fd):
+    cfg = providers.for_role(profile, role)
+    agent = factory.agent if factory.agent is not None else providers.adapter(profile, role)
+    return agent.invoke(role, prompt, cwd, output, deadline, lock_fd, cfg['model'])
+
+
+def _safe_test_targets(worktree, requested_modules):
+    root = Path(worktree).resolve()
+    targets = []
+    seen = set()
+
+    def add_path(raw):
+        cleaned = str(raw or '').strip().lstrip('./')
+        if not cleaned or '..' in cleaned.split('/'):
+            return
+        if not cleaned.endswith('.py') and '.' in cleaned:
+            cleaned = cleaned.replace('.', '/') + '.py'
+        candidate = (root / cleaned).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            return
+        rel = str(candidate.relative_to(root))
+        if rel.startswith('tests/') and rel.endswith('.py') and rel not in seen:
+            seen.add(rel)
+            targets.append(rel)
+
+    for item in requested_modules:
+        add_path(item)
+    for core in CORE_SF_TEST_MODULES:
+        add_path(core)
+    return targets
+
+
+def _run_sf_tests(worktree, requested_modules, log_path):
+    targets = _safe_test_targets(worktree, requested_modules)
+    if targets:
+        cmd = [sys.executable, '-m', 'unittest', *targets]
+    else:
+        cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests']
+    env = dict(os.environ)
+    worktree_root = str(Path(worktree).resolve())
+    tests_dir = str(Path(worktree).resolve() / 'tests')
+    existing_pp = env.get('PYTHONPATH', '')
+    parts = [worktree_root, tests_dir]
+    if existing_pp:
+        parts.append(existing_pp)
+    env['PYTHONPATH'] = os.pathsep.join(parts)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(worktree),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=TEST_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or '') + '\n' + (exc.stderr or '') + '\nTimeout des tests SoftwareFactory.'
+        Path(log_path).write_text(output, encoding='utf-8')
+        return False, output[-2000:]
+    combined = (proc.stdout or '') + ('\n' if proc.stdout and proc.stderr else '') + (proc.stderr or '')
+    Path(log_path).write_text(combined, encoding='utf-8')
+    return proc.returncode == 0, combined[-2000:]
+
+
+def _dirty_paths(repo):
+    raw = git(repo, 'status', '--porcelain', '-z')
+    paths = set()
+    entries = raw.split('\0')
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        path = entry[3:]
+        paths.add(path)
+        if 'R' in status or 'C' in status:
+            if idx < len(entries) and entries[idx]:
+                paths.add(entries[idx])
+                idx += 1
+    return paths
+
+
+def _apply_sf_fix(factory, store, profile, sf_repo, run_id, run_dir, diagnostics, diagnosis, deadline, lock_fd):
+    sf_repo = Path(sf_repo).resolve()
+    sf_head = git(sf_repo, 'rev-parse', 'HEAD')
+    bare = run_dir / 'sf.git'
+    worktree = run_dir / 'sf-worktree'
+    git(run_dir, 'init', '--bare', str(bare))
+    git(bare, 'fetch', '--no-tags', str(sf_repo), sf_head)
+    git(bare, 'worktree', 'add', '--detach', str(worktree), sf_head)
+
+    try:
+        _write_active(store, {'run_id': run_id, 'job_id': diagnostics['target']['job_id'], 'stage': 'fixing_sf'})
+        fixer_prompt = (
+            'You are the SoftwareFactory Unblocker Fixer working inside an isolated Git worktree of SoftwareFactory.\n'
+            'A task failed because of a bug in SoftwareFactory itself. Apply a minimal, clean, modular fix '
+            'and add a focused unit test in tests/ proving the regression is fixed.\n'
+            'Rules:\n'
+            '- Edit ONLY files inside softwarefactory/ and tests/ (never touch unrelated modules, .git, or secrets).\n'
+            '- Never run git push or touch external services.\n'
+            '- Return JSON matching the schema with fixed=true/false, a concise French summary, '
+            'the unittest module paths to verify (e.g. ["tests/test_sandbox_env.py"]), and a concise English commit_message.\n\n'
+            'Diagnosis:\n'
+            + json.dumps(diagnosis, ensure_ascii=False)
+            + '\n\nFailing job diagnostics:\n'
+            + json.dumps(diagnostics, ensure_ascii=False)
+        )
+        raw_fix = _invoke_role(
+            factory, profile, 'unblocker-fixer', fixer_prompt, worktree, run_dir / 'fixer-agent', deadline, lock_fd
+        )
+        fix = _validate_sf_fix(raw_fix)
+        if not fix['fixed']:
+            return {
+                'applied': False,
+                'state': 'escalated',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': '',
+                'sf_branch': '',
+                'error': fix['summary'] or 'Le correcteur SF n’a pas pu confirmer la correction.',
+            }
+
+        git(worktree, 'add', '-A')
+        changed = [
+            line for line in git(worktree, 'diff', '--cached', '--name-only').splitlines() if line.strip()
+        ]
+        if not changed:
+            return {
+                'applied': False,
+                'state': 'fix_failed',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': '',
+                'sf_branch': '',
+                'error': 'Aucun fichier modifié dans le worktree SoftwareFactory.',
+            }
+        disallowed = [p for p in changed if not (p.startswith('softwarefactory/') or p.startswith('tests/'))]
+        if disallowed:
+            return {
+                'applied': False,
+                'state': 'fix_failed',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': '',
+                'sf_branch': '',
+                'error': f"Fichiers hors périmètre autorisé : {', '.join(disallowed)}",
+            }
+
+        _write_active(store, {'run_id': run_id, 'job_id': diagnostics['target']['job_id'], 'stage': 'testing_sf'})
+        requested_tests = [*diagnosis['sf_test_modules'], *fix['test_modules'], *[p for p in changed if p.startswith('tests/test_') and p.endswith('.py')]]
+        tests_ok, test_tail = _run_sf_tests(worktree, requested_tests, run_dir / 'sf-tests.log')
+        if not tests_ok:
+            return {
+                'applied': False,
+                'state': 'fix_failed',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': '',
+                'sf_branch': '',
+                'error': 'Tests SoftwareFactory en échec : ' + kanban._clean_text(test_tail, limit=300),
+            }
+
+        commit_msg = fix['commit_message'] or f'Unblocker fix: {diagnosis["summary"][:72]}'
+        git(
+            worktree,
+            '-c', 'user.name=SoftwareFactory Unblocker',
+            '-c', 'user.email=unblocker@softwarefactory.local',
+            'commit', '-m', commit_msg,
+        )
+        fix_sha = git(worktree, 'rev-parse', 'HEAD')
+        branch_name = f'sf-unblock/{run_id}'
+        git(sf_repo, 'fetch', '--no-tags', str(bare), f'{fix_sha}:refs/heads/{branch_name}')
+
+        # Integrate safely into live sf_repo without ever force-pushing or clobbering dirty files
+        try:
+            current_branch = git(sf_repo, 'symbolic-ref', '--short', 'HEAD')
+        except FactoryError:
+            current_branch = None
+        dirty = _dirty_paths(sf_repo)
+        overlap = sorted(set(changed) & dirty)
+        if not current_branch or overlap:
+            reason = (
+                f"Conflit potentiel avec modifications locales sur {', '.join(overlap)}"
+                if overlap
+                else 'HEAD détaché sur le dépôt SoftwareFactory'
+            )
+            return {
+                'applied': False,
+                'state': 'fix_branch_only',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': fix_sha,
+                'sf_branch': branch_name,
+                'changed_files': changed,
+                'error': f'{reason} — correctif vérifié conservé sur la branche {branch_name}.',
+            }
+
+        live_head = git(sf_repo, 'rev-parse', 'HEAD')
+        try:
+            if live_head == sf_head:
+                git(sf_repo, 'merge', '--ff-only', branch_name)
+                applied_sha = fix_sha
+            elif not dirty:
+                git(
+                    sf_repo,
+                    '-c', 'user.name=SoftwareFactory Unblocker',
+                    '-c', 'user.email=unblocker@softwarefactory.local',
+                    'cherry-pick', branch_name,
+                )
+                applied_sha = git(sf_repo, 'rev-parse', 'HEAD')
+            else:
+                return {
+                    'applied': False,
+                    'state': 'fix_branch_only',
+                    'summary': fix['summary'] or diagnosis['summary'],
+                    'sf_commit': fix_sha,
+                    'sf_branch': branch_name,
+                    'changed_files': changed,
+                    'error': f'Dépôt SoftwareFactory modifié localement — correctif vérifié conservé sur {branch_name}.',
+                }
+        except FactoryError as exc:
+            try:
+                git(sf_repo, 'cherry-pick', '--abort')
+            except FactoryError:
+                pass
+            return {
+                'applied': False,
+                'state': 'fix_branch_only',
+                'summary': fix['summary'] or diagnosis['summary'],
+                'sf_commit': fix_sha,
+                'sf_branch': branch_name,
+                'changed_files': changed,
+                'error': f'Application locale impossible ({exc}) — correctif vérifié conservé sur {branch_name}.',
+            }
+
+        return {
+            'applied': True,
+            'state': 'fixed_sf',
+            'summary': fix['summary'] or diagnosis['summary'],
+            'sf_commit': applied_sha,
+            'sf_branch': branch_name,
+            'changed_files': changed,
+            'error': '',
+        }
+    finally:
+        if worktree.exists():
+            try:
+                git(bare, 'worktree', 'remove', '--force', str(worktree))
+            except FactoryError:
+                pass
+
+
+def _resume_target_jobs(factory, job_ids, feedback):
+    store = factory.store
+    resumed = []
+    seen = set()
+    note = str(feedback or '').strip()
+    for jid in job_ids:
+        if not jid or jid in seen:
+            continue
+        seen.add(jid)
+        try:
+            job_data = store.job(jid)
+        except FactoryError:
+            continue
+        if controller_present(store.home, jid):
+            continue
+        state = job_data['state']
+        if state == 'failed':
+            try:
+                factory.resume(jid, feedback=note)
+                resumed.append(jid)
+            except FactoryError:
+                continue
+        elif state == 'running':
+            store.record(
+                jid,
+                'resumed',
+                note or 'Reprise automatique par le Débloqueur.',
+                state='retry',
+                feedback=note or 'Tentative interrompue. Reprendre proprement.',
+            )
+            resumed.append(jid)
+    return resumed
+
+
+def _requeue_blocked_merge(store, candidate):
+    merge_info = candidate.get('merge_info')
+    if not merge_info:
+        raise FactoryError('Aucune PR bloquée trouvée pour cette carte.')
+    repo = Path(merge_info['repo'])
+    slug = merge_info['slug']
+    open_prs = {pr['number']: pr for pr in pull_inbox.list_open(repo, slug)}
+    to_requeue = []
+    for row in merge_info['blocked_rows']:
+        num = row['number']
+        if num in open_prs:
+            to_requeue.append(open_prs[num])
+        else:
+            to_requeue.append({'number': num, 'title': row['title'], 'head': row['head'], 'base': 'dev'})
+    merger_cfg = providers.role_config(store, 'merger')
+    merge_queue.enqueue(
+        store,
+        slug,
+        to_requeue,
+        'agent',
+        merger_cfg['provider'],
+        candidate['project'],
+        effort=merger_cfg['effort'],
+        model=merger_cfg['model'],
+    )
+    return [pr['number'] for pr in to_requeue]
+
+
+def _update_ticket_notice(store, job_id, *, error_message=None, kanban_file=None):
+    path = kanban.configured_file(store, kanban_file)
+    if path is None or not path.exists():
+        return
+    with kanban._board_lock(store):
+        doc = kanban.read_board(path)
+        _, ticket = kanban._find_ticket(doc['tickets'], job_id=job_id)
+        if ticket is None:
+            return
+        if error_message:
+            ticket['needs_attention'] = True
+            ticket['error'] = kanban._clean_text(error_message, limit=360)
+            ticket['updated_at'] = _utc_now()
+            kanban.write_board(path, doc)
+
+
+def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None, sf_repo=None, dispatch=True):
+    store = factory.store
+    cfg = policy(store)
+    allow_sf_fix = cfg['auto_fix_sf'] if auto_fix_sf is None else bool(auto_fix_sf)
+    resolved_sf_repo = resolve_sf_repo(store, override=sf_repo)
+    board_path = kanban.configured_file(store, kanban_file)
+    tickets = kanban.read_board(board_path)['tickets'] if (board_path and board_path.exists()) else None
+
+    all_candidates = blocked_candidates(store, tickets)
+    if job_id:
+        candidate = next((c for c in all_candidates if c['job_id'] == job_id), None)
+        if candidate is None:
+            job_data = store.job(job_id)
+            if job_data['state'] == 'clarify':
+                raise FactoryError('Cette demande attend une réponse humaine (clarify) : le Débloqueur n’intervient pas.')
+            if controller_present(store.home, job_id):
+                raise FactoryError('Cette demande est actuellement en cours d’exécution.')
+            raise FactoryError(f"La demande {job_id} n’est pas bloquée (état : {job_data['state']}).")
+    else:
+        if force:
+            candidate = all_candidates[0] if all_candidates else None
+        else:
+            candidate = next((c for c in all_candidates if should_auto_unblock(store, c, cfg=cfg)), None)
+        if candidate is None:
+            return {
+                'state': 'idle',
+                'summary': 'Aucune tâche bloquée éligible au Débloqueur.',
+                'resumed_jobs': [],
+            }
+
+    if not force and not should_auto_unblock(store, candidate, cfg=dict(cfg, enabled=True)):
+        return {
+            'state': 'skipped',
+            'job_id': candidate['job_id'],
+            'summary': 'Plafond anti-boucle ou délai atteint pour ce blocage (utiliser --force pour forcer).',
+            'resumed_jobs': [],
+        }
+
+    lock_file = _lock_path(store)
+    with lock_file.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Busy('Le Débloqueur est déjà en cours d’exécution.') from exc
+        lock_fd = lock.fileno()
+
+        run_id = 'unblock-' + uuid.uuid4().hex[:12]
+        run_dir = store.home / 'unblock' / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        report_path = run_dir / 'report.json'
+        target_job_id = candidate['job_id']
+        job_data = store.job(target_job_id)
+        profile = providers.profile_for(store, job_data['profile'])
+        deadline = deadline_for(profile)
+
+        _write_active(store, {'run_id': run_id, 'job_id': target_job_id, 'stage': 'diagnosing'})
+        try:
+            diagnostics = _collect_diagnostics(store, candidate, all_candidates, resolved_sf_repo)
+            inspect_repo = resolved_sf_repo if resolved_sf_repo is not None else Path(profile['repo'])
+            inspect_bare = run_dir / 'inspect.git'
+            inspect_tree = run_dir / 'inspect-checkout'
+            inspect_sha = git(inspect_repo, 'rev-parse', 'HEAD')
+            git(run_dir, 'init', '--bare', str(inspect_bare))
+            git(inspect_bare, 'fetch', '--no-tags', str(inspect_repo), inspect_sha)
+            git(inspect_bare, 'worktree', 'add', '--detach', str(inspect_tree), inspect_sha)
+
+            try:
+                diag_prompt = (
+                    'Act as the SoftwareFactory Unblocker (Ops Doctor) inspecting a blocked or failed task.\n'
+                    'You are running in a read-only checkout of '
+                    + ('SoftwareFactory itself (you can read softwarefactory/*.py to confirm framework bugs).'
+                       if resolved_sf_repo is not None
+                       else 'the target project repository.')
+                    + '\n'
+                    'Diagnose the true root cause from the events, logs, and code, then choose ONE action:\n'
+                    '- fix_sf: ONLY when the root cause is a real bug in SoftwareFactory itself (sandbox, permissions, '
+                    'project_memory, kanban, providers, previews, etc.) AND softwarefactory_repo is available. '
+                    'Include concrete sf_fix_instructions, sf_test_modules, clean resume_feedback, and any related_job_ids '
+                    'in other_blocked_jobs affected by the exact same SF bug.\n'
+                    '- resume_job: transient error, interrupted controller, or solvable task error where clean targeted '
+                    'resume_feedback will unblock the next attempt.\n'
+                    '- revise_job: blocked merge or failed candidate that needs code changes via factory.revise().\n'
+                    '- requeue_merge: blocked merge caused by a transient GitHub/network issue that can be retried.\n'
+                    '- escalate_human: genuine product ambiguity, missing credentials/secrets, external account issue, '
+                    'or contradiction requiring a human decision. Provide a clear concise French human_message.\n'
+                    'Return JSON matching the schema.\n\nDiagnostics:\n'
+                    + json.dumps(diagnostics, ensure_ascii=False)
+                )
+                raw_diag = _invoke_role(
+                    factory, profile, 'unblocker', diag_prompt, inspect_tree, run_dir / 'diagnosis-agent', deadline, lock_fd
+                )
+            finally:
+                if inspect_tree.exists():
+                    try:
+                        git(inspect_bare, 'worktree', 'remove', '--force', str(inspect_tree))
+                    except FactoryError:
+                        pass
+
+            diagnosis = _validate_diagnosis(raw_diag)
+            action = diagnosis['action']
+            category = diagnosis['category']
+            summary = diagnosis['summary']
+            sf_commit = ''
+            sf_branch = ''
+            resumed_jobs = []
+            error = ''
+            state = 'escalated'
+
+            if action == 'fix_sf':
+                if not allow_sf_fix or resolved_sf_repo is None:
+                    state = 'escalated'
+                    msg = f"Débloqueur · Bug SoftwareFactory détecté ({summary}). Auto-correction SF désactivée ou dépôt SF introuvable."
+                    _update_ticket_notice(store, target_job_id, error_message=msg, kanban_file=kanban_file)
+                    error = msg
+                else:
+                    fix_result = _apply_sf_fix(
+                        factory,
+                        store,
+                        profile,
+                        resolved_sf_repo,
+                        run_id,
+                        run_dir,
+                        diagnostics,
+                        diagnosis,
+                        deadline,
+                        lock_fd,
+                    )
+                    sf_commit = fix_result.get('sf_commit') or ''
+                    sf_branch = fix_result.get('sf_branch') or ''
+                    summary = fix_result.get('summary') or summary
+                    error = fix_result.get('error') or ''
+                    if fix_result['applied']:
+                        state = 'fixed_sf'
+                        clean_note = diagnosis['resume_feedback'] or f'Reprise après correctif SoftwareFactory ({sf_commit[:7]}) : {summary}'
+                        target_ids = [target_job_id, *diagnosis['related_job_ids']]
+                        resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note)
+                    else:
+                        state = fix_result['state']
+                        notice = f"Débloqueur · {error or summary}"
+                        _update_ticket_notice(store, target_job_id, error_message=notice, kanban_file=kanban_file)
+
+            elif action == 'resume_job':
+                clean_note = diagnosis['resume_feedback'] or f'Reprise guidée par le Débloqueur : {summary}'
+                target_ids = [target_job_id, *diagnosis['related_job_ids']]
+                resumed_jobs = _resume_target_jobs(factory, target_ids, clean_note)
+                if resumed_jobs:
+                    state = 'resumed'
+                else:
+                    state = 'escalated'
+                    error = f'Impossible de reprendre la demande {target_job_id}.'
+                    _update_ticket_notice(store, target_job_id, error_message=f'Débloqueur · {error}', kanban_file=kanban_file)
+
+            elif action == 'revise_job':
+                note = diagnosis['resume_feedback'] or summary
+                factory.revise(target_job_id, note)
+                resumed_jobs = [target_job_id]
+                state = 'revised'
+
+            elif action == 'requeue_merge':
+                _requeue_blocked_merge(store, candidate)
+                resumed_jobs = [target_job_id]
+                state = 'requeued_merge'
+
+            else:
+                state = 'escalated'
+                human_msg = diagnosis['human_message'] or summary
+                _update_ticket_notice(
+                    store,
+                    target_job_id,
+                    error_message=f'Débloqueur · {human_msg}',
+                    kanban_file=kanban_file,
+                )
+
+            report = {
+                'id': run_id,
+                'job_id': target_job_id,
+                'project': candidate['project'],
+                'fingerprint': candidate['fingerprint'],
+                'category': category,
+                'action': action,
+                'state': state,
+                'summary': summary,
+                'diagnosis': diagnosis,
+                'sf_commit': sf_commit,
+                'sf_branch': sf_branch,
+                'resumed_jobs': resumed_jobs,
+                'error': error,
+                'created_at': _utc_now(),
+            }
+            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            _record_run(
+                store,
+                run_id,
+                target_job_id,
+                candidate['project'],
+                candidate['fingerprint'],
+                category=category,
+                action=action,
+                state=state,
+                summary=summary,
+                sf_commit=sf_commit,
+                sf_branch=sf_branch,
+                resumed_jobs=resumed_jobs,
+                error=error,
+                report_path=report_path,
+            )
+        except Exception as exc:
+            _record_run(
+                store,
+                run_id,
+                target_job_id,
+                candidate['project'],
+                candidate['fingerprint'],
+                state='failed',
+                summary='',
+                error=str(exc),
+                report_path=report_path,
+            )
+            raise
+        finally:
+            _write_active(store, None)
+
+    if dispatch and resumed_jobs:
+        kanban.dispatch_next(factory)
+    return report

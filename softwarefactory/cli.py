@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import bug_cli, ideas_cli, kanban_cli, providers, qa_cli
+from . import bug_cli, ideas_cli, kanban_cli, providers, qa_cli, unblock_cli
 from .branches import DEV
 from .dashboard import PORT, serve
 from .design import cli as design_cli
@@ -28,6 +28,7 @@ def parser():
     design_cli.commands(commands)
     kanban_cli.commands(commands)
     ideas_cli.commands(commands)
+    unblock_cli.commands(commands)
     bug_cli.commands(commands)
     qa_cli.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
@@ -89,7 +90,7 @@ def parser():
     work.add_argument('--interval', type=float, default=3)
     settings_cmd = commands.add_parser('settings', help='consulter ou régler le moteur, le modèle et l’effort par rôle')
     settings_cmd.add_argument('--role', choices=[*providers.ROLES, 'all'],
-                              help='rôle à configurer : coordinator, worker, reviewer, bug-hunter, ideator, merger ou all')
+                              help='rôle à configurer : coordinator, worker, reviewer, bug-hunter, ideator, merger, unblocker ou all')
     settings_cmd.add_argument('--provider', choices=list(providers.ADAPTERS),
                               help='moteur à utiliser : codex, claude, agy ou agy2')
     settings_cmd.add_argument('--effort', help='niveau d’effort de raisonnement')
@@ -125,6 +126,8 @@ def dispatch(factory, args):
         return kanban_cli.dispatch(factory, args)
     if args.command == 'ideas':
         return ideas_cli.dispatch(factory, args)
+    if args.command == 'unblock':
+        return unblock_cli.dispatch(factory, args)
     if args.command in ('bug', 'metrics'):
         return bug_cli.dispatch(factory, args)
     if args.command == 'qa':
@@ -230,7 +233,11 @@ def main():
         result = dispatch(Factory(args.home), args)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
-        read_only = args.command == 'status' or (args.command == 'qa' and getattr(args, 'qa_command', None) == 'show')
+        read_only = (
+            args.command == 'status'
+            or (args.command == 'qa' and getattr(args, 'qa_command', None) == 'show')
+            or (args.command == 'unblock' and getattr(args, 'unblock_command', None) == 'show')
+        )
         if isinstance(result, dict) and result.get('state') in ('failed', 'inconclusive', 'question') and not read_only:
             return 1
         return 0

@@ -119,6 +119,16 @@ def main(home, action, *args):
         from . import qa
 
         qa.run_audit(factory, args[0], create_jobs=False)
+    elif action == 'unblock':
+        from . import kanban, unblocker
+        from .storage import Busy
+
+        try:
+            unblocker.run(factory, job_id=args[0] if args else None, dispatch=False)
+        except Busy:
+            pass
+        finally:
+            kanban.dispatch_next(factory)
 
 
 if __name__ == '__main__':

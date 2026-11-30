@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import bugs, desk_tasks, ideas, merge_queue, providers, qa
+from . import bugs, desk_tasks, ideas, merge_queue, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -115,6 +115,35 @@ class Desk:
     def start_ideas(self):
         self.ensure_registered()
         desk_tasks.launch(self.store, 'ideas', self.project)
+
+    def unblock_policy(self):
+        return unblocker.policy(self.store)
+
+    def save_unblock_policy(self, *, enabled=None, auto_fix_sf=None, max_attempts_per_job=None):
+        return unblocker.policy(
+            self.store,
+            enabled=enabled,
+            auto_fix_sf=auto_fix_sf,
+            max_attempts_per_job=max_attempts_per_job,
+        )
+
+    def start_unblock(self, job_id=None):
+        target = job_id
+        if target is None and self.job:
+            try:
+                job = self.store.job(self.job)
+                if job['state'] == 'failed' or (job['state'] == 'running' and not controller_present(self.store.home, self.job)):
+                    target = self.job
+            except FactoryError:
+                target = None
+        if target:
+            desk_tasks.launch(self.store, 'unblock', target)
+        else:
+            desk_tasks.launch(self.store, 'unblock')
+        return target
+
+    def recent_unblock_runs(self):
+        return unblocker.list_runs(self.store, limit=5)
 
     def qa_summary(self):
         runs = qa.list_runs(self.store, self.project)
@@ -229,6 +258,9 @@ class Desk:
         ideas_root = self.store.home / 'ideas'
         if ideas_root.is_dir():
             logs.extend(ideas_root.glob('ideas-*/agent/agent.log'))
+        unblock_root = self.store.home / 'unblock'
+        if unblock_root.is_dir():
+            logs.extend(unblock_root.glob('unblock-*/*/agent.log'))
         if self.job:
             root = self.store.directory(self.job)
             for pattern in (
@@ -251,6 +283,9 @@ def agent_name(log):
         return 'Audit QA · ' + parent
     if parent.startswith('ideas-'):
         return 'Idées · ' + parent
+    if parent.startswith('unblock-'):
+        prefix = 'Débloqueur (fix SF) · ' if name == 'fixer-agent' else 'Débloqueur · '
+        return prefix + parent
     if parent == 'bug-hunt':
         return 'Chasse aux bugs'
     if name.startswith('chat-'):

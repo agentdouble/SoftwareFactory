@@ -51,6 +51,7 @@ SLASH_COMMANDS = (
     ('/modifier', 'Demander une modification sur une PR (ex: /modifier #12 …)', True),
     ('/qa', 'Lancer un audit QA proactif sur le projet', False),
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
+    ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
 
@@ -82,6 +83,8 @@ class Workspace:
         self.ideas_guidance = None
         self.ideas_max = None
         self.ideas_enabled = False
+        self.unblock_enabled = False
+        self.unblock_auto_fix = True
         self._reload_preferences()
         self.keys = KeyBindings()
         slash_active = Condition(lambda: self._slash_visible() and self.app.layout.has_focus(self.editor))
@@ -411,6 +414,42 @@ class Workspace:
                 title=f'Idées agent · {self.desk.project}',
             )
             target = self.ideas_guidance
+        elif page == 'unblock':
+            cfg = self.desk.unblock_policy()
+            self.unblock_enabled = cfg['enabled']
+            self.unblock_auto_fix = cfg['auto_fix_sf']
+            runs = self.desk.recent_unblock_runs()
+            latest = (
+                f"Dernier passage · {runs[0]['state']} · {runs[0]['summary'][:90]}"
+                if runs
+                else 'Aucun passage enregistré'
+            )
+            state_label = 'Activé (auto sur échec / blocage)' if self.unblock_enabled else 'Désactivé'
+            fix_label = 'Activé (worktree isolé + tests)' if self.unblock_auto_fix else 'Désactivé'
+            toggle_btn = 'Désactiver' if self.unblock_enabled else 'Activer'
+            fix_btn = 'Auto-fix SF : OFF' if self.unblock_auto_fix else 'Auto-fix SF : ON'
+            btns = self.buttons(
+                [
+                    (toggle_btn, self.toggle_unblock),
+                    (fix_btn, self.toggle_unblock_sf_fix),
+                    ('Débloquer maintenant', self.run_unblock_now),
+                    ('Retour', lambda: self.show('chat')),
+                ]
+            )
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label(f'Débloqueur · {state_label}'),
+                        Label(f'Auto-fix SF · {fix_label}'),
+                        Label(f"Plafond · {cfg['max_attempts_per_job']} tentative(s)/blocage · cooldown {cfg['cooldown_seconds']}s"),
+                        Label(latest),
+                        btns,
+                        Window(),
+                    ]
+                ),
+                title='Débloqueur',
+            )
+            target = btns
         elif page == 'settings-model-input':
             _, current_model = self._target_role_config(self.settings_provider)
             self.model_input = TextArea(
@@ -604,6 +643,33 @@ class Workspace:
         self.show('chat')
         self.notice = f"Génération d’idées lancée pour {cfg['project']}"
 
+    def toggle_unblock(self):
+        try:
+            cfg = self.desk.save_unblock_policy(enabled=not self.unblock_enabled)
+        except (FactoryError, ValueError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('unblock')
+        self.notice = f"Débloqueur {'activé' if cfg['enabled'] else 'désactivé'}"
+
+    def toggle_unblock_sf_fix(self):
+        try:
+            cfg = self.desk.save_unblock_policy(auto_fix_sf=not self.unblock_auto_fix)
+        except (FactoryError, ValueError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('unblock')
+        self.notice = f"Auto-fix SoftwareFactory {'activé' if cfg['auto_fix_sf'] else 'désactivé'}"
+
+    def run_unblock_now(self):
+        try:
+            target = self.desk.start_unblock()
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.show('chat')
+        self.notice = f'Débloqueur lancé ({target[:8]})' if target else 'Débloqueur lancé sur la file bloquée'
+
     def _run_slash_command(self, command, draft):
         commands = {
             '/settings': 'settings',
@@ -614,6 +680,7 @@ class Workspace:
             '/reprendre': 'chat',
             '/qa': 'chat',
             '/ideas': 'ideas',
+            '/unblock': 'unblock',
         }
         if command not in commands:
             self.notice = 'Commandes · ' + ' · '.join([*commands, '/merge-agent N…', '/modifier [#PR] <consigne>', '/bug <description>'])

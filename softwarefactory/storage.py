@@ -115,6 +115,24 @@ class Store:
                     created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                 );
                 CREATE INDEX IF NOT EXISTS idea_runs_project ON idea_runs(project, created_at);
+                CREATE TABLE IF NOT EXISTS unblock_runs(
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    sf_commit TEXT NOT NULL DEFAULT '',
+                    sf_branch TEXT NOT NULL DEFAULT '',
+                    resumed_jobs TEXT NOT NULL DEFAULT '[]',
+                    error TEXT NOT NULL DEFAULT '',
+                    report_path TEXT NOT NULL DEFAULT '',
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                );
+                CREATE INDEX IF NOT EXISTS unblock_runs_job ON unblock_runs(job_id, created_at);
+                CREATE INDEX IF NOT EXISTS unblock_runs_fp ON unblock_runs(fingerprint, created_at);
             """)
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(merge_queue)')}
