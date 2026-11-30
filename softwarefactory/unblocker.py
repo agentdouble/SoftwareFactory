@@ -888,6 +888,18 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
         ],
     } if plan else None
 
+    prior_unblock_runs = [
+        {
+            'created_at': row.get('created_at', ''),
+            'kind': row.get('kind', ''),
+            'state': row.get('state', ''),
+            'category': row.get('category', ''),
+            'action': row.get('action', ''),
+            'summary': str(row.get('summary') or '')[:180],
+        }
+        for row in list_runs(store, job_id=job_id, limit=8)
+    ]
+
     return {
         'target': {
             'job_id': job_id,
@@ -895,6 +907,7 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'repo': (job_data.get('profile') or {}).get('repo'),
             'state': job_data['state'],
             'attempt': job_data['attempt'],
+            'configured_attempts': (job_data.get('profile') or {}).get('attempts'),
             'base': job_data['base'],
             'candidate': job_data.get('candidate'),
             'kind': candidate['kind'],
@@ -907,6 +920,7 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'job_snapshot_roles': (job_data.get('profile') or {}).get('roles'),
             'current_role_settings': providers.role_preferences(store),
         },
+        'prior_unblock_runs': prior_unblock_runs,
         'recent_events': recent_events,
         'logs': logs,
         'other_blocked_jobs': other_blocked,
@@ -1566,7 +1580,9 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     'refreshes the job profile to current_role_settings), or solvable task error where clean targeted '
                     'resume_feedback will unblock the next attempt.\n'
                     '- revise_job: blocked merge (caused by real code/test defects in the PR) or failed candidate that '
-                    'needs code changes via factory.revise().\n'
+                    'needs concrete code changes via factory.revise(). Inspect prior_unblock_runs and target.attempt first: '
+                    'if this job has already been revised repeatedly on code-review findings without converging (oscillating fixes '
+                    'or diminishing edge cases), prefer escalate_human with a concise French summary instead of endlessly adding attempts.\n'
                     '- requeue_merge: blocked merge caused by a transient GitHub/network/merge-ref issue or conflict '
                     'that the merge agent can now retry cleanly.\n'
                     '- escalate_human: genuine product ambiguity, semantic merge conflict needing a product choice, '

@@ -13,7 +13,10 @@ class Claude(CommandAgent):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
         worker = role in WRITE_ROLES
-        tools = 'Read,Glob,Grep,Edit,Write' if worker else 'Read,Glob,Grep'
+        if role in ('coordinator-repair', 'reviewer-repair'):
+            tools = ''
+        else:
+            tools = 'Read,Glob,Grep,Edit,Write' if worker else 'Read,Glob,Grep'
         command = [
             'claude',
             '-p',
@@ -37,6 +40,9 @@ class Claude(CommandAgent):
             'stream-json',
             '--verbose',
         ]
+        evidence = (output / 'evidence').resolve()
+        if evidence.is_dir():
+            command.extend(['--add-dir', str(evidence)])
         if model:
             command.extend(['--model', model])
         schema = SCHEMAS.get(role)

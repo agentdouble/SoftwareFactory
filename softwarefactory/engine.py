@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, sandbox_env, usage, web_health
-from .agents import WRITE_ROLES, Agent, ReviewFormatError, validate_findings, validate_plan, verdict
+from .agents import BLOCKING_SEVERITIES, WRITE_ROLES, Agent, ReviewFormatError, validate_findings, validate_plan, verdict
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
@@ -17,7 +17,7 @@ from .pr_verification import verify_pull_requests
 from .process import git
 from .project_memory import catalog, freeze_regressions, inspect_base
 from .proofs import MAX_PROOF_COMMAND_CHARS, ProofFailure, retry_owners, run_proofs, validate_proofs
-from .repair import RepairNeeded, request_repair, route_revision
+from .repair import RepairNeeded, apply_file_expansions, request_repair, route_revision
 from .repo_digest import build_repo_digest, compact_project_memory
 from .storage import FactoryError, Store, candidate_ready_for_verify
 from .task_prs import check_task_previews, origin, publish_job_pr, publish_pending, use_single_pr
@@ -347,7 +347,30 @@ class Factory:
                             state='retry', plan=None, feedback=str(exc),
                         )
                     elif exc.tasks:
-                        self.store.record(job, 'repair', json.dumps({'tasks': exc.tasks}), state='retry', feedback=str(exc))
+                        current_plan = self.store.job(job)['plan']
+                        if exc.expand_files and isinstance(current_plan, dict):
+                            try:
+                                expanded_plan = apply_file_expansions(
+                                    current_plan, exc.expand_files, profile['max_tasks'], profile['protected']
+                                )
+                            except FactoryError as expand_err:
+                                self.store.record(
+                                    job, 'repair', json.dumps({'tasks': [], 'replan': True}),
+                                    state='retry', plan=None,
+                                    feedback=f'{exc}\nExtension de fichiers refusée ({expand_err})',
+                                )
+                            else:
+                                payload = {'tasks': exc.tasks, 'expand_files': exc.expand_files}
+                                self.store.record(
+                                    job, 'repair', json.dumps(payload, ensure_ascii=False),
+                                    state='retry', plan=json.dumps(expanded_plan, ensure_ascii=False),
+                                    feedback=str(exc),
+                                )
+                        else:
+                            self.store.record(
+                                job, 'repair', json.dumps({'tasks': exc.tasks}),
+                                state='retry', feedback=str(exc),
+                            )
                     else:
                         self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
                 except ProofFailure as exc:
@@ -456,11 +479,30 @@ class Factory:
                     effort_override=providers.LIGHT_ROLE_EFFORTS['revision-router'],
                 )
             decision = route_revision(pending_revision, plan, self.store.task_prs(key), route_prompt)
-            self.store.record(key, 'revision_routed', json.dumps(decision, ensure_ascii=False))
+            if not decision['replan'] and decision.get('expand_files'):
+                try:
+                    plan = apply_file_expansions(
+                        plan, decision['expand_files'], profile['max_tasks'], profile['protected']
+                    )
+                except FactoryError as expand_err:
+                    decision = {
+                        'replan': True,
+                        'tasks': [],
+                        'expand_files': {},
+                        'reason': f"{decision['reason']} (extension refusée : {expand_err})",
+                    }
             if decision['replan']:
+                self.store.record(key, 'revision_routed', json.dumps(decision, ensure_ascii=False))
                 previous_plan = plan
                 plan = None
             else:
+                if decision.get('expand_files'):
+                    self.store.record(
+                        key, 'revision_routed', json.dumps(decision, ensure_ascii=False),
+                        plan=json.dumps(plan, ensure_ascii=False),
+                    )
+                else:
+                    self.store.record(key, 'revision_routed', json.dumps(decision, ensure_ascii=False))
                 revision_selected = decision['tasks']
         memory = (inspect_base(self.store, job, bare, folder, deadline, lock_fd)
                   if plan is None else plan.get('regressions', []))
@@ -472,18 +514,28 @@ class Factory:
         )
         clarifications = [event['detail'] for event in events if event['kind'] in ('question', 'answer')]
         signals = self.store.signals(key)
-        worker_context = json.dumps({
+        active_revisions = revisions[-3:] if len(revisions) > 3 else revisions
+        candidate_diff_stat = ''
+        if job['candidate'] and job['candidate'] != job['base']:
+            try:
+                candidate_diff_stat = git(bare, 'diff', '--stat', '--no-color', job['base'], base)[:2500]
+            except FactoryError:
+                candidate_diff_stat = ''
+        worker_payload = {
             'request': job['request'],
             'project_bugs': guardrails,
             'design': design_summary,
             'clarifications': clarifications,
             'user_notes': user_notes,
-            'revisions': revisions,
+            'revisions': active_revisions,
             'feedback': job['feedback'],
             'protected_paths': profile['protected'],
             'project': job['project'],
             'target_branch': profile['branch'],
-        }, ensure_ascii=False)
+        }
+        if candidate_diff_stat:
+            worker_payload['candidate_diff_stat'] = candidate_diff_stat
+        worker_context = json.dumps(worker_payload, ensure_ascii=False)
         if plan is None:
             coordinator_payload = {
                 'repo_digest': build_repo_digest(workspace),
@@ -634,13 +686,38 @@ class Factory:
         if git(workspace, 'rev-parse', 'HEAD') != base or git(workspace, 'status', '--porcelain'):
             git(workspace, 'reset', '--hard', base)
             git(workspace, 'clean', '-fdx')
+        task_prior_runs = {}
+        for ev in events:
+            if ev['kind'] == 'worker_started' and ev.get('detail'):
+                task_prior_runs[ev['detail']] = task_prior_runs.get(ev['detail'], 0) + 1
         while len(complete) < len(plan['tasks']):
             ready = [t for t in plan['tasks'] if t['id'] not in complete and set(t['depends_on']) <= complete]
             wave = git(workspace, 'rev-parse', 'HEAD')
-            worker_effort = self._worker_effort(profile, bool(job['candidate'] and job['feedback']))
             with ThreadPoolExecutor(max_workers=profile['parallel']) as pool:
-                work = [(t, pool.submit(self._worker, key, t, plan['criteria'], worker_context, bare, folder, wave,
-                                        lock_fd, deadline, profile['model'], previous, worker_effort)) for t in ready]
+                work = [
+                    (
+                        t,
+                        pool.submit(
+                            self._worker,
+                            key,
+                            t,
+                            plan['criteria'],
+                            worker_context,
+                            bare,
+                            folder,
+                            wave,
+                            lock_fd,
+                            deadline,
+                            profile['model'],
+                            previous,
+                            self._worker_effort(
+                                profile,
+                                bool(job['candidate'] and job['feedback'] and task_prior_runs.get(t['id'], 0) >= 2),
+                            ),
+                        ),
+                    )
+                    for t in ready
+                ]
                 for task, future in work:
                     commit = future.result()
                     if commit != wave:
@@ -722,7 +799,8 @@ class Factory:
                 'first to verify the targeted fix and check for regressions before re-reading unchanged hunks.'
             )
         reviewer_measured = _reviewer_proof_rows(measured)
-        if providers.for_role(profile, 'reviewer')['provider'] in providers.AGY_PROVIDERS and self.agent is None:
+        reviewer_provider = providers.for_role(profile, 'reviewer')['provider']
+        if reviewer_provider in (*providers.AGY_PROVIDERS, 'claude') and self.agent is None:
             patch, reviewer_measured = agy.review_evidence(
                 folder / 'reviewer', bare, job['base'], sha, reviewer_measured, previous_sha=previous_reviewed_sha
             )
@@ -754,20 +832,52 @@ class Factory:
             p['id'] for p in (plan.get('regressions') or [])
             if isinstance(p, dict) and p.get('recreated_from') and p.get('id')
         )
-        reviewer_context = json.dumps({
-            'project_memory': compact_memory,
+        recreated_set = set(recreated_journey_ids)
+        reviewer_memory = [
+            row for row in compact_memory
+            if isinstance(row, dict) and row.get('id') in recreated_set
+        ]
+        previous_blocking_findings = []
+        if previous_reviewed_sha:
+            for ev in reversed(events):
+                if ev['kind'] == 'review_findings':
+                    try:
+                        parsed = json.loads(ev['detail'])
+                    except ValueError:
+                        break
+                    for item in (parsed.get('findings') or []):
+                        if isinstance(item, dict) and item.get('severity') in BLOCKING_SEVERITIES:
+                            previous_blocking_findings.append({
+                                'severity': item.get('severity'),
+                                'category': item.get('category'),
+                                'file': item.get('file', ''),
+                                'title': item.get('title', ''),
+                            })
+                    previous_blocking_findings = previous_blocking_findings[:10]
+                    break
+        reviewer_payload = {
+            'project_memory': reviewer_memory,
             'recreated_journey_ids': recreated_journey_ids,
             'project_bugs': guardrails,
             'design': design_summary,
             'signals': signals,
             'clarifications': clarifications,
             'user_notes': user_notes,
-            'revisions': revisions,
+            'revisions': active_revisions,
             'feedback': job['feedback'],
             'project': job['project'],
             'target_branch': profile['branch'],
             'base_commit': job['base'],
-        }, ensure_ascii=False)
+        }
+        if previous_blocking_findings:
+            reviewer_payload['previous_blocking_findings'] = previous_blocking_findings
+        reviewer_context = json.dumps(reviewer_payload, ensure_ascii=False)
+        incremental_guidance = (
+            'When previous_blocking_findings is present, verify those prior blockers and inspect the incremental diff '
+            'for newly introduced regressions first; reserve critical/high severity for real functional, security, '
+            'concurrency, or data-integrity defects and report minor advisory improvements as medium/low. '
+            if previous_reviewed_sha else ''
+        )
         prompt = (
             f'Review this candidate {sha} against base {job["base"]}. {inspection} '
             'The controller already executed all checks and proofs below — do NOT re-run test suites or builds. '
@@ -775,7 +885,7 @@ class Factory:
             'verbatim from Criteria without paraphrasing, renumbering, omitting, or duplicating it — with boolean '
             'passed and specific evidence. Treat a missing implementation as failure. '
             'Check coverage against every original request. If an outcome is missing, fail a criterion and explain. '
-            + design_review_instructions +
+            + design_review_instructions + incremental_guidance +
             'Inspect the frozen proof commands ONLY for current-job candidate proofs (stage == "candidate") and '
             'historical regression journeys recreated in this job (recreated=true / id in recreated_journey_ids). For those proofs, '
             'reject hardcoded observations, masked setup failures, missing regression reproductions and probes that '

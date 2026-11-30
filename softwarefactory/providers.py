@@ -263,8 +263,15 @@ def effective_effort(provider, model, effort):
     return effort
 
 
-def resolve_model_for_effort(provider, model, effort_override):
-    if not effort_override or provider not in AGY_PROVIDERS or not model:
+def resolve_model_for_effort(provider, model, effort_override, *, role=None):
+    if not effort_override or not model:
+        return model
+    if provider == 'claude' and role in LIGHT_ROLE_EFFORTS:
+        low_model = str(model).strip().lower()
+        if low_model == 'opus' or low_model.startswith('claude-opus'):
+            return 'sonnet'
+        return model
+    if provider not in AGY_PROVIDERS:
         return model
     match = _AGY_MODEL_TIER_RE.match(model)
     if not match:
@@ -302,7 +309,7 @@ def for_role(profile, role=None, *, effort_override=None):
         provider, effort, model = base_provider, base_effort, base_model
     if effort_override:
         effort = effort_override
-        model = resolve_model_for_effort(provider, model, effort_override)
+        model = resolve_model_for_effort(provider, model, effort_override, role=role)
     validate(provider, effort, model)
     return {'provider': provider, 'effort': effort, 'model': model}
 

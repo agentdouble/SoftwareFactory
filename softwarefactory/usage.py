@@ -5,7 +5,8 @@ from pathlib import Path
 
 from .storage import FactoryError
 
-_CODEX_INT_RE = re.compile(r'^[0-9][0-9,\s]*$')
+_CODEX_INT_RE = re.compile(r'^[0-9][0-9,\s\u00a0\u202f._]*$')
+_DIGITS_ONLY_RE = re.compile(r'[^0-9]')
 
 
 def weighted_units(input_tokens, cache_read_tokens, output_tokens, cache_creation_tokens=0):
@@ -57,10 +58,14 @@ def parse_agent_log(log_path, provider=''):
     cost_usd = 0.0
     found_usage = False
 
+    codex_header_bars = 0
     lines = text.splitlines()
     for idx, raw in enumerate(lines):
         line = raw.strip()
         if not line:
+            continue
+        if line == '--------':
+            codex_header_bars += 1
             continue
         if line.startswith('{'):
             try:
@@ -143,16 +148,18 @@ def parse_agent_log(log_path, provider=''):
                         cache_creation_tokens = _parse_int(usage.get('cache_creation_input_tokens'))
                         found_usage = True
         else:
-            if line.startswith('model: '):
+            if line.startswith('model: ') and codex_header_bars < 2 and not model:
                 if not detected_provider:
                     detected_provider = 'codex'
-                model = line.split(':', 1)[1].strip()
+                candidate_model = line.split(':', 1)[1].strip()
+                if candidate_model and not any(c in candidate_model for c in (',', ';', '(', ')')):
+                    model = candidate_model
             elif line == 'tokens used' and idx + 1 < len(lines):
                 raw_num = lines[idx + 1].strip()
                 if _CODEX_INT_RE.match(raw_num):
                     if not detected_provider:
                         detected_provider = 'codex'
-                    input_tokens = _parse_int(raw_num.replace(',', '').replace(' ', ''))
+                    input_tokens = _parse_int(_DIGITS_ONLY_RE.sub('', raw_num))
                     found_usage = True
 
     if not found_usage and cost_usd <= 0 and duration_seconds <= 0 and turns <= 0:

@@ -757,6 +757,277 @@ class CostOptimizationTests(unittest.TestCase):
         dev_pkg = git(self.repo, 'rev-parse', 'dev')
         self.assertFalse(pull_inbox._dev_delta_is_disjoint(self.store, str(remote), self.store.job(job), dev_pkg, pr_head))
 
+    def test_expand_files_avoids_replan_for_diagnostician_and_revision_router_and_guards_protected(self):
+        (self.repo / 'other.py').write_text('OTHER = 1\n', encoding='utf-8')
+        (self.repo / 'extra.py').write_text('EXTRA = 0\n', encoding='utf-8')
+        (self.repo / 'extra2.py').write_text('EXTRA2 = 0\n', encoding='utf-8')
+        (self.repo / 'secret.env').write_text('KEY=1\n', encoding='utf-8')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'add extra files')
+
+        class _ExpandTeam:
+            def __init__(self):
+                self.roles = []
+                self.workers = []
+                self.worker_prompts = []
+                self.reviewer_prompts = []
+                self.rev_calls = 0
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': ['app et extra mis à jour'],
+                        'tasks': [
+                            {'id': 'app', 'instructions': 'Mettre app à new', 'files': ['app.py'], 'depends_on': [], 'visual': False, 'hints': ['app.py:1']},
+                            {'id': 'other', 'instructions': 'Mettre other à 2', 'files': ['other.py'], 'depends_on': [], 'visual': False, 'hints': ['other.py:1']},
+                        ],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert 'new' in open('app.py').read()"]],
+                    }
+                if role == 'worker':
+                    self.workers.append(output.name)
+                    self.worker_prompts.append(prompt)
+                    if output.name == 'worker-other':
+                        (cwd / 'other.py').write_text('OTHER = 2\n', encoding='utf-8')
+                    elif 'extra2.py' in prompt:
+                        (cwd / 'extra2.py').write_text('EXTRA2 = 2\n', encoding='utf-8')
+                    elif 'extra.py' in prompt:
+                        (cwd / 'extra.py').write_text('EXTRA = 1\n', encoding='utf-8')
+                    else:
+                        (cwd / 'app.py').write_text('VALUE = "new"\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    self.rev_calls += 1
+                    self.reviewer_prompts.append(prompt)
+                    if self.rev_calls == 1:
+                        return {
+                            'results': [{'criterion': 'app et extra mis à jour', 'passed': False, 'evidence': 'extra.py manquant'}],
+                            'findings': [{
+                                'severity': 'high',
+                                'category': 'missing-test',
+                                'file': 'extra.py',
+                                'title': 'Mettre à jour extra.py',
+                                'detail': 'extra.py doit valoir 1',
+                                'reproduction': 'cat extra.py',
+                            }],
+                        }
+                    return {'results': [{'criterion': 'app et extra mis à jour', 'passed': True, 'evidence': 'ok'}], 'findings': []}
+                if role == 'diagnostician':
+                    return {
+                        'tasks': ['app'],
+                        'expand_files': [{'task': 'app', 'files': ['extra.py']}],
+                        'replan': False,
+                        'reason': 'Ajouter extra.py à app sans replanifier.',
+                    }
+                if role == 'revision-router':
+                    if 'secret.env' in prompt:
+                        return {
+                            'tasks': ['app'],
+                            'expand_files': [{'task': 'app', 'files': ['secret.env']}],
+                            'replan': False,
+                            'reason': 'Tenter secret.env',
+                        }
+                    return {
+                        'tasks': ['app'],
+                        'expand_files': [{'task': 'app', 'files': ['extra2.py']}],
+                        'replan': False,
+                        'reason': 'Ajouter extra2.py à app.',
+                    }
+                raise AssertionError(role)
+
+        team = _ExpandTeam()
+        factory = Factory(self.root / 'home-expand', agent=team)
+        factory.register('demo', self.repo, attempts=2, protected=['secret.env'])
+        job = factory.submit('demo', 'Mettre à jour app et other', 'manual:expand-1')
+        res = factory.run(job)
+        self.assertEqual('verified', res['state'], res['feedback'])
+        # Coordinator ran ONCE only — no replan! worker-other ran ONCE only!
+        self.assertEqual(1, team.roles.count('coordinator'))
+        self.assertEqual(1, team.workers.count('worker-other'))
+        self.assertEqual(2, team.workers.count('worker-app'))
+        bare = self.root / 'home-expand' / 'runs' / job / 'objects.git'
+        self.assertEqual('EXTRA = 1', git(bare, 'show', f"{res['candidate']}:extra.py"))
+        # Repair worker got candidate_diff_stat and second reviewer got previous_blocking_findings
+        self.assertIn('candidate_diff_stat', team.worker_prompts[-1])
+        rev2_ctx = json.loads(team.reviewer_prompts[-1].splitlines()[-1])
+        self.assertEqual([], rev2_ctx['project_memory'])
+        self.assertIn('previous_blocking_findings', rev2_ctx)
+        self.assertEqual('Mettre à jour extra.py', rev2_ctx['previous_blocking_findings'][0]['title'])
+
+        # Revision-router expand_files also skips coordinator and unaffected worker-other
+        factory.revise(job, 'Mettre à jour extra2.py également')
+        res2 = factory.run(job)
+        self.assertEqual('verified', res2['state'], res2['feedback'])
+        self.assertEqual(1, team.roles.count('coordinator'))
+        self.assertEqual(1, team.workers.count('worker-other'))
+        self.assertEqual('EXTRA2 = 2', git(bare, 'show', f"{res2['candidate']}:extra2.py"))
+
+        # Expanding into a protected file must fall back to replan (coordinator called a 2nd time)
+        factory.revise(job, 'Modifier secret.env')
+        res3 = factory.run(job)
+        self.assertEqual('verified', res3['state'], res3['feedback'])
+        self.assertEqual(2, team.roles.count('coordinator'))
+
+    def test_claude_reviewer_receives_diff_evidence_add_dir_and_utility_stepdown_from_opus(self):
+        profile = {
+            'provider': 'claude',
+            'effort': 'medium',
+            'model': 'opus',
+            'roles': {
+                'coordinator': {'provider': 'agy', 'effort': 'medium', 'model': 'gemini-4-neon-medium'},
+                'worker': {'provider': 'agy', 'effort': 'medium', 'model': 'gemini-4-neon-medium'},
+                'reviewer': {'provider': 'claude', 'effort': 'medium', 'model': 'opus'},
+            },
+        }
+        # Reviewer itself stays on opus, while light mechanical/routing roles step down to sonnet
+        self.assertEqual('opus', providers.for_role(profile, 'reviewer')['model'])
+        for light_role in ('reviewer-repair', 'revision-router', 'screenshot-locator', 'diagnostician'):
+            cfg = providers.for_role(profile, light_role, effort_override=providers.LIGHT_ROLE_EFFORTS[light_role])
+            self.assertEqual('sonnet', cfg['model'], light_role)
+
+        # Claude receives --add-dir when evidence dir exists and --tools "" for reviewer-repair
+        def fake_claude(command, cwd, log, *args, **kwargs):
+            log.write_text(json.dumps({
+                'type': 'result', 'subtype': 'success', 'is_error': False,
+                'structured_output': {'results': [], 'findings': []},
+            }) + '\n')
+
+        ev_out = self.root / 'claude-rev'
+        (ev_out / 'evidence').mkdir(parents=True)
+        (ev_out / 'evidence' / 'changes.patch').write_text('+new\n', encoding='utf-8')
+        with patch('softwarefactory.claude.execute', side_effect=fake_claude) as call:
+            Claude('medium').invoke('reviewer', 'review', self.repo, ev_out, None, 1, 'opus')
+        cmd = call.call_args.args[0]
+        self.assertIn('--add-dir', cmd)
+        self.assertEqual(str((ev_out / 'evidence').resolve()), cmd[cmd.index('--add-dir') + 1])
+        self.assertEqual('Read,Glob,Grep', cmd[cmd.index('--tools') + 1])
+
+        with patch('softwarefactory.claude.execute', side_effect=fake_claude) as call:
+            Claude('low').invoke('reviewer-repair', 'fix json', self.repo, self.root / 'claude-fix', None, 1, 'sonnet')
+        fix_cmd = call.call_args.args[0]
+        self.assertEqual('', fix_cmd[fix_cmd.index('--tools') + 1])
+
+        # Full Factory run with Claude reviewer generates changes.patch and passes --add-dir
+        factory = Factory(self.root / 'home-claude-rev')
+        factory.register('demo', self.repo, checks=[[sys.executable, '-c', "assert 'new' in open('app.py').read()"]])
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-medium', role='coordinator')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-medium', role='worker')
+        providers.select(factory.store, 'claude', 'medium', 'opus', role='reviewer')
+
+        seen_claude = {}
+
+        def fake_agy(command, cwd, log, *args, **kwargs):
+            if '--mode' in command:
+                (cwd / 'app.py').write_text('VALUE = "new"\n', encoding='utf-8')
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+                return
+            plan = {
+                'question': '',
+                'criteria': ['VALUE vaut new'],
+                'tasks': [{'id': 'upd', 'instructions': 'Mettre new', 'files': ['app.py'], 'depends_on': [], 'visual': False, 'hints': ['app.py:1']}],
+                'proofs': [],
+                'recreated_journeys': [],
+                'checks': [[sys.executable, '-c', "assert 'new' in open('app.py').read()"]],
+            }
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': plan}}) + '\n')
+
+        def fake_claude_rev(command, cwd, log, *args, **kwargs):
+            seen_claude['cmd'] = list(command)
+            seen_claude['payload'] = args[2]
+            log.write_text(json.dumps({
+                'type': 'result', 'subtype': 'success', 'is_error': False,
+                'structured_output': {'results': [{'criterion': 'VALUE vaut new', 'passed': True, 'evidence': 'ok'}], 'findings': []},
+            }) + '\n')
+
+        job = factory.submit('demo', 'Passer VALUE à new', 'manual:claude-diff')
+        with (
+            patch('softwarefactory.agy.execute', side_effect=fake_agy),
+            patch('softwarefactory.claude.execute', side_effect=fake_claude_rev),
+        ):
+            res = factory.run(job)
+        self.assertEqual('verified', res['state'], res['feedback'])
+        self.assertIn('--add-dir', seen_claude['cmd'])
+        ev_dir = Path(seen_claude['cmd'][seen_claude['cmd'].index('--add-dir') + 1])
+        self.assertTrue((ev_dir / 'changes.patch').is_file())
+        self.assertIn('changes.patch', seen_claude['payload'])
+
+    def test_worker_escalates_only_on_repeated_task_failure_and_codex_usage_parses_nbsp(self):
+        # 1. Worker keeps configured medium on attempt 1 AND 1st repair, escalating to high only on 2nd+ repair
+        factory = Factory(self.root / 'home-w-esc')
+        factory.register('demo', self.repo, attempts=3, checks=[[sys.executable, '-c', "assert 'v3' in open('app.py').read()"]])
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-medium', role='coordinator')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-medium', role='worker')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-carbon-medium', role='reviewer')
+
+        worker_models = []
+
+        def fake_agy(command, cwd, log, *args, **kwargs):
+            model = command[command.index('--model') + 1]
+            if '--mode' in command:
+                worker_models.append(model)
+                val = f'v{len(worker_models)}'
+                (cwd / 'app.py').write_text(f'VALUE = "{val}"\n', encoding='utf-8')
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+                return
+            schema = json.loads(command[command.index('--json-schema') + 1])
+            if 'tasks' in schema['properties'] and 'replan' in schema['properties']:
+                out = {'tasks': ['upd'], 'expand_files': [], 'replan': False, 'reason': 'Corriger app.py'}
+            elif 'tasks' in schema['properties']:
+                out = {
+                    'question': '',
+                    'criteria': ['VALUE vaut v3'],
+                    'tasks': [{'id': 'upd', 'instructions': 'Mettre v3', 'files': ['app.py'], 'depends_on': [], 'visual': False, 'hints': ['app.py:1']}],
+                    'proofs': [],
+                    'recreated_journeys': [],
+                    'checks': [[sys.executable, '-c', "assert 'v3' in open('app.py').read()"]],
+                }
+            else:
+                out = {'results': [{'criterion': 'VALUE vaut v3', 'passed': True, 'evidence': 'ok'}], 'findings': []}
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': out}}) + '\n')
+
+        job = factory.submit('demo', 'Passer VALUE à v3', 'manual:w-esc')
+        with patch('softwarefactory.agy.execute', side_effect=fake_agy):
+            res = factory.run(job)
+        self.assertEqual('verified', res['state'], res['feedback'])
+        self.assertEqual(['gemini-4-neon-medium', 'gemini-4-neon-medium', 'gemini-4-neon-high'], worker_models)
+
+        # 2. Codex usage parser handles French narrow no-break space (\u202f) and ignores diff lines matching "model: "
+        codex_log = self.root / 'codex-nbsp.log'
+        codex_log.write_text(
+            'OpenAI Codex v0.172.0\n'
+            '--------\n'
+            'workdir: /tmp/x\n'
+            'model: gpt-6.2-sol\n'
+            '--------\n'
+            'user\n'
+            'model: bridge.currentModel,\n'
+            'tokens used\n'
+            '169\u202f281\n',
+            encoding='utf-8',
+        )
+        parsed = usage.parse_agent_log(codex_log, provider='codex')
+        self.assertIsNotNone(parsed)
+        self.assertEqual('gpt-6.2-sol', parsed['model'])
+        self.assertEqual(169281, parsed['input_tokens'])
+
+        # 3. Unblocker diagnostics expose prior_unblock_runs and configured_attempts
+        j_fail, _ = self._build_candidate_job('manual:ub-hist')
+        self.store.record(j_fail, 'failed', 'revue en échec', state='failed', feedback='revue en échec')
+        unblocker._record_run(
+            self.store, 'unblock-prev', j_fail, 'demo', 'fp-old',
+            kind='failed', category='task_guidance', action='revise_job',
+            state='revised', summary='Révision précédente',
+        )
+        cands = unblocker.blocked_candidates(self.store)
+        target_cand = next(c for c in cands if c['job_id'] == j_fail)
+        diag = unblocker._collect_diagnostics(self.store, target_cand, cands, None)
+        self.assertEqual(2, diag['target']['configured_attempts'])
+        self.assertEqual(1, len(diag['prior_unblock_runs']))
+        self.assertEqual('revise_job', diag['prior_unblock_runs'][0]['action'])
+
 
 if __name__ == '__main__':
     unittest.main()

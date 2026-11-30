@@ -37,8 +37,19 @@ PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': arra
 RECREATED_JOURNEY = obj({'journey': STRING, 'command': array(STRING), 'test_files': array(STRING)})
 DESIGN_REVIEW = obj({'copy': array(obj({'id': STRING, 'decision': {'type': 'string', 'enum': [
     'useful', 'decorative', 'ambiguous']}, 'reason': STRING})), 'visualIssues': array(STRING)})
-DIAGNOSIS = obj({'tasks': array(STRING), 'replan': {'type': 'boolean'}, 'reason': STRING})
-REVISION_ROUTE = obj({'tasks': array(STRING), 'replan': {'type': 'boolean'}, 'reason': STRING})
+FILE_EXPANSION = obj({'task': STRING, 'files': array(STRING)})
+DIAGNOSIS = obj({
+    'tasks': array(STRING),
+    'expand_files': array(FILE_EXPANSION),
+    'replan': {'type': 'boolean'},
+    'reason': STRING,
+})
+REVISION_ROUTE = obj({
+    'tasks': array(STRING),
+    'expand_files': array(FILE_EXPANSION),
+    'replan': {'type': 'boolean'},
+    'reason': STRING,
+})
 FINDING = obj({
     'severity': {'type': 'string', 'enum': list(SEVERITIES)},
     'category': {'type': 'string', 'enum': list(CATEGORIES)},
