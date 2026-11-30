@@ -1,10 +1,22 @@
 import json
+import re
 import shutil
 
 from . import agy_profile
 from .agents import SCHEMAS, WRITE_ROLES, CommandAgent
 from .process import execute, git
 from .storage import FactoryError
+
+_MODEL_EFFORT_RE = re.compile(r'-(?:minimal|low|medium|high|xhigh|max)$', re.IGNORECASE)
+
+
+def _model_has_effort(model):
+    return bool(model and (match := _MODEL_EFFORT_RE.search(model)) and match.start() > 0)
+
+
+def _without_effort(command):
+    index = command.index('--effort')
+    return command[:index] + command[index + 2:]
 
 
 def review_evidence(output, bare, base, candidate, proofs):
@@ -43,8 +55,11 @@ class Agy(CommandAgent):
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=()):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
-        command = ['agy', '--sandbox', '--disable-slash-commands', '--effort', self.effort,
+        command = ['agy', '--sandbox', '--disable-slash-commands',
                    '--input-format', 'stream-json', '--output-format', 'stream-json']
+        include_effort = bool(self.effort and not _model_has_effort(model))
+        if include_effort:
+            command.extend(['--effort', self.effort])
         allow = ['read_file(*)']
         deny = [
             'mcp(*)',
@@ -89,7 +104,14 @@ class Agy(CommandAgent):
         if schema:
             command.extend(['--json-schema', json.dumps(schema)])
         message = {'event': 'user', 'message': {'content': prompt + '\n' + HEADLESS_GUIDANCE}}
-        execute(command, cwd, log, deadline, lock_fd, json.dumps(message) + '\n', env=self.environment(), on_spawn=on_spawn)
+        payload = json.dumps(message) + '\n'
+        env = self.environment()
+        try:
+            execute(command, cwd, log, deadline, lock_fd, payload, env=env, on_spawn=on_spawn)
+        except FactoryError as exc:
+            if not ('--model' in command and '--effort' in command and 'conflicts with --effort' in str(exc).lower()):
+                raise
+            execute(_without_effort(command), cwd, log, deadline, lock_fd, payload, env=env, on_spawn=on_spawn)
         result = None
         with log.open() as stream:
             for line in stream:

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError, providers
 from softwarefactory.agents import Codex
-from softwarefactory.agy import Agy, review_evidence
+from softwarefactory.agy import Agy, Agy2, review_evidence
 from softwarefactory.claude import Claude
 from softwarefactory.cli import dispatch, parser
 from softwarefactory.process import git
@@ -138,6 +138,94 @@ class ProviderTest(unittest.TestCase):
             (output / 'agent.log').write_text(json.dumps({'event': 'result', 'result': result}))
             with patch('softwarefactory.agy.execute'), self.assertRaises(FactoryError):
                 Agy().invoke('reviewer', 'test', self.repo, output, None, 1, None)
+
+    def test_agy_omits_effort_when_model_encodes_effort_tier(self):
+        def cli(command, cwd, log, *args, **kwargs):
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+
+        suffixed_models = (
+            'gemini-4-carbon-minimal',
+            'gemini-4-carbon-low',
+            'gemini-4-carbon-medium',
+            'gemini-4-neon-high',
+            'claude-opus-5-5-xhigh',
+            'gemini-4-carbon-max',
+            'gemini-4-carbon-HIGH',
+        )
+        for index, model in enumerate(suffixed_models):
+            with patch('softwarefactory.agy.execute', side_effect=cli) as call:
+                self.assertEqual('ok', Agy('low').invoke('worker', 'test', self.repo, self.root / f'agy-{index}', None, 1, model))
+            command = call.call_args.args[0]
+            self.assertNotIn('--effort', command)
+            self.assertEqual(model, command[command.index('--model') + 1])
+
+        fake_env = {'HOME': str(self.root / 'agy2-home')}
+        with (
+            patch('softwarefactory.agy.agy_profile.environment', return_value=fake_env),
+            patch('softwarefactory.agy.execute', side_effect=cli) as call,
+        ):
+            self.assertEqual(
+                'ok',
+                Agy2('low').invoke('worker', 'test', self.repo, self.root / 'agy2-suffixed', None, 1, 'gemini-4-carbon-medium'),
+            )
+        agy2_cmd = call.call_args.args[0]
+        self.assertNotIn('--effort', agy2_cmd)
+        self.assertEqual('gemini-4-carbon-medium', agy2_cmd[agy2_cmd.index('--model') + 1])
+        self.assertEqual(fake_env, call.call_args.kwargs['env'])
+
+        with patch('softwarefactory.agy.execute', side_effect=cli) as call:
+            self.assertEqual(
+                'ok',
+                Agy('medium').invoke('worker', 'test', self.repo, self.root / 'agy-plain', None, 1, 'gemini-4-carbon'),
+            )
+        plain_cmd = call.call_args.args[0]
+        self.assertEqual('medium', plain_cmd[plain_cmd.index('--effort') + 1])
+        self.assertEqual('gemini-4-carbon', plain_cmd[plain_cmd.index('--model') + 1])
+
+        with patch('softwarefactory.agy.execute', side_effect=cli) as call:
+            self.assertEqual('ok', Agy('low').invoke('worker', 'test', self.repo, self.root / 'agy-none', None, 1, None))
+        none_cmd = call.call_args.args[0]
+        self.assertEqual('low', none_cmd[none_cmd.index('--effort') + 1])
+        self.assertNotIn('--model', none_cmd)
+
+    def test_agy_retries_once_without_effort_on_model_effort_conflict(self):
+        seen = []
+        spawned = []
+        deadline = time.monotonic() + 30
+
+        def on_spawn(pid):
+            spawned.append(pid)
+
+        def cli(command, cwd, log, call_deadline, lock_fd, payload, env=None, on_spawn=None):
+            seen.append((list(command), cwd, log, call_deadline, lock_fd, payload, env, on_spawn))
+            if len(seen) == 1:
+                raise FactoryError(
+                    'agy a quitté avec le code 1: error: invalid model selection '
+                    '(--model "custom-fixed-model" --effort "low"): '
+                    '--model custom-fixed-model conflicts with --effort=low'
+                )
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+
+        with patch('softwarefactory.agy.execute', side_effect=cli):
+            answer = Agy('low').invoke(
+                'worker', 'test', self.repo, self.root / 'agy-retry', deadline, 7, 'custom-fixed-model', on_spawn=on_spawn
+            )
+        self.assertEqual('ok', answer)
+        self.assertEqual(2, len(seen))
+        first_cmd, *first_rest = seen[0]
+        second_cmd, *second_rest = seen[1]
+        self.assertEqual('low', first_cmd[first_cmd.index('--effort') + 1])
+        self.assertEqual('custom-fixed-model', first_cmd[first_cmd.index('--model') + 1])
+        self.assertNotIn('--effort', second_cmd)
+        self.assertEqual('custom-fixed-model', second_cmd[second_cmd.index('--model') + 1])
+        self.assertEqual(first_rest, second_rest)
+
+        with (
+            patch('softwarefactory.agy.execute', side_effect=FactoryError('agy a quitté avec le code 1: boom')) as call,
+            self.assertRaises(FactoryError),
+        ):
+            Agy('low').invoke('worker', 'test', self.repo, self.root / 'agy-other-err', None, 1, 'custom-fixed-model')
+        self.assertEqual(1, call.call_count)
 
     def test_agy_review_can_read_the_candidate_diff_and_proof_logs(self):
         base = git(self.repo, 'rev-parse', 'HEAD')
@@ -321,7 +409,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual('gpt-coord', coord_cmd[coord_cmd.index('--model') + 1])
         self.assertEqual('medium', worker_cmd[worker_cmd.index('--effort') + 1])
         self.assertEqual('sonnet', worker_cmd[worker_cmd.index('--model') + 1])
-        self.assertEqual('max', review_cmd[review_cmd.index('--effort') + 1])
+        self.assertNotIn('--effort', review_cmd)
         self.assertEqual('gemini-4-neon-high', review_cmd[review_cmd.index('--model') + 1])
 
     def test_dirty_coordinator_workspace_is_reset_before_worker_integration(self):

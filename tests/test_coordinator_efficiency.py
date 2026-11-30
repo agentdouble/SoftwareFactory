@@ -344,9 +344,9 @@ class CoordinatorEfficiencyTest(unittest.TestCase):
     def test_coordinator_escalates_effort_on_retry_and_uses_low_for_plan_repair(self):
         factory = Factory(self.root / 'state-effort')
         factory.register('demo', self.repo, attempts=2)
-        providers.select(factory.store, 'agy', 'medium', 'gemini-4-carbon-high', role='coordinator')
-        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-high', role='worker')
-        providers.select(factory.store, 'agy', 'low', 'gemini-4-carbon-medium', role='reviewer')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-carbon', role='coordinator')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon', role='worker')
+        providers.select(factory.store, 'agy', 'low', 'gemini-4-carbon', role='reviewer')
 
         seen = []
 
@@ -412,5 +412,83 @@ class CoordinatorEfficiencyTest(unittest.TestCase):
         self.assertEqual(
             [('coordinator', 'medium'), ('coordinator', 'high'), ('coordinator-repair', 'low'),
              ('worker', 'medium'), ('reviewer', 'low')],
+            seen,
+        )
+
+    def test_coordinator_effort_escalation_and_repair_omit_effort_for_suffixed_agy_models(self):
+        factory = Factory(self.root / 'state-suffixed-effort')
+        factory.register('demo', self.repo, attempts=2)
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-carbon-high', role='coordinator')
+        providers.select(factory.store, 'agy', 'medium', 'gemini-4-neon-high', role='worker')
+        providers.select(factory.store, 'agy', 'low', 'gemini-4-carbon-medium', role='reviewer')
+
+        seen = []
+
+        def fake_agy(command, cwd, log, *args, **kwargs):
+            self.assertNotIn('--effort', command)
+            model = command[command.index('--model') + 1]
+            settings = json.loads(command[command.index('--settings') + 1])
+            deny = settings['permissions']['deny']
+            if '--mode' in command:
+                seen.append(('worker', model))
+                (cwd / 'app.py').write_text('def greet(name):\n    return "hello " + name\n')
+                (cwd / 'test_app.py').write_text(
+                    'import unittest\nfrom app import greet\n\n'
+                    'class T(unittest.TestCase):\n'
+                    '    def test_greet(self):\n'
+                    '        self.assertEqual("hello bob", greet("bob"))\n'
+                )
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}) + '\n')
+                return
+            schema = json.loads(command[command.index('--json-schema') + 1])
+            if 'tasks' in schema['properties'] and 'command(*)' in deny:
+                seen.append(('coordinator-repair', model))
+                repaired = {
+                    'question': '',
+                    'criteria': ['greet uses hello'],
+                    'tasks': [{'id': 'greet', 'instructions': 'Update', 'files': ['app.py', 'test_app.py'],
+                               'depends_on': [], 'visual': False, 'hints': ['app.py:1']}],
+                    'proofs': [],
+                    'recreated_journeys': [],
+                    'checks': [[sys.executable, '-m', 'unittest', 'test_app']],
+                }
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': repaired}}) + '\n')
+                return
+            if 'tasks' in schema['properties']:
+                seen.append(('coordinator', model))
+                if len([r for r, _ in seen if r == 'coordinator']) == 1:
+                    log.write_text(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'transient'}}) + '\n')
+                    return
+                plan = {
+                    'question': '',
+                    'criteria': ['greet uses hello'],
+                    'tasks': [{'id': 'greet', 'instructions': 'Update', 'files': ['app.py', 'test_app.py'],
+                               'depends_on': [], 'visual': False, 'hints': ['app.py:1']}],
+                    'proofs': [{
+                        'id': 'too-big', 'criterion': 'greet uses hello', 'owner': 'greet',
+                        'command': ['sh', '-c', 'x=' + ('a' * 2000)],
+                        'test_files': [], 'steps': ['run'], 'expected': 'ok', 'baseline': None,
+                    }],
+                    'recreated_journeys': [],
+                    'checks': [[sys.executable, '-m', 'unittest', 'test_app']],
+                }
+                log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': plan}}) + '\n')
+                return
+            seen.append(('reviewer', model))
+            review = {'results': [{'criterion': 'greet uses hello', 'passed': True, 'evidence': 'ok'}], 'findings': []}
+            log.write_text(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': review}}) + '\n')
+
+        job = factory.submit('demo', 'Passer greet à hello', 'effort-suffixed')
+        with patch('softwarefactory.agy.execute', side_effect=fake_agy):
+            result = factory.run(job)
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(
+            [
+                ('coordinator', 'gemini-4-carbon-high'),
+                ('coordinator', 'gemini-4-carbon-high'),
+                ('coordinator-repair', 'gemini-4-carbon-high'),
+                ('worker', 'gemini-4-neon-high'),
+                ('reviewer', 'gemini-4-carbon-medium'),
+            ],
             seen,
         )
