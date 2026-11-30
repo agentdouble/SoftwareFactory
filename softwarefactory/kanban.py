@@ -1076,8 +1076,10 @@ def _sync_pause_state(factory, doc):
     board_key = _canonical_pause_key(board_state)
     last_key = _canonical_pause_key(last_synced) if last_synced is not None else None
 
-    if last_key is None:
-        if has_board_pause and (board_state['all'] or board_state['projects']) and not (sf_state['all'] or sf_state['projects']):
+    if not has_board_pause:
+        _write_board_pause(doc, sf_state)
+    elif last_key is None:
+        if (board_state['all'] or board_state['projects']) and not (sf_state['all'] or sf_state['projects']):
             _apply_board_pause_to_sf(factory, sf_state, board_state)
             sf_state = pause.board_payload(store)
             _write_board_pause(doc, sf_state)

@@ -329,6 +329,25 @@ class PauseTests(unittest.TestCase):
         self.assertFalse(board1['pause']['all'])
         self.assertEqual([p['name'] for p in board1['pause']['projects']], ['ProjetB'])
 
+        # 1b. A legacy client rewriting kanban.json without the "pause" key must NEVER unpause ProjetB
+        board_legacy = dict(board1)
+        board_legacy.pop('pause', None)
+        kanban.write_board(self.board_file, board_legacy)
+        launched_legacy = []
+        kanban.sync_board(
+            self.factory,
+            kanban_file=self.board_file,
+            launch=True,
+            launcher=launched_legacy.append,
+            merge_launcher=lambda r, s: None,
+            ideas_launcher=lambda p: None,
+            unblock_launcher=lambda j: None,
+        )
+        self.assertTrue(pause.is_paused(self.factory.store, 'ProjetB'))
+        self.assertEqual(launched_legacy, [])
+        board1 = kanban.read_board(self.board_file)
+        self.assertEqual([p['name'] for p in board1['pause']['projects']], ['ProjetB'])
+
         # 2. Mimpli UI unpauses ProjetB by clearing pause.projects in kanban.json
         board1['pause'] = {'all': False, 'projects': [], 'updated_at': '2026-11-30T01:00:00Z'}
         kanban.write_board(self.board_file, board1)
