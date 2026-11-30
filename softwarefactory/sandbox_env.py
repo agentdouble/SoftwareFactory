@@ -133,13 +133,16 @@ def prepared_sandbox(checkout, *, repo=None):
             swiftpm_cache = scratch / 'swiftpm-cache'
             xdg_cache = scratch / 'xdg-cache'
             go_cache = scratch / 'go-build'
-            for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache):
+            go_tmp = scratch / 'go-tmp'
+            for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp):
                 folder.mkdir(parents=True, exist_ok=True)
             env['CLANG_MODULE_CACHE_PATH'] = str(clang_cache)
             env['SWIFTPM_MODULECACHE_OVERRIDE'] = str(clang_cache)
             env['SWIFT_PACKAGE_CACHE_PATH'] = str(swiftpm_cache)
             env['XDG_CACHE_HOME'] = str(xdg_cache)
             env['GOCACHE'] = str(go_cache)
+            env['GOTMPDIR'] = str(go_tmp)
+            env['GOTELEMETRY'] = 'off'
             linked = _hydrate_node_modules(root, repo)
         yield env
     finally:

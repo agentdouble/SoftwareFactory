@@ -9,7 +9,7 @@ def publish(bare, url, number, pages):
     files = []
     for page in pages:
         name = f"{page['view']}-{page['width']}.png"
-        if not re.fullmatch(r'[a-z][a-z0-9-]*-[0-9]+\.png', name):
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*-[0-9]+\.png', name):
             raise FactoryError('nom de capture invalide')
         blob = git(bare, 'hash-object', '-w', '--', Path(page['image']))
         files.append(f'100644 blob {blob}\t{name}\n')

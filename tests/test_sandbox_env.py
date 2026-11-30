@@ -50,10 +50,12 @@ class SandboxEnvTest(unittest.TestCase):
             with prepared_sandbox(self.repo) as sandbox_env:
                 self.assertEqual('/custom/gopath', sandbox_env['GOPATH'])
                 self.assertEqual('/custom/gomodcache', sandbox_env['GOMODCACHE'])
-                go_cache = Path(sandbox_env['GOCACHE'])
-                self.assertTrue(go_cache.is_dir())
-                self.assertTrue(go_cache.resolve().is_relative_to(self.repo.resolve()))
-                (go_cache / 'probe').write_text('ok')
+                self.assertEqual('off', sandbox_env['GOTELEMETRY'])
+                for key in ('GOCACHE', 'GOTMPDIR'):
+                    go_dir = Path(sandbox_env[key])
+                    self.assertTrue(go_dir.is_dir())
+                    self.assertTrue(go_dir.resolve().is_relative_to(self.repo.resolve()))
+                    (go_dir / 'probe').write_text('ok')
             self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
 
         with patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True):
@@ -74,10 +76,13 @@ class SandboxEnvTest(unittest.TestCase):
                     'import os, pathlib; '
                     'root = pathlib.Path.cwd().resolve(); '
                     'paths = [os.environ["CLANG_MODULE_CACHE_PATH"], os.environ["SWIFTPM_MODULECACHE_OVERRIDE"], '
-                    'os.environ["SWIFT_PACKAGE_CACHE_PATH"], os.environ["XDG_CACHE_HOME"], os.environ["GOCACHE"]]; '
+                    'os.environ["SWIFT_PACKAGE_CACHE_PATH"], os.environ["XDG_CACHE_HOME"], '
+                    'os.environ["GOCACHE"], os.environ["GOTMPDIR"]]; '
+                    'assert os.environ["GOTELEMETRY"] == "off"; '
                     'assert all(pathlib.Path(p).is_dir() and pathlib.Path(p).resolve().is_relative_to(root) for p in paths); '
                     'pathlib.Path(paths[0], "probe.pcm").write_text("ok"); '
-                    'pathlib.Path(os.environ["GOCACHE"], "probe").write_text("ok")',
+                    'pathlib.Path(os.environ["GOCACHE"], "probe").write_text("ok"); '
+                    'pathlib.Path(os.environ["GOTMPDIR"], "probe").write_text("ok")',
                 ],
                 log,
                 None,
@@ -92,8 +97,32 @@ class SandboxEnvTest(unittest.TestCase):
         (self.repo / 'go.mod').write_text('module example.com/sfcheck\n\ngo 1.21\n')
         (self.repo / 'sample_test.go').write_text(
             'package sfcheck\n\n'
-            'import "testing"\n\n'
+            'import (\n'
+            '\t"os"\n'
+            '\t"path/filepath"\n'
+            '\t"strings"\n'
+            '\t"testing"\n'
+            ')\n\n'
             'func TestSample(t *testing.T) {\n'
+            '\troot, err := os.Getwd()\n'
+            '\tif err != nil {\n'
+            '\t\tt.Fatal(err)\n'
+            '\t}\n'
+            '\tif resolved, err := filepath.EvalSymlinks(root); err == nil {\n'
+            '\t\troot = resolved\n'
+            '\t}\n'
+            '\tfor _, key := range []string{"GOCACHE", "GOTMPDIR"} {\n'
+            '\t\tdir := os.Getenv(key)\n'
+            '\t\tif resolved, err := filepath.EvalSymlinks(dir); err == nil {\n'
+            '\t\t\tdir = resolved\n'
+            '\t\t}\n'
+            '\t\tif dir == "" || !strings.HasPrefix(dir, root+string(filepath.Separator)) {\n'
+            '\t\t\tt.Fatalf("%s=%q not isolated inside %q", key, dir, root)\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\tif got := os.Getenv("GOTELEMETRY"); got != "off" {\n'
+            '\t\tt.Fatalf("GOTELEMETRY=%q, want off", got)\n'
+            '\t}\n'
             '\tif 1+1 != 2 {\n'
             '\t\tt.Fatal("unexpected math")\n'
             '\t}\n'

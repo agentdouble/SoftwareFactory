@@ -128,6 +128,88 @@ final class CartJourneyTests: XCTestCase {
             self.publish()
         self.assertEqual(1, len(self.patches))
 
+    def test_project_capture_hook_hydrates_local_node_modules_without_dirtying_checkout(self):
+        img = Image.new('RGB', (100, 60), 'white')
+        img.paste('green', (10, 10, 20, 20))
+        img.save(self.repo / 'fixture.png')
+        hook = (
+            '#!/bin/sh\n'
+            'set -eu\n'
+            'test -f frontend/node_modules/demo-helper/index.js\n'
+            'grep -q "studio-ok" frontend/node_modules/demo-helper/index.js\n'
+            'cp fixture.png "$1/studio.png"\n'
+        )
+        self.commit_files({
+            '.gitignore': 'frontend/node_modules/\n',
+            'frontend/package.json': json.dumps({'name': 'studio'}),
+            'frontend/package-lock.json': '{"name":"studio","lockfileVersion":3}\n',
+            native_previews.HOOK: hook,
+        })
+        helper = self.repo / 'frontend' / 'node_modules' / 'demo-helper'
+        helper.mkdir(parents=True)
+        (helper / 'index.js').write_text("exports.status = 'studio-ok';\n")
+
+        seen = []
+        real_sandbox = native_previews.sandbox_check
+
+        def spy_sandbox(checkout, check, log, deadline, lock_fd, *, repo=None):
+            seen.append((checkout, repo))
+            real_sandbox(checkout, check, log, deadline, lock_fd, repo=repo)
+            self.assertFalse((checkout / 'frontend' / 'node_modules').exists())
+            self.assertFalse((checkout / 'frontend' / 'node_modules').is_symlink())
+            self.assertEqual('', git(checkout, 'diff', '--name-only', 'HEAD'))
+
+        with patch('softwarefactory.native_previews.sandbox_check', side_effect=spy_sandbox):
+            result = self.publish()
+
+        self.assertEqual('published', result['state'])
+        self.assertEqual(1, len(seen))
+        self.assertEqual(str(self.repo), seen[0][1])
+        self.assertIn('studio-100.png', self.info['body'])
+
+    def test_numeric_prefixed_capture_names_publish_while_invalid_names_are_rejected(self):
+        img = Image.new('RGB', (100, 60), 'white')
+        img.paste('purple', (10, 10, 30, 30))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_dir = Path(tmp) / 'valid'
+            valid_dir.mkdir()
+            img.save(valid_dir / '01-studio-controls-bar.png')
+            pages = native_previews.images(valid_dir)
+            self.assertEqual([('01-studio-controls-bar', 100)], [(p['view'], p['width']) for p in pages])
+
+            for idx, bad_name in enumerate(('-bad.png', 'Bad.png', 'bad name.png', '01.bad.png')):
+                bad_dir = Path(tmp) / f'bad-{idx}'
+                bad_dir.mkdir()
+                img.save(bad_dir / bad_name)
+                with self.assertRaisesRegex(FactoryError, 'capture PNG invalide'):
+                    native_previews.images(bad_dir)
+
+            for bad_view in ('-bad', 'Bad'):
+                with self.assertRaisesRegex(FactoryError, 'nom de capture invalide'):
+                    preview_assets.publish(
+                        self.remote,
+                        self.remote,
+                        2,
+                        [dict(view=bad_view, width=100, image=str(valid_dir / '01-studio-controls-bar.png'))],
+                    )
+
+        img.save(self.repo / 'fixture.png')
+        hook = (
+            '#!/bin/sh\n'
+            'set -eu\n'
+            'cp fixture.png "$1/01-studio-controls-bar.png"\n'
+            'cp fixture.png "$1/02-studio-avatar-popover.png"\n'
+        )
+        self.commit_files({native_previews.HOOK: hook})
+        result = self.publish()
+        self.assertEqual('published', result['state'])
+        self.assertEqual(2, result['images'])
+        published = git(self.remote, 'ls-tree', '--name-only', result['assets']).splitlines()
+        self.assertEqual(['01-studio-controls-bar-100.png', '02-studio-avatar-popover-100.png'], published)
+        for name in published:
+            self.assertIn(name + '?raw=true', self.info['body'])
+
     def test_swift_backend_and_tests_do_not_trigger_capture_but_deleted_views_do(self):
         view = 'Sources/Shop/Cart.swift'
         self.commit_files({view: 'import AppKit\nfinal class Cart: NSView {}',

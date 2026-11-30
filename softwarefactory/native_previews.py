@@ -15,7 +15,7 @@ from .storage import FactoryError
 
 HOOK = '.sfactory/capture'
 IDENT = r'[A-Za-z_][A-Za-z0-9_]*'
-SLUG = r'[a-z][a-z0-9-]{0,62}'
+SLUG = r'[a-z0-9][a-z0-9-]{0,62}'
 SWIFT_UI = re.compile(r'\b(?:NS(?:View|Window|Panel|Button|Menu|TableView|StackView|Control|Toolbar)\w*|SwiftUI\.\w+|some\s+View)\b')
 
 
@@ -119,7 +119,7 @@ def appkit_capture(profile, paths, checkout, output, scratch, deadline, fd):
     log = output / 'appkit-test.log'
     try:
         path.write_text(amended)
-        sandbox_check(checkout, command, log, deadline, fd)
+        sandbox_check(checkout, command, log, deadline, fd, repo=profile.get('repo'))
     finally:
         path.write_bytes(original)
     suite, method = test.split('/')
@@ -133,7 +133,8 @@ def capture(profile, paths, checkout, output, deadline, fd, *, project_hook):
     if project_hook:
         if hook.resolve() != hook or not hook.is_file() or not os.access(hook, os.X_OK):
             raise FactoryError(f'{HOOK} doit être un fichier exécutable du dépôt')
-        sandbox_check(checkout, [str(hook), str(scratch), *paths], output / 'project-capture.log', deadline, fd)
+        sandbox_check(checkout, [str(hook), str(scratch), *paths], output / 'project-capture.log', deadline, fd,
+                      repo=profile.get('repo'))
     else:
         appkit_capture(profile, paths, checkout, output, scratch, deadline, fd)
     try:
