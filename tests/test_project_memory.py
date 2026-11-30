@@ -158,3 +158,15 @@ class ProjectMemoryTest(unittest.TestCase):
         later = self.run_next(LabelTeam(), 'later')
         self.assertEqual('verified', later['state'], later['feedback'])
         self.assertFalse(any(p['stage'] == 'memory-recreation' for p in later['proofs']))
+
+    def test_unconfirmed_recreation_of_optional_pending_journey_does_not_fail_job(self):
+        # Do NOT integrate self.first into dev, and move probe.py so base_state is inconclusive with required=False
+        git(self.repo, 'mv', 'probe.py', 'new_probe.py')
+        git(self.repo, 'commit', '-m', 'déplacer probe sans fusionner first')
+        team = LabelTeam(replacement_case='default')
+        result = self.run_next(team, 'optional-recreation')
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual([], result['plan']['regressions'])
+        self.assertEqual(2, len(result['plan']['pending_journeys']))
+        self.assertTrue(any(p['stage'] == 'memory-recreation' and p['state'] == 'failed'
+                            for p in result['proofs']))

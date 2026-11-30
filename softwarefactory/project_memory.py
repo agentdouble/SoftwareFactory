@@ -131,6 +131,8 @@ def freeze_regressions(plan, snapshot, store, job, bare, folder, deadline, lock_
         proof = dict(by_id[key], command=command, test_files=files)
         row = measure(store, job['id'], bare, folder, 'memory-recreation', job['base'], proof, deadline, lock_fd)
         if row['state'] != 'passed':
+            if not entry['required']:
+                continue
             raise FactoryError(f"parcours recréé {key} non confirmé sur la base: {row['observed']!r} {row['detail']}")
         by_id[key] = dict(proof, required=True, pins=row['pins'], recreated_from=entry['command'])
     return dict(plan, regressions=[proof for proof in by_id.values() if proof['required']],

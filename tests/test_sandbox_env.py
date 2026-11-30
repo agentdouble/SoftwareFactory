@@ -101,6 +101,47 @@ class SandboxEnvTest(unittest.TestCase):
             self.assertFalse((checkout / 'web' / 'node_modules').exists())
 
     @unittest.skipUnless(shutil.which('node'), 'node requis')
+    def test_hydrated_node_modules_allows_writable_vite_cache_inside_sandbox_without_touching_source_repo(self):
+        (self.repo / 'frontend').mkdir()
+        lock_content = json.dumps({'name': 'demo', 'lockfileVersion': 3}) + '\n'
+        (self.repo / 'frontend' / 'package.json').write_text(json.dumps({'name': 'demo'}))
+        (self.repo / 'frontend' / 'package-lock.json').write_text(lock_content)
+        (self.repo / '.gitignore').write_text('frontend/node_modules/\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+        source_modules = self.repo / 'frontend' / 'node_modules'
+        (source_modules / 'demo-helper').mkdir(parents=True)
+        (source_modules / 'demo-helper' / 'index.js').write_text("exports.val = 'vite-ok';\n")
+        # Pre-existing .vite-temp in source repo must NOT be symlinked into checkout
+        (source_modules / '.vite-temp').mkdir(parents=True)
+        (source_modules / '.vite-temp' / 'source-only.mjs').write_text('// source\n')
+
+        checkout = self.root / 'checkout'
+        git(self.repo, 'worktree', 'add', '--detach', checkout, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', checkout))
+
+        script = (
+            "const fs = require('node:fs');"
+            "const path = require('node:path');"
+            "const helper = require('./frontend/node_modules/demo-helper');"
+            "const tempDir = path.join('frontend', 'node_modules', '.vite-temp');"
+            "fs.mkdirSync(tempDir, { recursive: true });"
+            "fs.writeFileSync(path.join(tempDir, 'vite.config.ts.timestamp.mjs'), 'export default {};');"
+            "console.log('SFACTORY_OBSERVED ' + helper.val + ':' + fs.existsSync(path.join(tempDir, 'source-only.mjs')));"
+        )
+        log = self.root / 'vite-cache.log'
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(checkout, ['node', '-e', script], log, None, lock.fileno(), repo=str(self.repo))
+
+        self.assertIn('SFACTORY_OBSERVED vite-ok:false', log.read_text())
+        # Cleanup removes materialized node_modules and never mutates or deletes source repo node_modules
+        self.assertFalse((checkout / 'frontend' / 'node_modules').exists())
+        self.assertTrue((source_modules / 'demo-helper' / 'index.js').is_file())
+        self.assertTrue((source_modules / '.vite-temp' / 'source-only.mjs').is_file())
+        self.assertFalse((source_modules / '.vite-temp' / 'vite.config.ts.timestamp.mjs').exists())
+
+    @unittest.skipUnless(shutil.which('node'), 'node requis')
     def test_factory_proof_uses_local_node_modules_without_inconclusive_failure(self):
         (self.repo / 'package.json').write_text(json.dumps({'name': 'demo'}))
         (self.repo / 'package-lock.json').write_text('{"lockfileVersion": 3}\n')

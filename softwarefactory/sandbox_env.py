@@ -9,6 +9,7 @@ from .storage import FactoryError
 
 
 NODE_DIRS = ('', 'frontend', 'web', 'client', 'app')
+NODE_MODULES_CACHE_DIRS = frozenset({'.vite', '.vite-temp', '.cache', '.tmp'})
 LOCKFILES = (
     ('package-lock.json', 'npm'),
     ('npm-shrinkwrap.json', 'npm'),
@@ -48,11 +49,35 @@ def local_node_modules(repo, checkout, install_dir, lockfile):
     return None
 
 
+def materialize_node_modules(source, dest):
+    source_path = Path(source).resolve()
+    dest_path = Path(dest)
+    cleanup_node_modules(dest_path)
+    dest_path.mkdir(parents=True, exist_ok=True)
+    try:
+        for entry in source_path.iterdir():
+            if entry.name in NODE_MODULES_CACHE_DIRS:
+                continue
+            os.symlink(entry, dest_path / entry.name)
+    except Exception:
+        cleanup_node_modules(dest_path)
+        raise
+    return dest_path
+
+
+def cleanup_node_modules(dest):
+    dest_path = Path(dest)
+    if dest_path.is_symlink():
+        dest_path.unlink(missing_ok=True)
+    elif dest_path.is_dir():
+        shutil.rmtree(dest_path, ignore_errors=True)
+
+
 def _hydrate_node_modules(checkout, repo):
     if not repo:
         return []
     root = Path(checkout).resolve()
-    linked = []
+    hydrated = []
     seen = set()
     for rel in NODE_DIRS:
         app_dir = (root / rel).resolve() if rel else root
@@ -67,11 +92,11 @@ def _hydrate_node_modules(checkout, repo):
                 continue
             source = local_node_modules(repo, root, rel, filename)
             if source is not None:
-                os.symlink(source, dest)
-                linked.append(dest)
+                materialize_node_modules(source, dest)
+                hydrated.append(dest)
                 seen.add(dest)
                 break
-    return linked
+    return hydrated
 
 
 def normalize_command(command):
@@ -112,8 +137,7 @@ def prepared_sandbox(checkout, *, repo=None):
             linked = _hydrate_node_modules(root, repo)
         yield env
     finally:
-        for link in linked:
-            if link.is_symlink():
-                link.unlink(missing_ok=True)
+        for dest in linked:
+            cleanup_node_modules(dest)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)

@@ -1,7 +1,5 @@
 import json
-import os
 import re
-import shutil
 import subprocess
 import tempfile
 from fnmatch import fnmatchcase
@@ -12,7 +10,13 @@ from .checks import sandbox_check
 from .design.browser import capture
 from .github_evidence import api
 from .process import git
-from .sandbox_env import LOCKFILES, NODE_DIRS as AUTO_WEB_DIRS, local_node_modules
+from .sandbox_env import (
+    LOCKFILES,
+    NODE_DIRS as AUTO_WEB_DIRS,
+    cleanup_node_modules,
+    local_node_modules,
+    materialize_node_modules,
+)
 from .time_budget import deadline_for
 from .storage import FactoryError
 
@@ -137,18 +141,14 @@ def auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd):
             if source_modules is None:
                 raise
             dest = (checkout / spec['install_dir'] / 'node_modules') if spec['install_dir'] else (checkout / 'node_modules')
-            if dest.is_symlink():
-                dest.unlink()
-            elif dest.is_dir():
-                shutil.rmtree(dest)
-            os.symlink(source_modules, dest)
+            materialize_node_modules(source_modules, dest)
             linked_modules = dest
         sandbox_check(checkout, spec['build'], folder / 'auto-build.log', deadline, lock_fd)
         if git(checkout, 'rev-parse', 'HEAD') != sha or git(checkout, 'diff', 'HEAD', '--name-only'):
             raise FactoryError('le build frontend automatique a modifié la version suivie du candidat')
     finally:
-        if linked_modules and linked_modules.is_symlink():
-            linked_modules.unlink()
+        if linked_modules:
+            cleanup_node_modules(linked_modules)
     app_root = (checkout / spec['app_dir']).resolve() if spec['app_dir'] else checkout.resolve()
     for out in AUTO_OUT_DIRS:
         candidate = (app_root / out).resolve()
