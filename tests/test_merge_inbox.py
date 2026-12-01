@@ -345,3 +345,121 @@ class MergeInboxTest(unittest.TestCase):
             'Contrôle GitHub toujours en attente · sandbox (IN_PROGRESS) · https://github.com/test/shop/runs/99',
             row['detail'],
         )
+
+    def test_verify_pr_for_merge_retries_transient_busy_claim_until_unlocked(self):
+        from softwarefactory.storage import Busy
+
+        self.factory.register('shop', self.repo, [['true']])
+        job_id = self.factory.submit('shop', 'Busy lock retry', 'busy-retry')
+        head = self.pulls[1]['head']['sha']
+        plan = {'question': '', 'criteria': ['ok'], 'tasks': [], 'proofs': [], 'checks': [['true']]}
+        self.store.record(
+            job_id, 'verified', head, state='verified', candidate=head, plan=json.dumps(plan)
+        )
+        job = self.store.job(job_id)
+        pr = copy.deepcopy(self.pulls[1])
+        item = {'number': 1, 'head': head, 'slug': self.slug}
+
+        # Hold the real job lock and release it after 2 transient Busy retries
+        claim_cm = self.store.claim(job_id)
+        claim_cm.__enter__()
+        lock_released = [False]
+        sleeps = []
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 2 and not lock_released[0]:
+                claim_cm.__exit__(None, None, None)
+                lock_released[0] = True
+
+        try:
+            with (
+                patch('softwarefactory.pull_inbox.time.sleep', side_effect=fake_sleep),
+                patch('softwarefactory.pull_inbox.verify_one', return_value={'state': 'passed', 'detail': ''}) as v_one,
+            ):
+                status, verified_pr = pull_inbox._verify_pr_for_merge(
+                    self.store,
+                    self.repo,
+                    str(self.repo),
+                    self.slug,
+                    f'repos/{self.slug}/pulls/1',
+                    item,
+                    pr,
+                    job,
+                    None,
+                    force=False,
+                    expected_base=self.base,
+                )
+        finally:
+            if not lock_released[0]:
+                claim_cm.__exit__(None, None, None)
+
+        self.assertEqual('ok', status)
+        self.assertEqual(pr['html_url'], verified_pr['html_url'])
+        self.assertEqual([0.5, 1.0], sleeps)
+        self.assertEqual(1, v_one.call_count)
+
+        # If lock remains held through all retries, Busy is eventually raised
+        exhausted_sleeps = []
+        with self.store.claim(job_id):
+            with (
+                patch('softwarefactory.pull_inbox.time.sleep', side_effect=exhausted_sleeps.append),
+                self.assertRaises(Busy),
+            ):
+                pull_inbox._verify_pr_for_merge(
+                    self.store,
+                    self.repo,
+                    str(self.repo),
+                    self.slug,
+                    f'repos/{self.slug}/pulls/1',
+                    item,
+                    pr,
+                    job,
+                    None,
+                    force=False,
+                    expected_base=self.base,
+                )
+        self.assertEqual(7, len(exhausted_sleeps))
+
+    def test_merge_rejects_stale_job_pr_head_not_matching_verified_candidate(self):
+        self.factory.register('shop', self.repo, [['true']])
+        job_id = self.factory.submit('shop', 'Stale job_pr head', 'stale-head')
+        stale_head = self.pulls[1]['head']['sha']
+        new_candidate = self.pulls[2]['head']['sha']
+        plan = {'question': '', 'criteria': ['ok'], 'tasks': [], 'proofs': [], 'checks': [['true']]}
+        self.store.record(
+            job_id,
+            'verified',
+            new_candidate,
+            state='verified',
+            candidate=new_candidate,
+            plan=json.dumps(plan),
+        )
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id,
+                    f'factory/{job_id}',
+                    self.base,
+                    'dev',
+                    self.slug,
+                    stale_head,
+                    'opened',
+                    self.pulls[1]['html_url'],
+                    '',
+                ),
+            )
+
+        self.queue(1)
+        with patch('softwarefactory.pull_inbox.verify_one', side_effect=AssertionError('verify_one must not run')):
+            self.drain()
+
+        self.assertEqual([], self.merges)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertEqual(
+            'La demande SoftwareFactory attend sa validation pour cette version.',
+            row['detail'],
+        )

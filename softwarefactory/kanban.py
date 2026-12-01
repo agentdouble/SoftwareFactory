@@ -506,6 +506,18 @@ def _latest_run_events(events):
     return events[start:]
 
 
+def _job_pr_publication_pending(store, job_data, *, live=None, jp=None):
+    job_id = job_data['id']
+    if live is None:
+        live = controller_present(store.home, job_id)
+    if live:
+        return True
+    if jp is None:
+        jp = store.job_pr(job_id)
+    candidate = job_data.get('candidate')
+    return bool(jp and candidate and jp.get('head') != candidate)
+
+
 def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
     job_id = job_data['id']
     events = store.events(job_id)
@@ -633,6 +645,7 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         status == 'review'
         and not task_paused
         and not needs_attention
+        and not _job_pr_publication_pending(store, job_data, live=live, jp=jp)
         and pr_urls
         and auto_merge.is_enabled(
             store,
@@ -1059,7 +1072,26 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
             if num not in retry_targets:
                 retry_targets.append(num)
 
+    pr_publication_pending = False
+    if job_id:
+        try:
+            job_data = store.job(job_id)
+        except FactoryError:
+            job_data = None
+        if job_data is not None:
+            pr_publication_pending = _job_pr_publication_pending(store, job_data)
+
     if retry_targets:
+        if pr_publication_pending:
+            if not working and not queued:
+                label = 'Publication PR en cours…'
+                before = (ticket.get('progress'), ticket.get('needs_attention'), ticket.get('error'))
+                ticket['progress'] = label
+                ticket.pop('needs_attention', None)
+                ticket.pop('error', None)
+                if before != (label, None, None):
+                    ticket['updated_at'] = _utc_now()
+            return
         try:
             cache_key = slug.casefold()
             if open_prs_cache is not None and cache_key in open_prs_cache:
@@ -1124,7 +1156,7 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
         if before != (label, None, None):
             ticket['updated_at'] = _utc_now()
         merge_key = (str(repo_root), slug)
-        if merge_key not in to_merge and not lock_held(merge_queue.directory(store, slug) / 'lock'):
+        if not pr_publication_pending and merge_key not in to_merge and not lock_held(merge_queue.directory(store, slug) / 'lock'):
             to_merge.append(merge_key)
     elif blocked:
         from . import unblocker

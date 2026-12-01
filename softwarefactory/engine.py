@@ -311,182 +311,191 @@ class Factory:
                 job_id=job,
             )
         with self.store.claim(job) as lock_fd:
-            publish_pending(self.store, job)
+            result = self._run_claimed(job, lock_fd, ignore_pause=ignore_pause)
+        final_state = (result or {}).get('state')
+        if final_state in ('verified', 'approved', 'pr_opened'):
+            from . import kanban
+
+            kanban.notify_job(self.store, job, kind=final_state, state_changed=True)
+        return result
+
+    def _run_claimed(self, job, lock_fd, *, ignore_pause=False):
+        publish_pending(self.store, job)
+        data = self.store.job(job)
+        resume = can_resume_timeout(data)
+        if data['state'] == 'cancelled':
+            return self.status(job)
+        if not resume and data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
+            verify_pull_requests(self.store, data, lock_fd)
+            return self.status(job)
+        profile = data['profile']
+        root = self.store.directory(job)
+        bare = root / 'objects.git'
+        if data['state'] == 'running':
+            history = self.store.events(job)
+            last = next(e for e in reversed(history) if e['kind'] == 'running')
+            age = max(0, time.time() - datetime.fromisoformat(last['time']).timestamp())
+            profile = dict(profile)
+            verify_ready = bool(data['candidate'] and data['plan'] and candidate_ready_for_verify(history))
+            extra = 2 if verify_ready else 1
+            profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + extra)
+            self.store.record(
+                job,
+                'interrupted',
+                'Tentative précédente terminée sans verdict.',
+                state='verify_resume' if verify_ready else 'retry',
+                elapsed=data['elapsed'] + age,
+                profile=json.dumps(profile),
+                feedback='' if verify_ready else 'Tentative interrompue. Examiner le candidat disponible.',
+            )
+        while True:
             data = self.store.job(job)
-            resume = can_resume_timeout(data)
-            if data['state'] == 'cancelled':
-                return self.status(job)
-            if not resume and data['state'] in ('verified', 'approved', 'pr_opened', 'merged', 'clarify', 'failed'):
-                verify_pull_requests(self.store, data, lock_fd)
-                return self.status(job)
             profile = data['profile']
-            root = self.store.directory(job)
-            bare = root / 'objects.git'
-            if data['state'] == 'running':
-                history = self.store.events(job)
-                last = next(e for e in reversed(history) if e['kind'] == 'running')
-                age = max(0, time.time() - datetime.fromisoformat(last['time']).timestamp())
-                profile = dict(profile)
-                verify_ready = bool(data['candidate'] and data['plan'] and candidate_ready_for_verify(history))
-                extra = 2 if verify_ready else 1
-                profile['attempts'] = max(int(profile.get('attempts', 2)), int(data['attempt']) + extra)
+            if not ignore_pause and pause.is_paused(
+                self.store,
+                data['project'],
+                repo=(profile or {}).get('repo'),
+                job_id=job,
+            ):
                 self.store.record(
                     job,
-                    'interrupted',
-                    'Tentative précédente terminée sans verdict.',
-                    state='verify_resume' if verify_ready else 'retry',
-                    elapsed=data['elapsed'] + age,
-                    profile=json.dumps(profile),
-                    feedback='' if verify_ready else 'Tentative interrompue. Examiner le candidat disponible.',
+                    'paused',
+                    pause.paused_message(
+                        self.store,
+                        data['project'],
+                        repo=(profile or {}).get('repo'),
+                        job_id=job,
+                    ),
+                    state='verify_resume' if data['state'] == 'verify_resume' else 'retry',
                 )
-            while True:
-                data = self.store.job(job)
-                profile = data['profile']
+                return self.status(job)
+            started = time.monotonic()
+            deadline = deadline_for(profile, started=started, elapsed=data['elapsed'])
+            attempt = data['attempt'] if resume or data['state'] == 'design_resume' else data['attempt'] + 1
+            if attempt > profile['attempts'] or (deadline is not None and deadline <= started):
+                self.store.record(job, 'failed', data['feedback'] or 'budget épuisé', state='failed')
+                return self.status(job)
+            previous = max(root.glob(f'attempt-{attempt}-*'), default=None) if resume else None
+            if resume:
+                if previous is None:
+                    reason = 'Répertoire de la tentative interrompue introuvable.'
+                    self.store.record(job, 'failed', reason, state='failed', feedback=reason)
+                    return self.status(job)
+                self.store.record(job, 'timeout_resumed', str(attempt))
+                resume = False
+            self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
+            attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
+            try:
+                attempt_dir.mkdir()
+                git(root, 'init', '--bare', str(bare))
+                git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
+                git(bare, 'config', 'user.name', 'SoftwareFactory')
+                git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
+                self._attempt(dict(data, attempt=attempt), bare, attempt_dir, lock_fd, deadline, previous)
+            except RecoveryError as exc:
+                self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
+            except RepairNeeded as exc:
+                if exc.replan:
+                    self.store.record(
+                        job, 'repair', json.dumps({'tasks': [], 'replan': True}),
+                        state='retry', plan=None, feedback=str(exc),
+                    )
+                elif exc.tasks:
+                    current_plan = self.store.job(job)['plan']
+                    if exc.expand_files and isinstance(current_plan, dict):
+                        try:
+                            expanded_plan = apply_file_expansions(
+                                current_plan, exc.expand_files, profile['max_tasks'], profile['protected']
+                            )
+                        except FactoryError as expand_err:
+                            self.store.record(
+                                job, 'repair', json.dumps({'tasks': [], 'replan': True}),
+                                state='retry', plan=None,
+                                feedback=f'{exc}\nExtension de fichiers refusée ({expand_err})',
+                            )
+                        else:
+                            payload = {'tasks': exc.tasks, 'expand_files': exc.expand_files}
+                            self.store.record(
+                                job, 'repair', json.dumps(payload, ensure_ascii=False),
+                                state='retry', plan=json.dumps(expanded_plan, ensure_ascii=False),
+                                feedback=str(exc),
+                            )
+                    else:
+                        self.store.record(
+                            job, 'repair', json.dumps({'tasks': exc.tasks}),
+                            state='retry', feedback=str(exc),
+                        )
+                else:
+                    self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
+            except ProofFailure as exc:
+                self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
+            except KeyboardInterrupt:
+                current = self.store.job(job)
+                current_events = self.store.events(job)
+                verify_ready = bool(
+                    current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events)
+                )
+                updated_profile = dict(profile)
+                updated_profile['attempts'] = max(
+                    int(updated_profile.get('attempts', 2)),
+                    attempt + (2 if verify_ready else 1),
+                )
+                next_state = 'verify_resume' if verify_ready else 'retry'
                 if not ignore_pause and pause.is_paused(
                     self.store,
                     data['project'],
-                    repo=(profile or {}).get('repo'),
+                    repo=updated_profile.get('repo'),
                     job_id=job,
                 ):
-                    self.store.record(
-                        job,
-                        'paused',
-                        pause.paused_message(
-                            self.store,
-                            data['project'],
-                            repo=(profile or {}).get('repo'),
-                            job_id=job,
-                        ),
-                        state='verify_resume' if data['state'] == 'verify_resume' else 'retry',
-                    )
-                    return self.status(job)
-                started = time.monotonic()
-                deadline = deadline_for(profile, started=started, elapsed=data['elapsed'])
-                attempt = data['attempt'] if resume or data['state'] == 'design_resume' else data['attempt'] + 1
-                if attempt > profile['attempts'] or (deadline is not None and deadline <= started):
-                    self.store.record(job, 'failed', data['feedback'] or 'budget épuisé', state='failed')
-                    return self.status(job)
-                previous = max(root.glob(f'attempt-{attempt}-*'), default=None) if resume else None
-                if resume:
-                    if previous is None:
-                        reason = 'Répertoire de la tentative interrompue introuvable.'
-                        self.store.record(job, 'failed', reason, state='failed', feedback=reason)
-                        return self.status(job)
-                    self.store.record(job, 'timeout_resumed', str(attempt))
-                    resume = False
-                self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
-                attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
-                try:
-                    attempt_dir.mkdir()
-                    git(root, 'init', '--bare', str(bare))
-                    git(bare, 'config', 'user.email', 'agent@softwarefactory.local')
-                    git(bare, 'config', 'user.name', 'SoftwareFactory')
-                    git(bare, 'fetch', '--no-tags', profile['repo'], data['base'])
-                    self._attempt(dict(data, attempt=attempt), bare, attempt_dir, lock_fd, deadline, previous)
-                except RecoveryError as exc:
-                    self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
-                except RepairNeeded as exc:
-                    if exc.replan:
-                        self.store.record(
-                            job, 'repair', json.dumps({'tasks': [], 'replan': True}),
-                            state='retry', plan=None, feedback=str(exc),
-                        )
-                    elif exc.tasks:
-                        current_plan = self.store.job(job)['plan']
-                        if exc.expand_files and isinstance(current_plan, dict):
-                            try:
-                                expanded_plan = apply_file_expansions(
-                                    current_plan, exc.expand_files, profile['max_tasks'], profile['protected']
-                                )
-                            except FactoryError as expand_err:
-                                self.store.record(
-                                    job, 'repair', json.dumps({'tasks': [], 'replan': True}),
-                                    state='retry', plan=None,
-                                    feedback=f'{exc}\nExtension de fichiers refusée ({expand_err})',
-                                )
-                            else:
-                                payload = {'tasks': exc.tasks, 'expand_files': exc.expand_files}
-                                self.store.record(
-                                    job, 'repair', json.dumps(payload, ensure_ascii=False),
-                                    state='retry', plan=json.dumps(expanded_plan, ensure_ascii=False),
-                                    feedback=str(exc),
-                                )
-                        else:
-                            self.store.record(
-                                job, 'repair', json.dumps({'tasks': exc.tasks}),
-                                state='retry', feedback=str(exc),
-                            )
-                    else:
-                        self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
-                except ProofFailure as exc:
-                    self.store.record(job, 'failed', str(exc), state='failed', feedback=str(exc))
-                except KeyboardInterrupt:
-                    current = self.store.job(job)
-                    current_events = self.store.events(job)
-                    verify_ready = bool(
-                        current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events)
-                    )
-                    updated_profile = dict(profile)
-                    updated_profile['attempts'] = max(
-                        int(updated_profile.get('attempts', 2)),
-                        attempt + (2 if verify_ready else 1),
-                    )
-                    next_state = 'verify_resume' if verify_ready else 'retry'
-                    if not ignore_pause and pause.is_paused(
+                    info = pause.pause_info(
                         self.store,
                         data['project'],
                         repo=updated_profile.get('repo'),
                         job_id=job,
-                    ):
-                        info = pause.pause_info(
-                            self.store,
-                            data['project'],
-                            repo=updated_profile.get('repo'),
-                            job_id=job,
-                        )
-                        detail = str((info or {}).get('reason') or '').strip() or pause.paused_message(
-                            self.store,
-                            data['project'],
-                            repo=updated_profile.get('repo'),
-                            job_id=job,
-                        )
-                        self.store.record(
-                            job,
-                            'paused',
-                            detail,
-                            state=next_state,
-                            profile=json.dumps(updated_profile),
-                            feedback='' if verify_ready else 'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
-                        )
-                    else:
-                        self.store.record(
-                            job,
-                            'interrupted',
-                            'Exécution interrompue.',
-                            state=next_state,
-                            profile=json.dumps(updated_profile),
-                            feedback='' if verify_ready else 'Exécution interrompue par son opérateur.',
-                        )
-                    raise
-                except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    current = self.store.job(job)
-                    current_events = self.store.events(job)
-                    review_in_attempt = False
-                    if current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events):
-                        for ev in reversed(current_events):
-                            if ev['kind'] == 'review_started':
-                                review_in_attempt = True
-                                break
-                            if ev['kind'] == 'running':
-                                break
-                    next_state = 'verify_resume' if review_in_attempt else 'retry'
-                    self.store.record(job, 'retry', str(exc), state=next_state, feedback=str(exc))
-                finally:
-                    self.store.record(job, 'duration', str(attempt), elapsed=data['elapsed'] + time.monotonic() - started)
-                updated = self.store.job(job)
-                if updated['state'] not in ('retry', 'verify_resume'):
-                    verify_pull_requests(self.store, updated, lock_fd)
-                    return self.status(job)
+                    )
+                    detail = str((info or {}).get('reason') or '').strip() or pause.paused_message(
+                        self.store,
+                        data['project'],
+                        repo=updated_profile.get('repo'),
+                        job_id=job,
+                    )
+                    self.store.record(
+                        job,
+                        'paused',
+                        detail,
+                        state=next_state,
+                        profile=json.dumps(updated_profile),
+                        feedback='' if verify_ready else 'Exécution mise en pause. Examiner le candidat disponible à la reprise.',
+                    )
+                else:
+                    self.store.record(
+                        job,
+                        'interrupted',
+                        'Exécution interrompue.',
+                        state=next_state,
+                        profile=json.dumps(updated_profile),
+                        feedback='' if verify_ready else 'Exécution interrompue par son opérateur.',
+                    )
+                raise
+            except (FactoryError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                current = self.store.job(job)
+                current_events = self.store.events(job)
+                review_in_attempt = False
+                if current['candidate'] and current['plan'] and candidate_ready_for_verify(current_events):
+                    for ev in reversed(current_events):
+                        if ev['kind'] == 'review_started':
+                            review_in_attempt = True
+                            break
+                        if ev['kind'] == 'running':
+                            break
+                next_state = 'verify_resume' if review_in_attempt else 'retry'
+                self.store.record(job, 'retry', str(exc), state=next_state, feedback=str(exc))
+            finally:
+                self.store.record(job, 'duration', str(attempt), elapsed=data['elapsed'] + time.monotonic() - started)
+            updated = self.store.job(job)
+            if updated['state'] not in ('retry', 'verify_resume'):
+                verify_pull_requests(self.store, updated, lock_fd)
+                return self.status(job)
 
     def _resolve_sync_conflicts(self, job, bare, folder, lock_fd, deadline, candidate, latest_base, revisions):
         key = job['id']

@@ -264,6 +264,157 @@ class AutoMergeTests(unittest.TestCase):
         ui.send()
         self.assertTrue(auto_merge.is_all_enabled(self.store))
 
+    def test_auto_merge_defers_while_controller_locked_or_job_pr_head_stale(self):
+        auto_merge.enable_project(self.factory, 'alpha', dispatch=False, sync_kanban=False)
+
+        job_id = self.factory.submit('alpha', 'Revised PR', 'manual:race1')
+        self.store.record(job_id, 'verified', 'newhead2', state='verified', candidate='newhead2', feedback='')
+        pr_url = 'https://github.com/acme/alpha/pull/48'
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (job_id, f'factory/{job_id}', '0000000', 'dev', 'acme/alpha', 'oldhead1', 'opened', pr_url, ''),
+            )
+
+        # 1. Stale job_prs.head != job['candidate'] must stay in review, never promote to merge
+        proj = kanban.job_projection(self.store, self.store.job(job_id))
+        self.assertEqual('review', proj['status'])
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+        self.assertEqual('review', card['status'])
+
+        # Even if manually placed in merge while job_prs.head is stale, _sync_merge_ticket must defer
+        doc = kanban.read_board(self.board)
+        for ticket in doc['tickets']:
+            if ticket['job_id'] == job_id:
+                ticket['status'] = 'merge'
+        kanban.write_board(self.board, doc)
+
+        stale_open_prs = [{'number': 48, 'title': 'Revised PR', 'head': 'oldhead1', 'base': 'dev', 'draft': True}]
+        merges_launched = []
+        with patch('softwarefactory.pull_inbox.list_open', return_value=stale_open_prs):
+            res = kanban.sync_board(
+                self.factory,
+                launch=True,
+                launcher=lambda _: None,
+                merge_launcher=lambda repo, slug: merges_launched.append((repo, slug)),
+            )
+        self.assertEqual([], merges_launched)
+        self.assertEqual([], res['merged_queued'])
+        self.assertEqual([], merge_queue.entries(self.store, 'acme/alpha'))
+        deferred_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+        self.assertEqual('merge', deferred_card['status'])
+        self.assertEqual('Publication PR en cours…', deferred_card['progress'])
+        self.assertFalse(deferred_card.get('needs_attention'))
+        self.assertIsNone(deferred_card.get('error'))
+
+        # 2. Matching head while controller still holds store.claim(job_id) must still defer
+        with self.store.connection() as db:
+            db.execute("UPDATE job_prs SET head='newhead2' WHERE job=?", (job_id,))
+        doc = kanban.read_board(self.board)
+        for ticket in doc['tickets']:
+            if ticket['job_id'] == job_id:
+                ticket['status'] = 'review'
+        kanban.write_board(self.board, doc)
+
+        fresh_open_prs = [{'number': 48, 'title': 'Revised PR', 'head': 'newhead2', 'base': 'dev', 'draft': True}]
+        with self.store.claim(job_id):
+            self.assertEqual('review', kanban.job_projection(self.store, self.store.job(job_id))['status'])
+            with patch('softwarefactory.pull_inbox.list_open', return_value=fresh_open_prs):
+                res_locked = kanban.sync_board(
+                    self.factory,
+                    launch=True,
+                    launcher=lambda _: None,
+                    merge_launcher=lambda repo, slug: merges_launched.append((repo, slug)),
+                )
+            self.assertEqual([], merges_launched)
+            self.assertEqual([], res_locked['merged_queued'])
+            self.assertEqual([], merge_queue.entries(self.store, 'acme/alpha'))
+            locked_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+            self.assertEqual('review', locked_card['status'])
+
+            # Also verify _sync_merge_ticket defers when card is already in merge under active controller lock
+            doc = kanban.read_board(self.board)
+            for ticket in doc['tickets']:
+                if ticket['job_id'] == job_id:
+                    ticket['status'] = 'merge'
+            kanban.write_board(self.board, doc)
+            with patch('softwarefactory.pull_inbox.list_open', return_value=fresh_open_prs):
+                kanban.sync_board(
+                    self.factory,
+                    launch=True,
+                    launcher=lambda _: None,
+                    merge_launcher=lambda repo, slug: merges_launched.append((repo, slug)),
+                )
+            self.assertEqual([], merges_launched)
+            self.assertEqual([], merge_queue.entries(self.store, 'acme/alpha'))
+            locked_merge_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+            self.assertEqual('Publication PR en cours…', locked_merge_card['progress'])
+            self.assertFalse(locked_merge_card.get('needs_attention'))
+
+        # 3. Once unlocked with matching head, auto-merge promotes and enqueues the fresh head
+        doc = kanban.read_board(self.board)
+        for ticket in doc['tickets']:
+            if ticket['job_id'] == job_id:
+                ticket['status'] = 'review'
+        kanban.write_board(self.board, doc)
+
+        self.assertEqual('merge', kanban.job_projection(self.store, self.store.job(job_id))['status'])
+        with patch('softwarefactory.pull_inbox.list_open', return_value=fresh_open_prs):
+            res_ready = kanban.sync_board(
+                self.factory,
+                launch=True,
+                launcher=lambda _: None,
+                merge_launcher=lambda repo, slug: merges_launched.append((repo, slug)),
+            )
+        self.assertEqual([(str(self.repo_a), 'acme/alpha')], merges_launched)
+        self.assertEqual([48], [item['pr'] for item in res_ready['merged_queued']])
+        row, = merge_queue.entries(self.store, 'acme/alpha')
+        self.assertEqual('newhead2', row['head'])
+        ready_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+        self.assertEqual('merge', ready_card['status'])
+        self.assertEqual('Fusion en file · PR #48', ready_card['progress'])
+
+    def test_factory_run_notifies_kanban_after_releasing_claim_for_auto_merge(self):
+        auto_merge.enable_project(self.factory, 'alpha', dispatch=False, sync_kanban=False)
+
+        job_id = self.factory.submit('alpha', 'Post-unlock notify PR', 'manual:race2')
+        self.store.record(job_id, 'verified', 'newhead2', state='verified', candidate='newhead2', feedback='')
+        pr_url = 'https://github.com/acme/alpha/pull/49'
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (job_id, f'factory/{job_id}', '0000000', 'dev', 'acme/alpha', 'oldhead1', 'opened', pr_url, ''),
+            )
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        self.assertEqual(
+            'review',
+            next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)['status'],
+        )
+
+        status_while_locked = []
+
+        def fake_publish_pending(store, jid):
+            with store.connection() as db:
+                db.execute("UPDATE job_prs SET head='newhead2' WHERE job=?", (jid,))
+            store.record(jid, 'job_pr', '{"state": "opened", "head": "newhead2"}')
+            # Controller lock is still held here, so auto-merge must NOT have promoted yet
+            card_now = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == jid)
+            status_while_locked.append(card_now['status'])
+
+        with (
+            patch('softwarefactory.engine.publish_pending', side_effect=fake_publish_pending),
+            patch('softwarefactory.engine.verify_pull_requests'),
+        ):
+            self.factory.run(job_id)
+
+        self.assertEqual(['review'], status_while_locked)
+        self.assertFalse(kanban.controller_present(self.store.home, job_id))
+        final_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+        self.assertEqual('merge', final_card['status'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -12,7 +12,7 @@ from .github_evidence import api
 from .pr_verification import has_verifiable_plan, verify_one
 from .process import git
 from .time_budget import deadline_for
-from .storage import FactoryError
+from .storage import Busy, FactoryError
 
 
 def card(pr):
@@ -258,6 +258,11 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                     expected_base=expected_base,
                     allow_local_merge=(idx == len(delays)),
                 )
+        except Busy:
+            if idx >= len(delays):
+                raise
+            time.sleep(delays[idx])
+            continue
         except FactoryError as exc:
             if _is_merge_conflict_error(exc) or 'merge-tree' in str(exc).lower():
                 return 'conflict', current
@@ -869,13 +874,27 @@ def merge(store, repo, item, lock_fd):
             if not resolved_conflict:
                 if job['state'] not in ('verified', 'approved', 'pr_opened', 'merged'):
                     raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
-                if expected != item['head']:
+                candidate = job.get('candidate') if task is None else None
+                bare = None
+                candidate_conflict_ok = False
+                if candidate and candidate != item['head']:
                     bare = store.directory(job['id']) / 'objects.git'
-                    if _is_sf_conflict_resolution(bare, remote, item['number'], expected, item['head']):
-                        _sync_tracked_head(store, pr['html_url'], expected, item['head'])
+                    if _is_sf_conflict_resolution(bare, remote, item['number'], candidate, item['head']):
+                        candidate_conflict_ok = True
                         force_verify = True
                     else:
                         raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
+                if expected != item['head']:
+                    if candidate_conflict_ok and expected == candidate:
+                        _sync_tracked_head(store, pr['html_url'], expected, item['head'])
+                    else:
+                        if bare is None:
+                            bare = store.directory(job['id']) / 'objects.git'
+                        if _is_sf_conflict_resolution(bare, remote, item['number'], expected, item['head']):
+                            _sync_tracked_head(store, pr['html_url'], expected, item['head'])
+                            force_verify = True
+                        else:
+                            raise FactoryError('La demande SoftwareFactory attend sa validation pour cette version.')
             elif expected != item['head'] and job['state'] in ('verified', 'approved', 'pr_opened', 'merged'):
                 bare = store.directory(job['id']) / 'objects.git'
                 if _is_sf_conflict_resolution(bare, remote, item['number'], expected, item['head']):
