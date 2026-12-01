@@ -45,6 +45,124 @@ class SandboxEnvTest(unittest.TestCase):
                          normalize_command(['swift', 'test', '--disable-sandbox']))
         self.assertEqual(['python3', '-m', 'unittest'], normalize_command(['python3', '-m', 'unittest']))
 
+    def test_normalize_command_expands_node_test_directories_and_preserves_other_arguments(self):
+        tests_dir = self.repo / 'sandbox' / 'tests'
+        (tests_dir / 'nested').mkdir(parents=True)
+        (tests_dir / 'node_modules' / 'pkg').mkdir(parents=True)
+        (tests_dir / '.hidden').mkdir(parents=True)
+        (self.repo / 'sandbox' / 'empty').mkdir(parents=True)
+        (self.repo / 'sandbox' / 'spec').mkdir(parents=True)
+        outside = self.root / 'outside-tests'
+        outside.mkdir()
+
+        for rel in (
+            'sandbox/tests/b.test.mjs',
+            'sandbox/tests/a.spec.ts',
+            'sandbox/tests/nested/test-c.cjs',
+            'sandbox/tests/nested/test.js',
+            'sandbox/tests/nested/sub.test.mts',
+            'sandbox/tests/nested/sub.spec.cts',
+            'sandbox/tests/helper.mjs',
+            'sandbox/tests/.secret.test.mjs',
+            'sandbox/tests/node_modules/pkg/ignored.test.mjs',
+            'sandbox/tests/.hidden/ignored.test.mjs',
+            'sandbox/empty/helper.mjs',
+            'sandbox/spec/flagval.test.mjs',
+        ):
+            (self.repo / rel).write_text('// fixture\n')
+        (outside / 'external.test.mjs').write_text('// outside\n')
+
+        expected_files = [
+            'sandbox/tests/a.spec.ts',
+            'sandbox/tests/b.test.mjs',
+            'sandbox/tests/nested/sub.spec.cts',
+            'sandbox/tests/nested/sub.test.mts',
+            'sandbox/tests/nested/test-c.cjs',
+            'sandbox/tests/nested/test.js',
+        ]
+
+        # Without checkout, command is left untouched for backward compatibility.
+        self.assertEqual(['node', '--test', 'sandbox/tests'], normalize_command(['node', '--test', 'sandbox/tests']))
+
+        # Bare directory is expanded into sorted relative POSIX paths of matching test files.
+        self.assertEqual(
+            ['node', '--test', *expected_files],
+            normalize_command(['node', '--test', 'sandbox/tests'], checkout=self.repo),
+        )
+        self.assertEqual(
+            ['env', 'NODE_ENV=test', '/usr/local/bin/node', '--test', '--', *expected_files],
+            normalize_command(
+                ['env', 'NODE_ENV=test', '/usr/local/bin/node', '--test', '--', 'sandbox/tests'],
+                checkout=self.repo,
+            ),
+        )
+
+        # Explicit files, globs, empty directories, missing paths, and paths outside checkout stay untouched.
+        for cmd in (
+            ['node', '--test', 'sandbox/tests/b.test.mjs'],
+            ['node', '--test', 'sandbox/tests/*.test.mjs'],
+            ['node', '--test', 'sandbox/empty'],
+            ['node', '--test', 'sandbox/missing'],
+            ['node', '--test', '../outside-tests'],
+            ['node', 'sandbox/tests'],
+            ['node', 'script.mjs', '--test', 'sandbox/tests'],
+            ['node', '--', '--test', 'sandbox/tests'],
+        ):
+            self.assertEqual(cmd, normalize_command(cmd, checkout=self.repo))
+
+        # Option flags and values of value-taking flags are never expanded, even if they name a test directory.
+        flagged = [
+            'node',
+            '--test',
+            '--test-name-pattern', 'sandbox/spec',
+            '--test-reporter', 'sandbox/spec',
+            '--test-reporter-destination', 'sandbox/spec',
+            '--test-shard', '1/2',
+            '--test-timeout', '5000',
+            '--test-concurrency', '2',
+            '-r', 'sandbox/spec',
+            '--require', 'sandbox/spec',
+            '--import', 'sandbox/spec',
+            '--loader', 'sandbox/spec',
+            '--conditions', 'sandbox/spec',
+            '-C', 'sandbox/spec',
+            '--env-file', 'sandbox/spec',
+            '--test-reporter=spec',
+            'sandbox/tests',
+        ]
+        self.assertEqual(
+            [*flagged[:-1], *expected_files],
+            normalize_command(flagged, checkout=self.repo),
+        )
+
+    def test_sandbox_check_normalizes_node_test_directory_with_checkout(self):
+        tests_dir = self.repo / 'sandbox' / 'tests'
+        tests_dir.mkdir(parents=True)
+        (tests_dir / 'mistral.test.mjs').write_text("import test from 'node:test';\ntest('mistral', () => {});\n")
+        (tests_dir / 'voix-mistral.test.mjs').write_text("import test from 'node:test';\ntest('voix', () => {});\n")
+
+        captured = []
+        log = self.root / 'node-dir-dispatch.log'
+        with (self.root / 'lock').open('a') as lock:
+            with (
+                patch('softwarefactory.checks.execute', side_effect=lambda cmd, *a, **kw: captured.append(list(cmd))),
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'),
+            ):
+                sandbox_check(self.repo, ['node', '--test', 'sandbox/tests'], log, None, lock.fileno())
+        self.assertEqual(
+            ['--', 'node', '--test', 'sandbox/tests/mistral.test.mjs', 'sandbox/tests/voix-mistral.test.mjs'],
+            captured[0][3:],
+        )
+
+        if shutil.which('node'):
+            run_log = self.root / 'node-dir-real.log'
+            normalized = normalize_command(['node', '--test', 'sandbox/tests'], checkout=self.repo)
+            with (self.root / 'lock').open('a') as lock:
+                execute(normalized, self.repo, run_log, None, lock.fileno())
+            output = run_log.read_text()
+            self.assertIn('pass 2', output)
+            self.assertIn('fail 0', output)
+
     def test_base_env_preserves_go_module_cache_vars(self):
         with patch.dict(
             os.environ,

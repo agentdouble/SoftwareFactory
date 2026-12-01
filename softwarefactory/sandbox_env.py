@@ -20,6 +20,40 @@ NODE_TOOLS = frozenset({
 _SHELL_EXECUTABLES = frozenset({'sh', 'bash', 'zsh', 'dash'})
 _INSTALL_SUBCOMMANDS = frozenset({'ci', 'install', 'i'})
 _PM_VALUE_FLAGS = frozenset({'--prefix', '--dir', '--cwd', '-C', '--config', '--loglevel', '--registry'})
+_NODE_TEST_VALUE_FLAGS = frozenset({
+    '--test-name-pattern',
+    '--test-skip-pattern',
+    '--test-reporter',
+    '--test-reporter-destination',
+    '--test-shard',
+    '--test-timeout',
+    '--test-concurrency',
+    '--test-rerun-failures',
+    '--test-coverage-include',
+    '--test-coverage-exclude',
+    '--test-coverage-branches',
+    '--test-coverage-functions',
+    '--test-coverage-lines',
+    '--test-global-setup',
+    '-r',
+    '--require',
+    '--import',
+    '--loader',
+    '--experimental-loader',
+    '--conditions',
+    '-C',
+    '--env-file',
+    '--env-file-if-exists',
+    '--input-type',
+    '--watch-path',
+    '-e',
+    '--eval',
+    '-p',
+    '--print',
+})
+_NODE_TEST_FILE_RE = re.compile(
+    r'^(?:[^.].*\.(?:test|spec)|test-.*|test)\.(?:js|mjs|cjs|ts|mts|cts)$'
+)
 _NODE_TOOL_RE = re.compile(
     r'(?:^|[\s/;&|(`"\'])(?:npm|npx|pnpm|yarn|bun|node|vitest|jest|vite|tsc|make)(?=$|[\s;&|)`"\'])'
 )
@@ -372,7 +406,120 @@ def ensure_node_modules(checkout, *, repo=None, command=None, deadline=None, loc
     return hydrated
 
 
-def normalize_command(command):
+def _node_exec_index(args):
+    idx = 0
+    while idx < len(args) and Path(args[idx]).name.lower() == 'env':
+        idx += 1
+        while idx < len(args):
+            token = args[idx]
+            if token == '--':
+                idx += 1
+                break
+            if token in ('-u', '-S'):
+                idx += 2
+                continue
+            if token == '-C':
+                return None
+            if token.startswith('-') or '=' in token:
+                idx += 1
+                continue
+            break
+    if idx < len(args) and Path(args[idx]).name.lower() == 'node':
+        return idx
+    return None
+
+
+def _has_node_test_flag(args, start):
+    idx = start
+    while idx < len(args):
+        token = args[idx]
+        if token == '--':
+            return False
+        if token == '--test':
+            return True
+        if token in _NODE_TEST_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith('-'):
+            idx += 1
+            continue
+        return False
+    return False
+
+
+def _discover_node_test_files(root, directory):
+    discovered = []
+    for current, dirnames, filenames in os.walk(directory):
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name != 'node_modules' and not name.startswith('.')
+        )
+        current_path = Path(current)
+        for filename in sorted(filenames):
+            if filename.startswith('.') or not _NODE_TEST_FILE_RE.match(filename):
+                continue
+            file_path = current_path / filename
+            try:
+                if not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            discovered.append(rel)
+    return sorted(discovered)
+
+
+def _expand_node_test_directories(args, checkout):
+    node_idx = _node_exec_index(args)
+    if node_idx is None or not _has_node_test_flag(args, node_idx + 1):
+        return args
+    try:
+        root = Path(checkout).resolve()
+        if not root.is_dir():
+            return args
+    except OSError:
+        return args
+
+    expanded = list(args[:node_idx + 1])
+    idx = node_idx + 1
+    after_double_dash = False
+    while idx < len(args):
+        token = args[idx]
+        if not after_double_dash:
+            if token == '--':
+                after_double_dash = True
+                expanded.append(token)
+                idx += 1
+                continue
+            if token in _NODE_TEST_VALUE_FLAGS:
+                expanded.append(token)
+                if idx + 1 < len(args):
+                    expanded.append(args[idx + 1])
+                idx += 2
+                continue
+            if token.startswith('-'):
+                expanded.append(token)
+                idx += 1
+                continue
+        replaced = False
+        if token:
+            try:
+                token_path = Path(token)
+                candidate = token_path.resolve() if token_path.is_absolute() else (root / token_path).resolve()
+                if candidate.is_relative_to(root) and candidate.is_dir():
+                    matches = _discover_node_test_files(root, candidate)
+                    if matches:
+                        expanded.extend(matches)
+                        replaced = True
+            except OSError:
+                replaced = False
+        if not replaced:
+            expanded.append(token)
+        idx += 1
+    return expanded
+
+
+def normalize_command(command, *, checkout=None):
     args = list(command)
     if (
         len(args) >= 2
@@ -381,6 +528,9 @@ def normalize_command(command):
         and '--disable-sandbox' not in args
     ):
         args.insert(2, '--disable-sandbox')
+        return args
+    if checkout is not None:
+        return _expand_node_test_directories(args, checkout)
     return args
 
 

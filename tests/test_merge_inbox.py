@@ -463,3 +463,70 @@ class MergeInboxTest(unittest.TestCase):
             'La demande SoftwareFactory attend sa validation pour cette version.',
             row['detail'],
         )
+
+    def test_agent_review_prompt_includes_already_checked_and_argv_guidance(self):
+        self.factory.register('shop', self.repo)
+        pr = copy.deepcopy(self.pulls[1])
+        pr['base']['sha'] = self.base
+        item = dict(number=1, slug=self.slug, project='shop', provider='claude', effort='medium', model='')
+        already_checked = (
+            ['node', '--test', 'sandbox/tests/mistral.test.mjs', 'sandbox/tests/voix-mistral.test.mjs'],
+            ['node', '--test', 'sandbox/tests/media-client.test.mjs'],
+        )
+
+        prompts = []
+
+        class RecordingReviewer:
+            def __init__(self, checks):
+                self.checks = checks
+
+            def invoke(self, role, prompt, tree, out, deadline, fd, model):
+                prompts.append(prompt)
+                return dict(approve=True, reason='Revue OK', checks=self.checks, findings=[])
+
+        lock_path = self.repo.parent / 'agent-review.lock'
+        with lock_path.open('a') as lock:
+            with (
+                patch('softwarefactory.pull_inbox.providers.adapter', return_value=RecordingReviewer([])),
+                patch('softwarefactory.pull_inbox.sandbox_check') as run_sandbox_check,
+            ):
+                reason = pull_inbox.agent_review(
+                    self.store,
+                    self.repo,
+                    str(self.repo),
+                    item,
+                    pr,
+                    lock.fileno(),
+                    base_sha=self.base,
+                    already_checked=already_checked,
+                )
+        self.assertEqual('Revue OK', reason)
+        run_sandbox_check.assert_not_called()
+        prompt_with_checked = prompts[-1]
+        self.assertIn('Checks already executed and passed on this merge commit', prompt_with_checked)
+        self.assertIn(json.dumps(already_checked[0]), prompt_with_checked)
+        self.assertIn(json.dumps(already_checked[1]), prompt_with_checked)
+        self.assertIn('executed directly as argv without a shell', prompt_with_checked)
+        self.assertIn('node --test', prompt_with_checked)
+
+        with lock_path.open('a') as lock:
+            with (
+                patch('softwarefactory.pull_inbox.providers.adapter', return_value=RecordingReviewer([['true']])),
+                patch('softwarefactory.pull_inbox.sandbox_check') as run_sandbox_check,
+            ):
+                reason = pull_inbox.agent_review(
+                    self.store,
+                    self.repo,
+                    str(self.repo),
+                    item,
+                    pr,
+                    lock.fileno(),
+                    base_sha=self.base,
+                )
+        self.assertEqual('Revue OK', reason)
+        self.assertEqual(1, run_sandbox_check.call_count)
+        self.assertEqual(['true'], run_sandbox_check.call_args.args[1])
+        prompt_without_checked = prompts[-1]
+        self.assertNotIn('Checks already executed and passed on this merge commit', prompt_without_checked)
+        self.assertIn('executed directly as argv without a shell', prompt_without_checked)
+        self.assertIn('node --test', prompt_without_checked)

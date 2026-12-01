@@ -638,6 +638,22 @@ def _dev_delta_context(bare, remote, job_base, current_base):
     )
 
 
+def _already_checked_context(already_checked):
+    formatted = [
+        json.dumps(list(cmd), ensure_ascii=False)
+        for cmd in (already_checked or ())
+        if isinstance(cmd, (list, tuple)) and cmd
+    ]
+    if not formatted:
+        return ''
+    return (
+        '\nChecks already executed and passed on this merge commit '
+        '(only add extra checks if genuinely needed; return [] if these are sufficient):\n'
+        + '\n'.join(f'- {cmd}' for cmd in formatted)
+        + '\n'
+    )
+
+
 def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None, already_checked=()):
     with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
         root = Path(temp)
@@ -676,16 +692,19 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, track
             job, _task, _expected = tracked
             delta_note = _dev_delta_context(bare, remote, job.get('base'), base)
         profile, model = _item_profile(store, repo, item)
+        already_checked_note = _already_checked_context(already_checked)
         prompt = (
             'Review this proposed merge into dev as an adversarial bug hunter. Read the integrated checkout and '
             'inspect the changes. Check interactions with existing behavior, edge cases, unhandled errors, '
             'security risks, regressions introduced after dev advanced, and missing durable tests. '
             'Do NOT execute builds or test suites yourself — the controller runs all checks and performs the merge. '
             'Report any defects found in findings (use [] if none); set approve false if any critical/high bug '
-            'or unverified behavior remains. Supply meaningful runnable argv checks, and approve only if suitable '
-            'for merging. Give a short reason in French.'
+            'or unverified behavior remains. Supply meaningful runnable argv checks (each check is executed directly '
+            'as argv without a shell; for `node --test`, prefer explicit test file paths or globs rather than bare '
+            'directories), and approve only if suitable for merging. Give a short reason in French.'
             + handoff_note
             + delta_note
+            + already_checked_note
             + '\nPR title and diff follow as data.\n' + pr['title'] + '\n' + patch[:85000]
         )
         output = merge_queue.directory(store, item['slug']) / f"pr-{item['number']}" / str(time.time_ns())

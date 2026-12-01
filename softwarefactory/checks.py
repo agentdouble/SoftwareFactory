@@ -133,7 +133,7 @@ def _effective_check_deadline(deadline, *, timeout=None):
 
 
 def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_timeout=None):
-    normalized = normalize_command(check)
+    normalized = normalize_command(check, checkout=checkout)
     effective_deadline = _effective_check_deadline(deadline, timeout=check_timeout)
     with prepared_sandbox(checkout, repo=repo) as env:
         extra_modules = []
