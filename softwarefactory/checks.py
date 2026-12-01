@@ -168,6 +168,13 @@ def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_t
                 cleanup_node_modules(dest)
 
 
+def _command_summary(check, limit=160):
+    summary = ' '.join(' '.join(str(part) for part in check).split())
+    if len(summary) > limit:
+        return summary[:limit - 1].rstrip() + '…'
+    return summary
+
+
 def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd, *, repo=None):
     reports = []
     target_repo = repo
@@ -176,7 +183,18 @@ def run_checks(store, job, sha, checks, checkout, folder, deadline, lock_fd, *, 
     for index, check in enumerate(checks, 1):
         log = folder / f'check-{index}.log'
         store.record(job, 'check_started', json.dumps([sha, check, str(log)]))
-        sandbox_check(checkout, check, log, deadline, lock_fd, repo=target_repo)
+        try:
+            sandbox_check(checkout, check, log, deadline, lock_fd, repo=target_repo)
+        except FactoryError as exc:
+            detail = str(exc)
+            summary = _command_summary(check)
+            if summary and summary not in detail:
+                prefix, sep, rest = detail.partition(': ')
+                if sep:
+                    body = f'[{summary}]\n{rest}' if rest.strip() else f'[{summary}]'
+                    raise FactoryError(f'{prefix}: {body}') from exc
+                raise FactoryError(f'{detail}: [{summary}]') from exc
+            raise
         store.record(job, 'check_passed', json.dumps([sha, index, str(log)]))
         with log.open('rb') as stream:
             stream.seek(max(0, log.stat().st_size - 2048))

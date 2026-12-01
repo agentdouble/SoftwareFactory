@@ -1,9 +1,29 @@
 import os
+from pathlib import Path
+import re
 import signal
 import subprocess
 import time
 
 from .storage import FactoryError
+
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_FAILURE_MARKER = re.compile(
+    r'(?:'
+    r'^\s*--- FAIL:'
+    r'|^\s*panic:'
+    r'|^\s*FAIL\t'
+    r'|^\s*FAILED '
+    r'|^\s*ERROR '
+    r'|Traceback \(most recent call last\):'
+    r'|\bAssertionError\b'
+    r'|Test Case .* failed'
+    r'|error\[E'
+    r'|^\s*[×✕] '
+    r')'
+)
+_CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b)')
+_FAILURE_CONTEXT_LINES = 10
 
 
 def git(cwd, *args, env=None, input_text=None):
@@ -21,6 +41,116 @@ def _log_tail(logfile, limit=1200):
             return log.read().decode(errors='replace').strip()
     except OSError:
         return ''
+
+
+def _leading_indent(line):
+    return len(line) - len(line.lstrip(' \t'))
+
+
+def _failure_excerpt(logfile, tail_limit=1200, max_excerpt=2400, max_scan=524288):
+    path = Path(logfile)
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return ''
+        scan_limit = max(max_scan, tail_limit)
+        with path.open('rb') as log:
+            log.seek(max(0, size - scan_limit))
+            raw = log.read()
+    except OSError:
+        return ''
+
+    tail_raw = raw[-tail_limit:] if tail_limit > 0 else b''
+    tail = tail_raw.decode(errors='replace').strip()
+    if size <= tail_limit or max_excerpt <= 0:
+        return tail
+
+    text = raw.decode(errors='replace')
+    tail_decoded = tail_raw.decode(errors='replace')
+    tail_char_start = max(0, len(text) - len(tail_decoded))
+
+    raw_lines = text.splitlines(keepends=True)
+    lines = []
+    line_starts = []
+    offset = 0
+    for raw_line in raw_lines:
+        line_starts.append(offset)
+        lines.append(raw_line.rstrip('\r\n'))
+        offset += len(raw_line)
+
+    ranges = []
+    index = 0
+    total_lines = len(lines)
+    while index < total_lines and line_starts[index] < tail_char_start:
+        start_clean = _ANSI_ESCAPE.sub('', lines[index])
+        if not _FAILURE_MARKER.search(start_clean):
+            index += 1
+            continue
+        start = index
+        start_indent = _leading_indent(start_clean)
+        in_traceback = 'Traceback (most recent call last):' in start_clean
+        end = min(total_lines, start + 1 + _FAILURE_CONTEXT_LINES)
+        cursor = start + 1
+        while cursor < end:
+            clean = _ANSI_ESCAPE.sub('', lines[cursor])
+            if _CONTEXT_STOP.search(clean):
+                end = cursor
+                break
+            if _FAILURE_MARKER.search(clean):
+                if line_starts[cursor] < tail_char_start and (
+                    _leading_indent(clean) > start_indent
+                    or (in_traceback and 'AssertionError' in clean)
+                ):
+                    end = min(total_lines, cursor + 1 + _FAILURE_CONTEXT_LINES)
+                else:
+                    end = cursor
+                    break
+            cursor += 1
+        ranges.append((start, end))
+        index = end
+
+    if not ranges:
+        return tail
+
+    sep = '\n...\n'
+    max_total = max_excerpt + tail_limit
+    if tail:
+        excerpt_budget = min(max_excerpt, max(0, max_total - len(tail) - len(sep)))
+    else:
+        excerpt_budget = max_excerpt
+    if excerpt_budget <= 0:
+        return tail
+
+    chunks = []
+    seen = set()
+    used = 0
+    prev_end = None
+    for start, end in ranges:
+        block = '\n'.join(lines[start:end]).strip('\r\n')
+        key = block.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        joiner = '' if not chunks else ('\n' if prev_end == start else sep)
+        needed = len(joiner) + len(block)
+        if used + needed <= excerpt_budget:
+            chunks.append(joiner + block)
+            used += needed
+            prev_end = end
+            continue
+        remaining = excerpt_budget - used - len(joiner)
+        if remaining > 20 or not chunks:
+            clipped = (block[:remaining - 1].rstrip() + '…') if remaining > 1 else block[:max(0, remaining)]
+            if clipped:
+                chunks.append(joiner + clipped)
+        break
+
+    excerpt = ''.join(chunks).strip()
+    if not excerpt:
+        return tail
+    if not tail:
+        return excerpt
+    return f'{excerpt}{sep}{tail}'
 
 
 def _kill_process_group(pid):
@@ -54,5 +184,5 @@ def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, 
         finally:
             _kill_process_group(process.pid)
     if process.returncode:
-        tail = _log_tail(logfile, limit=1200)
-        raise FactoryError(f'{command[0]} a quitté avec le code {process.returncode}: {tail}')
+        excerpt = _failure_excerpt(logfile, tail_limit=1200)
+        raise FactoryError(f'{command[0]} a quitté avec le code {process.returncode}: {excerpt}')

@@ -16,7 +16,7 @@ from softwarefactory.checks import (
     run_checks,
     sandbox_check,
 )
-from softwarefactory.process import execute, git
+from softwarefactory.process import _failure_excerpt, _log_tail, execute, git
 from softwarefactory.storage import FactoryError
 from softwarefactory.sandbox_env import (
     base_env,
@@ -760,6 +760,144 @@ class SandboxEnvTest(unittest.TestCase):
         self.assertFalse(check_observations[0]['has_node_modules'])
         self.assertFalse(check_observations[0]['has_stale'])
         self.assertFalse((checkout / 'frontend' / 'node_modules').exists())
+
+    def test_execute_surfaces_failure_excerpt_before_trailing_noise_and_preserves_short_logs(self):
+        log = self.root / 'go-fail.log'
+        script = (
+            'import sys\n'
+            'print("=== RUN   TestSendMessageRollbackFailureSurfacedIn502")\n'
+            'print("--- FAIL: TestSendMessageRollbackFailureSurfacedIn502 (0.00s)")\n'
+            'print("    capacity_test.go:2030: expected 502 error to surface rollback error")\n'
+            'print("--- PASS: TestBrandPrepareExport (0.00s)", flush=True)\n'
+            'for i in range(60):\n'
+            '    print(f"2026/12/01 19:19:15 [relay conv-{i}] Pi SSE disconnected, reconnecting...", file=sys.stderr, flush=True)\n'
+            'print("FAIL")\n'
+            'print("FAIL\\tformable/backend/internal/api\\t20.104s")\n'
+            'print("FAIL", flush=True)\n'
+            'sys.exit(1)\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            with self.assertRaises(FactoryError) as ctx:
+                execute([sys.executable, '-c', script], self.repo, log, None, lock.fileno())
+
+        self.assertNotIn('--- FAIL:', _log_tail(log, limit=1200))
+        message = str(ctx.exception)
+        prefix = f'{sys.executable} a quitté avec le code 1: '
+        self.assertTrue(message.startswith(prefix), message)
+        body = message[len(prefix):]
+        self.assertIn('--- FAIL: TestSendMessageRollbackFailureSurfacedIn502 (0.00s)', body)
+        self.assertIn('capacity_test.go:2030: expected 502 error to surface rollback error', body)
+        self.assertIn('FAIL\tformable/backend/internal/api\t20.104s', body)
+        self.assertNotIn('--- PASS: TestBrandPrepareExport', body)
+        self.assertLessEqual(len(body), 3600)
+
+        short_log = self.root / 'short-fail.log'
+        with (self.root / 'lock').open('a') as lock:
+            with self.assertRaises(FactoryError) as short_ctx:
+                execute(
+                    [sys.executable, '-c', 'import sys; print("short failure output"); sys.exit(2)'],
+                    self.repo,
+                    short_log,
+                    None,
+                    lock.fileno(),
+                )
+        self.assertEqual(f'{sys.executable} a quitté avec le code 2: short failure output', str(short_ctx.exception))
+
+        tail_only_log = self.root / 'tail-only.log'
+        tail_only_log.write_text(
+            ''.join(f'--- PASS: TestNoise{i:03d} (0.00s)\n' for i in range(80))
+            + '--- FAIL: TestLate (0.00s)\n    late_test.go:12: boom\nFAIL\texample/pkg\t0.1s\n',
+            encoding='utf-8',
+        )
+        self.assertEqual(_log_tail(tail_only_log, limit=1200), _failure_excerpt(tail_only_log, tail_limit=1200))
+
+    def test_failure_excerpt_deduplicates_bounds_and_matches_multi_language_markers(self):
+        dedup_log = self.root / 'dedup.log'
+        repeated = 'ERROR timeout contacting backend\n    retrying in 10ms\n' * 30
+        trailing_noise = ''.join(f'INFO noise line {i:03d} padding text here\n' for i in range(60))
+        dedup_log.write_text(
+            repeated
+            + '--- FAIL: TestReal (0.00s)\n    real_test.go:42: got 500, want 200\n'
+            + '--- PASS: TestAfter (0.00s)\n'
+            + trailing_noise
+            + 'FAIL\texample/pkg\t1.0s\n',
+            encoding='utf-8',
+        )
+        excerpt = _failure_excerpt(dedup_log, tail_limit=1200, max_excerpt=2400)
+        self.assertEqual(1, excerpt.count('ERROR timeout contacting backend'))
+        self.assertIn('--- FAIL: TestReal (0.00s)', excerpt)
+        self.assertIn('real_test.go:42: got 500, want 200', excerpt)
+        self.assertIn('FAIL\texample/pkg\t1.0s', excerpt)
+        self.assertLessEqual(len(excerpt), 3600)
+
+        multi_log = self.root / 'multi.log'
+        multi_log.write_text(
+            'Traceback (most recent call last):\n'
+            '  File "app.py", line 14, in run\n'
+            '    assert False\n'
+            'AssertionError: bad state\n'
+            '=== RUN   TestNext\n'
+            "Test Case '-[AuthTests testLogin]' failed (0.012 seconds).\n"
+            '=== CONT  TestCont\n'
+            'error[E0308]: mismatched types\n'
+            '  --> src/lib.rs:9:5\n'
+            '--- PASS: TestRustOk\n'
+            '  × should render modal 12ms\n'
+            '    AssertionError: expected visible\n'
+            '--- PASS: TestDone\n'
+            + trailing_noise,
+            encoding='utf-8',
+        )
+        multi_excerpt = _failure_excerpt(multi_log, tail_limit=600, max_excerpt=1200)
+        self.assertIn('Traceback (most recent call last):', multi_excerpt)
+        self.assertIn('AssertionError: bad state', multi_excerpt)
+        self.assertIn("Test Case '-[AuthTests testLogin]' failed", multi_excerpt)
+        self.assertIn('error[E0308]: mismatched types', multi_excerpt)
+        self.assertIn('× should render modal 12ms', multi_excerpt)
+        self.assertLessEqual(len(multi_excerpt), 1800)
+
+    def test_run_checks_preserves_failure_excerpt_and_includes_command_summary(self):
+        (self.repo / 'README.md').write_text('ok\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+        sha = git(self.repo, 'rev-parse', 'HEAD')
+
+        script = (
+            'import sys\n'
+            'print("--- FAIL: TestX (0.00s)")\n'
+            'print("    sample_test.go:88: expected 200, got 500")\n'
+            'print("--- PASS: TestOther (0.00s)")\n'
+            'for i in range(60):\n'
+            '    print(f"--- PASS: TestNoise{i:03d} (0.00s) extra log padding for tail truncation")\n'
+            'print("FAIL\\texample/pkg\\t0.5s")\n'
+            'sys.exit(1)\n'
+        )
+        check_cmd = [sys.executable, '-c', script]
+
+        class DummyStore:
+            def __init__(self):
+                self.events = []
+
+            def record(self, job, kind, detail):
+                self.events.append((job, kind, detail))
+
+        def direct_sandbox(checkout, check, log, deadline, lock_fd, *, repo=None, check_timeout=None):
+            execute(list(check), checkout, log, deadline, lock_fd)
+
+        folder = self.root / 'attempt-check'
+        folder.mkdir()
+        store = DummyStore()
+        with (self.root / 'lock').open('a') as lock:
+            with patch('softwarefactory.checks.sandbox_check', side_effect=direct_sandbox):
+                with self.assertRaises(FactoryError) as ctx:
+                    run_checks(store, 'job-1', sha, [check_cmd], self.repo, folder, None, lock.fileno(), repo=str(self.repo))
+
+        message = str(ctx.exception)
+        self.assertTrue(message.startswith(f'{sys.executable} a quitté avec le code 1: '), message)
+        self.assertIn('[', message)
+        self.assertIn('--- FAIL: TestX (0.00s)', message)
+        self.assertIn('sample_test.go:88: expected 200, got 500', message)
+        self.assertIn('FAIL\texample/pkg\t0.5s', message)
 
 
 if __name__ == '__main__':
