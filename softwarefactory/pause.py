@@ -17,7 +17,7 @@ from .storage import Busy, FactoryError, candidate_ready_for_verify
 KEY_PAUSE_ALL = 'pause_all'
 KEY_PAUSE_PROJECTS = 'pause_projects'
 KEY_PAUSE_JOBS = 'pause_jobs'
-BACKGROUND_ACTIONS = frozenset({'run', 'merge', 'ideas', 'qa', 'unblock'})
+BACKGROUND_ACTIONS = frozenset({'run', 'merge', 'ideas', 'refine_idea', 'qa', 'unblock'})
 _PR_URL_RE = re.compile(r'/pull/(\d+)(?:/|$|\?|#)')
 
 

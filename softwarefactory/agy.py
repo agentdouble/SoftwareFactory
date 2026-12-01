@@ -95,6 +95,7 @@ READONLY_EXEC_DENIED_ROLES = frozenset({
     'reviewer',
     'merge-reviewer',
     'ideator',
+    'idea-refiner',
     'diagnostician',
     'revision-router',
     'screenshot-locator',

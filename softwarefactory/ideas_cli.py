@@ -25,6 +25,11 @@ def commands(subparsers):
     ls = sub.add_parser('list', help='lister l’historique des générations d’idées')
     ls.add_argument('project', nargs='?')
 
+    refine = sub.add_parser('refine', help='ajuster une carte Idées agent selon la dernière réponse utilisateur')
+    refine.add_argument('ticket_id', help='identifiant de la carte Kanban')
+    refine.add_argument('--force', action='store_true', help='forcer même si le projet ou la carte est en pause')
+    refine.add_argument('--kanban-file', help='chemin du fichier kanban.json cible')
+
 
 def dispatch(factory, args):
     cmd = args.ideas_command
@@ -48,4 +53,11 @@ def dispatch(factory, args):
         )
     if cmd == 'list':
         return {'runs': ideas.list_runs(factory.store, project=args.project)}
+    if cmd == 'refine':
+        return ideas.refine_ticket(
+            factory,
+            args.ticket_id,
+            kanban_file=args.kanban_file,
+            force=args.force,
+        )
     raise FactoryError(f'sous-commande ideas inconnue : {cmd}')

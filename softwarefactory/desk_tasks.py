@@ -160,6 +160,19 @@ def main(home, action, *args):
             pass
         except KeyboardInterrupt:
             pass
+    elif action == 'refine_idea':
+        from . import ideas, kanban
+        from .storage import Busy
+
+        try:
+            ideas.refine_ticket(factory, args[0])
+        except (Busy, FactoryError):
+            pass
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            if not interrupted:
+                kanban.dispatch_next(factory)
     elif action == 'qa':
         from . import qa
 

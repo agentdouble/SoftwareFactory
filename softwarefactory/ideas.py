@@ -1,3 +1,4 @@
+import copy
 import fcntl
 import hashlib
 import json
@@ -21,6 +22,8 @@ MAX_MAX_IDEAS = 20
 AUTO_COOLDOWN_SECONDS = 300
 SAME_SHA_COOLDOWN_SECONDS = 1800
 DOC_CANDIDATES = ('SPEC.md', 'PRD.md', 'ROADMAP.md', 'README.md')
+KEY_REFINE_ERRORS = 'idea_refine_errors'
+REFINING_PROGRESS = 'Idéateur · ajuste l’idée…'
 
 
 def _utc_now():
@@ -203,12 +206,12 @@ def _read_docs(checkout):
     return docs
 
 
-def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_fd, *, project=''):
-    config = providers.for_role(profile, 'ideator')
-    agent = factory.agent if factory.agent is not None else providers.adapter(profile, 'ideator')
+def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_fd, *, project='', role='ideator'):
+    config = providers.for_role(profile, role)
+    agent = factory.agent if factory.agent is not None else providers.adapter(profile, role)
     status = 'done'
     try:
-        return agent.invoke('ideator', prompt, checkout, output, deadline, lock_fd, config['model'])
+        return agent.invoke(role, prompt, checkout, output, deadline, lock_fd, config['model'])
     except Exception:
         status = 'error'
         raise
@@ -218,7 +221,7 @@ def _invoke_ideator(factory, profile, prompt, checkout, output, deadline, lock_f
             Path(output) / 'agent.log',
             scope='ideas',
             project=project,
-            role='ideator',
+            role=role,
             provider=config['provider'],
             model=config['model'] or '',
             effort=config['effort'],
@@ -462,4 +465,354 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
         }
         (run_dir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
         _record_run(store, run_id, project, profile, sha, 'ok', len(created), summary)
+        return report
+
+
+def _ticket_lock_path(store, ticket_id):
+    key = hashlib.sha256(str(ticket_id).strip().lower().encode()).hexdigest()[:16]
+    folder = store.home / 'ideas'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f'refine-{key}.lock'
+
+
+def is_refining(store, ticket_id):
+    if not str(ticket_id or '').strip():
+        return False
+    return lock_held(_ticket_lock_path(store, ticket_id))
+
+
+def _structured_replies(ticket):
+    raw = ticket.get('replies')
+    entries = []
+    if not isinstance(raw, list):
+        return entries
+    for entry in raw:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if text:
+                entries.append({'id': '', 'author': 'user', 'text': text, 'created_at': ''})
+        elif isinstance(entry, dict):
+            text = str(entry.get('text') or '').strip()
+            if not text:
+                continue
+            entries.append({
+                'id': str(entry.get('id') or '').strip(),
+                'author': str(entry.get('author') or 'user').strip().lower() or 'user',
+                'text': text,
+                'created_at': str(entry.get('created_at') or '').strip(),
+            })
+    return entries
+
+
+def _reply_key(entry, index):
+    if entry.get('id'):
+        return f"id:{entry['id'].lower()}"
+    digest = hashlib.sha256(entry['text'].encode('utf-8')).hexdigest()[:16]
+    return f'idx:{index}:{digest}'
+
+
+def _pending_user_reply(ticket):
+    entries = _structured_replies(ticket)
+    if not entries:
+        return None, None
+    last = entries[-1]
+    if last['author'] == 'agent':
+        return None, None
+    return _reply_key(last, len(entries) - 1), last
+
+
+def _load_refine_errors(store):
+    with store.connection() as db:
+        row = db.execute('SELECT value FROM settings WHERE key=?', (KEY_REFINE_ERRORS,)).fetchone()
+    if not row or not row['value']:
+        return {}
+    try:
+        parsed = json.loads(row['value'])
+    except ValueError:
+        return {}
+    return {str(k).lower(): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+
+
+def _save_refine_errors(store, mapping):
+    with store.connection() as db:
+        if not mapping:
+            db.execute('DELETE FROM settings WHERE key=?', (KEY_REFINE_ERRORS,))
+        else:
+            db.execute(
+                'INSERT OR REPLACE INTO settings VALUES (?,?)',
+                (KEY_REFINE_ERRORS, json.dumps(mapping, ensure_ascii=False, sort_keys=True)),
+            )
+
+
+def _set_refine_error(store, ticket_id, reply_key):
+    key = str(ticket_id or '').strip().lower()
+    if not key:
+        return
+    mapping = _load_refine_errors(store)
+    mapping[key] = str(reply_key or '')
+    _save_refine_errors(store, mapping)
+
+
+def _clear_refine_error(store, ticket_id):
+    key = str(ticket_id or '').strip().lower()
+    if not key:
+        return
+    mapping = _load_refine_errors(store)
+    if key in mapping:
+        mapping.pop(key, None)
+        _save_refine_errors(store, mapping)
+
+
+def pending_refinements(store, tickets):
+    if pause.is_all_paused(store):
+        return []
+    failed = _load_refine_errors(store)
+    result = []
+    for ticket in tickets:
+        if not isinstance(ticket, dict):
+            continue
+        if str(ticket.get('status') or '') != 'ideas':
+            continue
+        if ticket.get('job_id') or ticket.get('paused'):
+            continue
+        ticket_id = str(ticket.get('id') or '').strip()
+        if not ticket_id:
+            continue
+        raw_path = str(ticket.get('project_path') or '').strip()
+        if not raw_path or not Path(raw_path).expanduser().is_dir():
+            continue
+        if pause.is_paused(store, ticket.get('project_name'), repo=raw_path):
+            continue
+        if is_refining(store, ticket_id):
+            continue
+        reply_key, _ = _pending_user_reply(ticket)
+        if not reply_key:
+            continue
+        if failed.get(ticket_id.lower()) == reply_key:
+            continue
+        result.append(ticket_id)
+    return result
+
+
+def _validate_refinement(raw, fallback_title, fallback_description):
+    if not isinstance(raw, dict):
+        raise FactoryError('réponse idea-refiner invalide')
+    if not isinstance(raw.get('title'), str) or not isinstance(raw.get('description'), str):
+        raise FactoryError('titre ou description idea-refiner invalide')
+    if not isinstance(raw.get('reply'), str) or not isinstance(raw.get('changed'), bool):
+        raise FactoryError('réponse ou indicateur idea-refiner invalide')
+    title = kanban._clean_text(raw['title'], limit=120) or fallback_title
+    description = raw['description'].strip() or fallback_description
+    changed = bool(raw['changed'])
+    reply = raw['reply'].strip() or (
+        'Idée mise à jour selon ta demande.' if changed else 'Aucune modification nécessaire sur la carte.'
+    )
+    return {
+        'title': title,
+        'description': description,
+        'reply': reply,
+        'changed': changed,
+    }
+
+
+def _insert_agent_reply(ticket, target_reply_key, agent_reply):
+    raw = ticket.get('replies')
+    if not isinstance(raw, list):
+        ticket['replies'] = [agent_reply]
+        return
+    insert_at = len(raw)
+    logical_idx = 0
+    for idx, entry in enumerate(raw):
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                continue
+            normalized = {'id': '', 'author': 'user', 'text': text, 'created_at': ''}
+        elif isinstance(entry, dict):
+            text = str(entry.get('text') or '').strip()
+            if not text:
+                continue
+            normalized = {
+                'id': str(entry.get('id') or '').strip(),
+                'author': str(entry.get('author') or 'user').strip().lower() or 'user',
+                'text': text,
+                'created_at': str(entry.get('created_at') or '').strip(),
+            }
+        else:
+            continue
+        if _reply_key(normalized, logical_idx) == target_reply_key:
+            insert_at = idx + 1
+        logical_idx += 1
+    raw.insert(insert_at, agent_reply)
+
+
+def refine_ticket(factory, ticket_id, *, kanban_file=None, force=False):
+    store = factory.store
+    tid = str(ticket_id or '').strip()
+    if not tid:
+        raise FactoryError('Identifiant de carte requis.')
+    board_path = kanban.configured_file(store, kanban_file) or kanban.DEFAULT_KANBAN_FILE.resolve()
+    if not board_path.exists():
+        raise FactoryError(f'Fichier Kanban introuvable : {board_path}')
+
+    lock_path = _ticket_lock_path(store, tid)
+    with lock_path.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Busy(f'ajustement d’idée déjà en cours pour {tid}') from exc
+        lock_fd = lock.fileno()
+
+        board_snapshot = kanban.read_board(board_path)
+        _, ticket = kanban._find_ticket(board_snapshot.get('tickets', []), ticket_id=tid)
+        if ticket is None:
+            raise FactoryError(f'Carte Kanban introuvable : {tid}')
+        if str(ticket.get('status') or '') != 'ideas' or ticket.get('job_id'):
+            return {'ticket_id': tid, 'state': 'skipped', 'reason': 'not_pending_idea'}
+        if not force and ticket.get('paused'):
+            return {'ticket_id': tid, 'state': 'skipped', 'reason': 'paused'}
+        reply_key, latest_reply = _pending_user_reply(ticket)
+        if not reply_key or latest_reply is None:
+            return {'ticket_id': tid, 'state': 'skipped', 'reason': 'no_pending_user_reply'}
+
+        raw_path = str(ticket.get('project_path') or '').strip()
+        if not raw_path:
+            raise FactoryError('Projet introuvable sur la carte.')
+        repo_root = kanban._resolve_git_repo(raw_path)
+        project = kanban._ensure_project(factory, repo_root, preferred_name=ticket.get('project_name'))
+        base_profile = store.profile(project)
+        if not force:
+            pause.ensure_not_paused(store, project, repo=base_profile.get('repo'))
+        cfg = policy_from_profile(project, base_profile)
+        profile = providers.profile_for(store, base_profile)
+        repo = profile['repo']
+        target_rev = profile.get('branch') or development_base(repo)
+        sha = git(repo, 'rev-parse', target_rev)
+        run_id = 'ideas-refine-' + uuid.uuid4().hex[:12]
+        run_dir = store.home / 'ideas' / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        bare = run_dir / 'objects.git'
+        checkout = run_dir / 'checkout'
+        deadline = deadline_for(profile)
+
+        current_title = str(ticket.get('title') or '').strip()
+        current_description = str(ticket.get('description') or '').strip()
+        conversation = [
+            {'author': entry['author'], 'text': entry['text']}
+            for entry in _structured_replies(ticket)
+        ]
+
+        try:
+            git(run_dir, 'init', '--bare', str(bare))
+            git(bare, 'fetch', '--no-tags', repo, sha)
+            git(bare, 'worktree', 'add', '--detach', checkout, sha)
+            try:
+                repo_digest = build_repo_digest(checkout)
+                docs = _read_docs(checkout)
+                context = {
+                    'project': project,
+                    'sha': sha[:12],
+                    'guidance': cfg['guidance'],
+                    'card': {
+                        'id': ticket.get('id'),
+                        'title': current_title,
+                        'description': current_description,
+                    },
+                    'conversation': conversation,
+                    'latest_user_message': latest_reply['text'],
+                    'repo_digest': repo_digest,
+                    'docs': docs,
+                }
+                prompt = (
+                    'Act as the Product & Engineering Idea Generator for SoftwareFactory discussing and refining '
+                    f'an unlaunched Kanban idea card in this read-only repository at commit {sha[:12]}.\n'
+                    'The user just replied on this idea card before launching it. Read the current card (title and '
+                    'description) and the conversation thread carefully.\n'
+                    'Rules:\n'
+                    '- If the user asks to change, adjust, narrow, expand, or replace any part of the idea '
+                    '(for example changing a color, behavior, scope, or technical approach), REWRITE `title` and '
+                    '`description` directly so they cleanly reflect the new specification with zero leftover '
+                    'contradictions from the old version, and set `changed: true`.\n'
+                    '- Keep the updated card concrete, self-contained, grounded in the actual codebase, in clear '
+                    'actionable French (`title` max 120 chars), ready to launch directly as a SoftwareFactory task.\n'
+                    '- If the user is only asking a question or seeking clarification without requesting a change to '
+                    'the card, keep `title` and `description` unchanged (`changed: false`) and answer clearly.\n'
+                    '- Always write a concise, direct French `reply` addressed to the user summarizing what you '
+                    'changed on the card (or answering their question).\n'
+                    '- Only inspect repository files surgically when needed to verify paths or symbols; never run '
+                    'builds or tests.\n'
+                    'Return JSON matching the schema.\n\nContext:\n'
+                    + json.dumps(context, ensure_ascii=False)
+                )
+                raw = _invoke_ideator(
+                    factory,
+                    profile,
+                    prompt,
+                    checkout,
+                    run_dir / 'agent',
+                    deadline,
+                    lock_fd,
+                    project=project,
+                    role='idea-refiner',
+                )
+            finally:
+                if checkout.exists():
+                    git(bare, 'worktree', 'remove', '--force', checkout)
+            refined = _validate_refinement(raw, current_title, current_description)
+        except Exception as exc:
+            _set_refine_error(store, tid, reply_key)
+            err_msg = kanban._clean_text(f'Idéateur · {exc}', limit=360) or 'Idéateur · impossible de mettre à jour l’idée'
+            with kanban._board_lock(store):
+                doc = kanban.read_board(board_path)
+                base_doc = copy.deepcopy(doc)
+                _, live_ticket = kanban._find_ticket(doc.get('tickets', []), ticket_id=tid)
+                if live_ticket is not None and str(live_ticket.get('status') or '') == 'ideas' and not live_ticket.get('job_id'):
+                    if live_ticket.get('progress') == REFINING_PROGRESS:
+                        live_ticket.pop('progress', None)
+                    live_ticket['needs_attention'] = True
+                    live_ticket['error'] = err_msg
+                    live_ticket['updated_at'] = _utc_now()
+                    kanban.commit_board(board_path, base_doc, doc)
+            raise
+
+        now = _utc_now()
+        reply_text = refined['reply']
+        display_reply = reply_text if reply_text.startswith('Agent ·') else f'Agent · {reply_text}'
+        agent_reply = {
+            'id': str(uuid.uuid4()).upper(),
+            'author': 'agent',
+            'text': display_reply,
+            'created_at': now,
+        }
+        applied = False
+        with kanban._board_lock(store):
+            doc = kanban.read_board(board_path)
+            base_doc = copy.deepcopy(doc)
+            _, live_ticket = kanban._find_ticket(doc.get('tickets', []), ticket_id=tid)
+            if live_ticket is not None and str(live_ticket.get('status') or '') == 'ideas' and not live_ticket.get('job_id'):
+                live_ticket['title'] = refined['title']
+                live_ticket['description'] = refined['description']
+                _insert_agent_reply(live_ticket, reply_key, agent_reply)
+                if live_ticket.get('progress') == REFINING_PROGRESS:
+                    live_ticket.pop('progress', None)
+                live_ticket.pop('needs_attention', None)
+                live_ticket.pop('error', None)
+                live_ticket['updated_at'] = now
+                kanban.commit_board(board_path, base_doc, doc)
+                applied = True
+        _clear_refine_error(store, tid)
+
+        report = {
+            'id': run_id,
+            'ticket_id': tid,
+            'project': project,
+            'sha': sha,
+            'state': 'ok' if applied else 'skipped',
+            'changed': refined['changed'],
+            'title': refined['title'],
+            'description': refined['description'],
+            'reply': display_reply,
+            'kanban_file': str(board_path),
+        }
+        (run_dir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
         return report

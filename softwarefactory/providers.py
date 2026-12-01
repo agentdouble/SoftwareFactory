@@ -51,6 +51,7 @@ ROLE_GROUPS = {
     'bug-hunter': 'bug-hunter',
     'qa-auditor': 'bug-hunter',
     'ideator': 'ideator',
+    'idea-refiner': 'ideator',
     'merger': 'merger',
     'merge-reviewer': 'merger',
     'merge-resolver': 'merger',

@@ -458,6 +458,32 @@ def ticket_replies(ticket):
     return replies
 
 
+def _unrefined_user_replies(ticket):
+    raw = ticket.get('replies')
+    entries = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, str):
+                text = entry.strip()
+                if text:
+                    entries.append(('user', text))
+            elif isinstance(entry, dict):
+                author = str(entry.get('author') or 'user').strip().lower() or 'user'
+                text = str(entry.get('text') or '').strip()
+                if text:
+                    entries.append((author, text))
+    last_agent_idx = -1
+    for idx, (author, _text) in enumerate(entries):
+        if author == 'agent':
+            last_agent_idx = idx
+    replies = [text for author, text in entries[last_agent_idx + 1 :] if author != 'agent']
+    if not ticket.get('job_id'):
+        pending = str(ticket.get('review_feedback') or '').strip()
+        if pending and pending not in replies:
+            replies.append(pending)
+    return replies
+
+
 def ticket_request(ticket):
     title = str(ticket.get('title') or '').strip()
     description = str(ticket.get('description') or '').strip()
@@ -465,7 +491,7 @@ def ticket_request(ticket):
         base = f'{title}\n\n{description}'
     else:
         base = title or description
-    replies = ticket_replies(ticket)
+    replies = _unrefined_user_replies(ticket)
     if not replies:
         return base
     notes = '\n'.join(f'- {note}' for note in replies)
@@ -1646,6 +1672,7 @@ def sync_board(
     launcher=None,
     merge_launcher=None,
     ideas_launcher=None,
+    refine_idea_launcher=None,
     unblock_launcher=None,
     publish_pr_launcher=None,
     _allow_repass=True,
@@ -1673,11 +1700,13 @@ def sync_board(
     merged_queued = []
     merges_launched = []
     ideas_launched = []
+    ideas_refined = []
     unblocks_launched = []
     errors = []
     to_launch = []
     to_merge = []
     to_generate_ideas = []
+    to_refine_ideas = []
     to_unblock = []
     to_publish_pr = []
     feedback_error_ids = set()
@@ -2003,13 +2032,35 @@ def sync_board(
                 else:
                     _cleanup_abandoned_blocked_merges(factory, ticket)
 
-            # Step F: Auto-replenish Idées agent column when enabled for a project and count hits 0
+            # Step F: Auto-replenish Idées agent column & refine ideas with pending user replies
             if launch:
                 from . import ideas, unblocker
 
                 for proj_name, profile, _cfg in ideas.enabled_projects(store):
                     if ideas.should_auto_generate(store, proj_name, profile, tickets):
                         to_generate_ideas.append(proj_name)
+
+                for ticket_id in ideas.pending_refinements(store, tickets):
+                    to_refine_ideas.append(ticket_id)
+                    _, target_ticket = _find_ticket(tickets, ticket_id=ticket_id)
+                    if target_ticket is not None:
+                        target_ticket['progress'] = ideas.REFINING_PROGRESS
+                        target_ticket.pop('needs_attention', None)
+                        target_ticket.pop('error', None)
+                        target_ticket['updated_at'] = _utc_now()
+
+                to_refine_lower = {tid.lower() for tid in to_refine_ideas}
+                for ticket in tickets:
+                    if not isinstance(ticket, dict) or ticket.get('job_id'):
+                        continue
+                    tid = str(ticket.get('id') or '').strip()
+                    if (
+                        ticket.get('progress') == ideas.REFINING_PROGRESS
+                        and tid.lower() not in to_refine_lower
+                        and not ideas.is_refining(store, tid)
+                    ):
+                        ticket.pop('progress', None)
+                        ticket['updated_at'] = _utc_now()
 
                 # Step G: Auto-unblock failed / interrupted / merge-blocked / pr-error tasks up to unblock_max_parallel
                 for candidate in unblocker.find_next_blocked_batch(store, tickets):
@@ -2035,6 +2086,7 @@ def sync_board(
         launcher is None
         or merge_launcher is None
         or ideas_launcher is None
+        or refine_idea_launcher is None
         or unblock_launcher is None
         or publish_pr_launcher is None
     ):
@@ -2072,6 +2124,15 @@ def sync_board(
             spawn_ideas(proj_name)
             ideas_launched.append(proj_name)
 
+        spawn_refine_idea = (
+            refine_idea_launcher
+            if refine_idea_launcher is not None
+            else (lambda tid: desk_tasks.launch(store, 'refine_idea', tid))
+        )
+        for tid in to_refine_ideas:
+            spawn_refine_idea(tid)
+            ideas_refined.append(tid)
+
         spawn_unblock = (
             unblock_launcher
             if unblock_launcher is not None
@@ -2091,6 +2152,7 @@ def sync_board(
         'merged_queued': merged_queued,
         'merges_launched': merges_launched,
         'ideas_launched': ideas_launched,
+        'ideas_refined': ideas_refined,
         'unblocks_launched': unblocks_launched,
         'errors': errors,
         'wrote': wrote,
@@ -2105,6 +2167,7 @@ def sync_board(
             launcher=launcher,
             merge_launcher=merge_launcher,
             ideas_launcher=ideas_launcher,
+            refine_idea_launcher=refine_idea_launcher,
             unblock_launcher=unblock_launcher,
             publish_pr_launcher=publish_pr_launcher,
             _allow_repass=False,
@@ -2120,6 +2183,7 @@ def sync_board(
             'merged_queued',
             'merges_launched',
             'ideas_launched',
+            'ideas_refined',
             'unblocks_launched',
             'errors',
         ):
@@ -2159,6 +2223,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['merged_queued']
             or result['merges_launched']
             or result['ideas_launched']
+            or result['ideas_refined']
             or result['unblocks_launched']
             or result['errors']
         ):

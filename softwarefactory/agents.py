@@ -89,6 +89,12 @@ IDEAS = obj({
     'summary': STRING,
     'ideas': array(IDEA_ITEM),
 })
+IDEA_REFINEMENT = obj({
+    'title': STRING,
+    'description': STRING,
+    'reply': STRING,
+    'changed': {'type': 'boolean'},
+})
 MERGE_CONFLICT = obj({
     'resolved': {'type': 'boolean'},
     'summary': STRING,
@@ -116,6 +122,7 @@ SCHEMAS = {'screenshot-locator': obj({k: STRING for k in ('file', 'test', 'view'
            'coordinator': PLAN, 'coordinator-repair': PLAN, 'reviewer': REVIEW, 'reviewer-repair': REVIEW,
            'diagnostician': DIAGNOSIS, 'revision-router': REVISION_ROUTE, 'design-reviewer': DESIGN_REVIEW,
            'bug-hunter': BUG_HUNT, 'qa-auditor': BUG_HUNT, 'merge-reviewer': MERGE_REVIEW, 'ideator': IDEAS,
+           'idea-refiner': IDEA_REFINEMENT,
            'merge-resolver': MERGE_CONFLICT, 'unblocker': UNBLOCK_DIAGNOSIS, 'unblocker-fixer': UNBLOCK_SF_FIX}
 
 

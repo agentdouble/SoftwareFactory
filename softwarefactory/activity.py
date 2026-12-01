@@ -18,6 +18,7 @@ ROLES = {
     'bug-hunter': 'Chasseur de bugs · tente de casser le candidat',
     'qa-auditor': 'Audit QA · explore le projet',
     'ideator': 'Agent Idées · prépare des propositions',
+    'idea-refiner': 'Agent Idées · ajuste une idée',
     'merge-reviewer': 'Mergeur · vérifie la fusion',
     'merge-resolver': 'Mergeur · résout les conflits',
     'unblocker': 'Débloqueur · analyse le blocage',
