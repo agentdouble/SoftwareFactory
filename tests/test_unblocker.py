@@ -916,17 +916,17 @@ class UnblockerTests(unittest.TestCase):
         )
 
         noise = ''.join(
-            f'2026-12-01T20:31:{i % 60:02d}.1234567Z ok  \tformable/backend/internal/pkg{i:03d}\t0.42s padding noise line\n'
+            f'backend\tRun Go tests\t2026-12-01T20:31:{i % 60:02d}.1234567Z ok  \tformable/backend/internal/pkg{i:03d}\t0.42s padding noise line\n'
             for i in range(80)
         )
         raw_ci_log = (
-            '\ufeff2026-12-01T20:30:00.0000001Z === RUN   TestPostgresIsolation\n'
-            '2026-12-01T20:30:01.1234567Z --- FAIL: TestPostgresIsolation (0.12s)\n'
-            '2026-12-01T20:30:01.2345678Z     store_test.go:292: pq: relation "users" does not exist\n'
-            '2026-12-01T20:30:01.3456789Z --- PASS: TestOtherFast (0.00s)\n'
+            '\ufeffbackend\tRun Go tests\t\ufeff2026-12-01T20:30:00.0000001Z === RUN   TestPostgresIsolation\n'
+            'backend\tRun Go tests\t2026-12-01T20:30:01.1234567Z --- FAIL: TestPostgresIsolation (0.12s)\n'
+            'backend\tRun Go tests\t2026-12-01T20:30:01.2345678Z     store_test.go:292: pq: relation "users" does not exist\n'
+            'backend\tRun Go tests\t2026-12-01T20:30:01.3456789Z --- PASS: TestOtherFast (0.00s)\n'
             + noise
-            + '2026-12-01T20:32:59.9999999Z FAIL\tformable/backend/internal/store\t1.234s\n'
-            + '2026-12-01T20:33:00.0000000Z ##[error]Process completed with exit code 1.\n'
+            + 'backend\tRun Go tests\t2026-12-01T20:32:59.9999999Z FAIL\tformable/backend/internal/store\t1.234s\n'
+            + 'backend\tRun Go tests\t2026-12-01T20:33:00.0000000Z ##[error]Process completed with exit code 1.\n'
         )
 
         recorded_calls = []
@@ -945,13 +945,19 @@ class UnblockerTests(unittest.TestCase):
 
         self.assertEqual(1, len(recorded_calls))
         cmd, kwargs = recorded_calls[0]
-        self.assertEqual(['gh', 'api', f'repos/{slug}/actions/jobs/142964843743/logs'], cmd)
+        self.assertEqual(
+            ['gh', 'run', 'view', '--repo', slug, '--job', '142964843743', '--log-failed'],
+            cmd,
+        )
         self.assertEqual(str(self.repo), kwargs['cwd'])
         self.assertEqual('1', kwargs['env']['GH_PROMPT_DISABLED'])
         self.assertEqual(30, kwargs['timeout'])
+        self.assertEqual('utf-8', kwargs['encoding'])
+        self.assertEqual('replace', kwargs['errors'])
 
         excerpt = diag['logs']['github-check:142964843743']
         self.assertNotIn('2026-12-01T20:30:', excerpt)
+        self.assertNotIn('backend\tRun Go tests\t', excerpt)
         self.assertNotIn('\ufeff', excerpt)
         self.assertIn('--- FAIL: TestPostgresIsolation (0.12s)', excerpt)
         self.assertIn('store_test.go:292: pq: relation "users" does not exist', excerpt)
@@ -970,6 +976,71 @@ class UnblockerTests(unittest.TestCase):
         with patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_run):
             collected = unblocker._collect_github_check_logs({'repo': str(self.repo), 'detail': many_detail}, many_detail)
         self.assertEqual(['github-check:111', 'github-check:222'], list(collected.keys()))
+
+    def test_collect_github_check_logs_fallback_chain_log_then_api(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        detail = f'Contrôle GitHub en échec · backend (FAILURE) · https://github.com/{slug}/actions/runs/46737383629/job/142964843743'
+        step_log = (
+            'backend\tTest\t2026-12-01T20:30:01.1234567Z --- FAIL: TestFallbackLog (0.04s)\n'
+            'backend\tTest\t2026-12-01T20:30:01.2345678Z     store_test.go:101: expected 1 row\n'
+        )
+        api_log = (
+            '\ufeff2026-12-01T20:30:01.1234567Z --- FAIL: TestFallbackApi (0.09s)\n'
+            '2026-12-01T20:30:01.2345678Z     api_test.go:55: status 500\n'
+        )
+
+        # 1) --log-failed fails -> --log succeeds
+        calls_step = []
+
+        def _log_failed_to_log(cmd, **kwargs):
+            calls_step.append(cmd)
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='no failed steps found')
+            if '--log' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=step_log, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_log_failed_to_log):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', '142964843743', '--log-failed'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', '142964843743', '--log'],
+            ],
+            calls_step,
+        )
+        self.assertIn('--- FAIL: TestFallbackLog (0.04s)', collected['github-check:142964843743'])
+        self.assertNotIn('backend\tTest\t', collected['github-check:142964843743'])
+
+        # 2) --log-failed fails and --log returns blank -> gh api .../logs succeeds
+        calls_api = []
+
+        def _run_view_to_api(cmd, **kwargs):
+            calls_api.append(cmd)
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='failed to fetch failed log')
+            if '--log' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout='   \n', stderr='')
+            if cmd[:2] == ['gh', 'api'] and cmd[2].endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 0, stdout=api_log, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_run_view_to_api):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', '142964843743', '--log-failed'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', '142964843743', '--log'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/142964843743/logs'],
+            ],
+            calls_api,
+        )
+        self.assertIn('--- FAIL: TestFallbackApi (0.09s)', collected['github-check:142964843743'])
+        self.assertNotIn('\ufeff', collected['github-check:142964843743'])
 
     def test_collect_github_check_logs_falls_back_to_check_runs_and_annotations(self):
         import json
@@ -1008,24 +1079,40 @@ class UnblockerTests(unittest.TestCase):
         ])
 
         real_run = subprocess.run
+        recorded_cmds = []
 
         def _fallback_run(cmd, **kwargs):
             if not cmd or cmd[0] != 'gh':
                 return real_run(cmd, **kwargs)
+            recorded_cmds.append(cmd)
+            if cmd[:3] == ['gh', 'run', 'view'] and '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='failed to fetch log: HTTP 410 Gone\nextra detail')
+            if cmd[:3] == ['gh', 'run', 'view'] and '--log' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 410 Gone (full)')
             endpoint = cmd[2]
             if endpoint.endswith('/logs'):
-                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 410 Gone')
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 410 Gone (api)')
             if endpoint.endswith('/annotations'):
                 return subprocess.CompletedProcess(cmd, 0, stdout=annotations_json, stderr='')
             if '/check-runs/999888777' in endpoint:
                 return subprocess.CompletedProcess(cmd, 0, stdout=check_run_json, stderr='')
-            raise AssertionError(f'unexpected endpoint: {endpoint}')
+            raise AssertionError(f'unexpected command: {cmd}')
 
         with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
                 patch('softwarefactory.unblocker.subprocess.run', side_effect=_fallback_run):
             cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
             diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
 
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', '999888777', '--log-failed'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', '999888777', '--log'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/999888777/logs'],
+                ['gh', 'api', f'repos/{slug}/check-runs/999888777'],
+                ['gh', 'api', f'repos/{slug}/check-runs/999888777/annotations'],
+            ],
+            recorded_cmds,
+        )
         fallback_text = diag['logs']['github-check:999888777']
         self.assertIn('backend check failed', fallback_text)
         self.assertIn('1 Go integration test failed', fallback_text)
@@ -1033,12 +1120,12 @@ class UnblockerTests(unittest.TestCase):
         self.assertIn('backend/internal/store/store_test.go:292', fallback_text)
         self.assertIn('duplicate key value violates unique constraint', fallback_text)
         self.assertIn('.github/workflows/checks.yml:18', fallback_text)
-        self.assertLessEqual(len(fallback_text), 4000)
+        self.assertIn('Log fetch error: failed to fetch log: HTTP 410 Gone extra detail', fallback_text)
+        self.assertLessEqual(len(fallback_text), unblocker._GH_CHECK_FALLBACK_LIMIT)
 
-        # Also falls back when /logs succeeds with empty output
+        # Also falls back when all log commands succeed with empty output (no Log fetch error appended)
         def _empty_logs_run(cmd, **kwargs):
-            endpoint = cmd[2]
-            if endpoint.endswith('/logs'):
+            if cmd[:3] == ['gh', 'run', 'view'] or (cmd[:2] == ['gh', 'api'] and cmd[2].endswith('/logs')):
                 return subprocess.CompletedProcess(cmd, 0, stdout='   \n', stderr='')
             return _fallback_run(cmd, **kwargs)
 
@@ -1046,6 +1133,19 @@ class UnblockerTests(unittest.TestCase):
             collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
         self.assertIn('github-check:999888777', collected)
         self.assertIn('backend check failed', collected['github-check:999888777'])
+        self.assertNotIn('Log fetch error:', collected['github-check:999888777'])
+
+        # When fallback check-runs/annotations are empty, API/HTTP error from gh is still surfaced
+        def _all_http_fail(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 403 Forbidden: token missing actions:read')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_all_http_fail):
+            collected_err = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+        self.assertEqual(
+            'Log fetch error: HTTP 403 Forbidden: token missing actions:read',
+            collected_err['github-check:999888777'],
+        )
+        self.assertLessEqual(len(collected_err['github-check:999888777']), unblocker._GH_CHECK_FALLBACK_LIMIT)
 
     def test_collect_github_check_logs_noop_on_timeout_and_oserror(self):
         import subprocess

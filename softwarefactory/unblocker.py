@@ -40,10 +40,13 @@ TEST_TIMEOUT_SECONDS = 420
 VALID_CATEGORIES = frozenset({'sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human'})
 VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'republish_pr', 'escalate_human'})
 _GH_ACTIONS_JOB_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/\d+/job/(\d+)')
-_GH_ACTIONS_TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?')
+_GH_ACTIONS_TIMESTAMP = re.compile(
+    r'^\ufeff?(?:[^\t]+\t[^\t]*\t)?\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?'
+)
 _GH_CHECK_LOG_MAX_JOBS = 2
 _GH_CHECK_LOG_TIMEOUT = 30
 _GH_CHECK_FALLBACK_LIMIT = 4000
+_GH_LOG_FETCH_ERROR_LIMIT = 300
 
 
 def _utc_now():
@@ -905,28 +908,68 @@ def _extract_github_action_jobs(merge_info, detail, *, limit=_GH_CHECK_LOG_MAX_J
 
 def _strip_github_log_timestamps(raw_log):
     cleaned_lines = [
-        _GH_ACTIONS_TIMESTAMP.sub('', line)
+        _GH_ACTIONS_TIMESTAMP.sub('', line).lstrip('\ufeff')
         for line in raw_log.lstrip('\ufeff').splitlines()
     ]
     return '\n'.join(cleaned_lines)
 
 
-def _gh_api_get(endpoint, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
+def _run_gh(args, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
     env = dict(os.environ, GH_PROMPT_DISABLED='1')
     try:
         proc = subprocess.run(
-            ['gh', 'api', endpoint],
+            ['gh', *args],
             cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc), None
+    return proc.stdout or '', proc.stderr or '', proc.returncode
+
+
+def _gh_api_get(endpoint, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
+    stdout, _stderr, returncode = _run_gh(['api', endpoint], cwd=cwd, timeout=timeout)
+    if returncode != 0 or stdout is None:
         return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout or ''
+    return stdout
+
+
+def _format_github_log_error(raw_error, *, limit=_GH_LOG_FETCH_ERROR_LIMIT):
+    cleaned = ' '.join(str(raw_error or '').split())
+    if not cleaned:
+        return ''
+    return f'Log fetch error: {_clip_text(cleaned, limit)}'
+
+
+def _fetch_github_job_log(slug, job_id, *, cwd=None):
+    attempts = (
+        ['run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+        ['run', 'view', '--repo', slug, '--job', job_id, '--log'],
+        ['api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+    )
+    first_api_error = ''
+    first_proc_error = ''
+    for args in attempts:
+        stdout, stderr, returncode = _run_gh(args, cwd=cwd)
+        if returncode == 0 and stdout and stdout.strip():
+            cleaned = _strip_github_log_timestamps(stdout)
+            excerpt = failure_excerpt_text(cleaned, tail_limit=1500, max_excerpt=2500)
+            if excerpt:
+                return excerpt, '', ''
+        elif returncode is None:
+            err_text = (stderr or '').strip()
+            if not first_proc_error and err_text:
+                first_proc_error = err_text
+        elif returncode != 0:
+            err_text = (stderr or '').strip() or (stdout or '').strip()
+            if not first_api_error and err_text:
+                first_api_error = err_text
+    return '', first_api_error, first_proc_error
 
 
 def _fetch_github_check_run_fallback(slug, job_id, *, cwd=None, max_chars=_GH_CHECK_FALLBACK_LIMIT):
@@ -1023,16 +1066,25 @@ def _collect_github_check_logs(merge_info, detail):
     collected = {}
     for slug, job_id in jobs:
         try:
-            raw_log = _gh_api_get(f'repos/{slug}/actions/jobs/{job_id}/logs', cwd=repo_dir)
-            if raw_log and raw_log.strip():
-                cleaned = _strip_github_log_timestamps(raw_log)
-                excerpt = failure_excerpt_text(cleaned, tail_limit=1500, max_excerpt=2500)
-                if excerpt:
-                    collected[f'github-check:{job_id}'] = excerpt
-                    continue
-            fallback = _fetch_github_check_run_fallback(slug, job_id, cwd=repo_dir)
+            excerpt, first_api_error, first_proc_error = _fetch_github_job_log(slug, job_id, cwd=repo_dir)
+            if excerpt:
+                collected[f'github-check:{job_id}'] = excerpt
+                continue
+            error_line = _format_github_log_error(first_api_error or first_proc_error)
+            fb_budget = _GH_CHECK_FALLBACK_LIMIT
+            if error_line:
+                fb_budget = max(0, _GH_CHECK_FALLBACK_LIMIT - len(error_line) - 2)
+            fallback = _fetch_github_check_run_fallback(slug, job_id, cwd=repo_dir, max_chars=fb_budget)
             if fallback:
-                collected[f'github-check:{job_id}'] = fallback
+                if error_line:
+                    collected[f'github-check:{job_id}'] = _clip_text(
+                        f'{fallback}\n\n{error_line}',
+                        _GH_CHECK_FALLBACK_LIMIT,
+                    )
+                else:
+                    collected[f'github-check:{job_id}'] = fallback
+            elif first_api_error and error_line:
+                collected[f'github-check:{job_id}'] = _clip_text(error_line, _GH_CHECK_FALLBACK_LIMIT)
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return collected
