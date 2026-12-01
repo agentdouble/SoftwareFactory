@@ -19,11 +19,12 @@ _FAILURE_MARKER = re.compile(
     r'|\bAssertionError\b'
     r'|Test Case .* failed'
     r'|error\[E'
-    r'|^\s*[×✕] '
+    r'|^\s*[×✕✖] '
+    r'|^\s*not ok\b'
     r'|^\s*##\[error\]'
     r')'
 )
-_CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b)')
+_CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b|ok \d+\b)')
 _FAILURE_CONTEXT_LINES = 10
 
 

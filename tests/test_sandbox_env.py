@@ -16,7 +16,7 @@ from softwarefactory.checks import (
     run_checks,
     sandbox_check,
 )
-from softwarefactory.process import _failure_excerpt, _log_tail, execute, git
+from softwarefactory.process import _failure_excerpt, _log_tail, execute, failure_excerpt_text, git
 from softwarefactory.storage import FactoryError
 from softwarefactory.sandbox_env import (
     base_env,
@@ -973,6 +973,103 @@ class SandboxEnvTest(unittest.TestCase):
         self.assertIn('error[E0308]: mismatched types', multi_excerpt)
         self.assertIn('× should render modal 12ms', multi_excerpt)
         self.assertLessEqual(len(multi_excerpt), 1800)
+
+    def test_failure_excerpt_matches_node_test_tap_not_ok_and_spec_heavy_x(self):
+        passing_suites = ''.join(
+            f'# Subtest: sandbox/suite-{i:02d}\n'
+            f'    ok 1 - passing case {i:02d} with extra output padding to exceed tail limit\n'
+            f'      ---\n'
+            f'      duration_ms: 1.5\n'
+            f"      type: 'test'\n"
+            f'      ...\n'
+            f'    1..1\n'
+            f'ok {i + 2} - sandbox/suite-{i:02d}\n'
+            f'  ---\n'
+            f'  duration_ms: 2.0\n'
+            f"  type: 'suite'\n"
+            f'  ...\n'
+            for i in range(1, 25)
+        )
+        tap_log = (
+            'TAP version 13\n'
+            '# Subtest: sandbox/video-kit/mistral\n'
+            '    # Subtest: aborts hung request\n'
+            '    not ok 1 - aborts hung request\n'
+            '      ---\n'
+            '      duration_ms: 120.5\n'
+            "      type: 'test'\n"
+            "      location: '/work/sandbox/tests/mistral.test.mjs:42:5'\n"
+            "      failureType: 'cancelledByParent'\n"
+            "      error: 'test did not finish before its parent and was cancelled'\n"
+            "      code: 'ERR_TEST_FAILURE'\n"
+            '      ...\n'
+            '    ok 2 - subsequent passing subtest\n'
+            '      ---\n'
+            '      duration_ms: 1.1\n'
+            "      type: 'test'\n"
+            '      ...\n'
+            '    1..2\n'
+            'not ok 1 - sandbox/video-kit/mistral\n'
+            '  ---\n'
+            '  duration_ms: 5000.1\n'
+            "  type: 'suite'\n"
+            "  failureType: 'subtestsFailed'\n"
+            "  error: '1 subtest failed'\n"
+            '  ...\n'
+            'ok 2 - sandbox/video-kit/immediate-pass\n'
+            '  ---\n'
+            '  duration_ms: 1.0\n'
+            "  type: 'suite'\n"
+            '  ...\n'
+            + passing_suites
+            + '1..26\n'
+            + '# tests 190\n'
+            + '# suites 36\n'
+            + '# pass 164\n'
+            + '# fail 0\n'
+            + '# cancelled 26\n'
+            + '# duration_ms 23994.055713\n'
+            + '##[error]Process completed with exit code 1.\n'
+        )
+        self.assertNotIn('not ok 1', tap_log[-1200:])
+
+        excerpt = failure_excerpt_text(tap_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('not ok 1 - aborts hung request', excerpt)
+        self.assertIn("failureType: 'cancelledByParent'", excerpt)
+        self.assertIn("error: 'test did not finish before its parent and was cancelled'", excerpt)
+        self.assertIn('not ok 1 - sandbox/video-kit/mistral', excerpt)
+        self.assertIn("failureType: 'subtestsFailed'", excerpt)
+        self.assertIn('# cancelled 26', excerpt)
+        self.assertNotIn('ok 2 - subsequent passing subtest', excerpt)
+        self.assertNotIn('ok 2 - sandbox/video-kit/immediate-pass', excerpt)
+        self.assertLessEqual(len(excerpt), 3600)
+
+        tap_file = self.root / 'node-tap.log'
+        tap_file.write_text(tap_log, encoding='utf-8')
+        file_excerpt = _failure_excerpt(tap_file, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('not ok 1 - aborts hung request', file_excerpt)
+        self.assertIn("failureType: 'cancelledByParent'", file_excerpt)
+        self.assertNotIn('ok 2 - subsequent passing subtest', file_excerpt)
+
+        spec_noise = ''.join(f'✔ passing spec test {i:03d} extra padding text (1.0ms)\n' for i in range(60))
+        spec_log = (
+            '▶ sandbox/video-kit/mistral\n'
+            '  ✖ retries on 429 (12.3ms)\n'
+            "    'expected 3 retry attempts'\n"
+            '✖ sandbox/tests/voix-mistral.test.mjs (28.8ms)\n'
+            "  'test failed'\n"
+            + spec_noise
+            + 'ℹ tests 62\nℹ pass 60\nℹ fail 2\n'
+        )
+        self.assertNotIn('✖ retries on 429', spec_log[-600:])
+        spec_excerpt = failure_excerpt_text(spec_log, tail_limit=600, max_excerpt=1200)
+        self.assertIn('✖ retries on 429 (12.3ms)', spec_excerpt)
+        self.assertIn("'expected 3 retry attempts'", spec_excerpt)
+        self.assertIn('✖ sandbox/tests/voix-mistral.test.mjs (28.8ms)', spec_excerpt)
+        self.assertIn('ℹ fail 2', spec_excerpt)
+
+        benign_log = 'not okay is not a TAP marker\n' + spec_noise + 'final summary line\n'
+        self.assertEqual(benign_log[-400:].strip(), failure_excerpt_text(benign_log, tail_limit=400, max_excerpt=800))
 
     def test_run_checks_preserves_failure_excerpt_and_includes_command_summary(self):
         (self.repo / 'README.md').write_text('ok\n')

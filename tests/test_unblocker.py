@@ -1173,6 +1173,108 @@ class UnblockerTests(unittest.TestCase):
             collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
         self.assertEqual({}, collected)
 
+    def test_fetch_github_job_log_extracts_node_test_tap_and_spec_failures(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_id = '143003585447'
+        prefix = 'sandbox\tRun sandbox tests\t2026-12-01T21:40:01.1234567Z '
+
+        passing_suites = ''.join(
+            f'{prefix}# Subtest: sandbox/suite-{i:02d}\n'
+            f'{prefix}    ok 1 - passing case {i:02d} padding text for long CI log\n'
+            f'{prefix}      ---\n'
+            f'{prefix}      duration_ms: 1.5\n'
+            f"{prefix}      type: 'test'\n"
+            f'{prefix}      ...\n'
+            f'{prefix}    1..1\n'
+            f'{prefix}ok {i + 2} - sandbox/suite-{i:02d}\n'
+            f'{prefix}  ---\n'
+            f'{prefix}  duration_ms: 2.0\n'
+            f"{prefix}  type: 'suite'\n"
+            f'{prefix}  ...\n'
+            for i in range(1, 28)
+        )
+        raw_tap_log = (
+            f'\ufeff{prefix}TAP version 13\n'
+            f'{prefix}# Subtest: sandbox/video-kit/mistral\n'
+            f'{prefix}    # Subtest: aborts hung request\n'
+            f'{prefix}    not ok 1 - aborts hung request\n'
+            f'{prefix}      ---\n'
+            f'{prefix}      duration_ms: 120.5\n'
+            f"{prefix}      type: 'test'\n"
+            f"{prefix}      failureType: 'cancelledByParent'\n"
+            f"{prefix}      error: 'test did not finish before its parent and was cancelled'\n"
+            f"{prefix}      code: 'ERR_TEST_FAILURE'\n"
+            f'{prefix}      ...\n'
+            f'{prefix}    ok 2 - passing subtest after failure\n'
+            f'{prefix}      ---\n'
+            f'{prefix}      duration_ms: 0.9\n'
+            f"{prefix}      type: 'test'\n"
+            f'{prefix}      ...\n'
+            f'{prefix}    1..2\n'
+            f'{prefix}not ok 1 - sandbox/video-kit/mistral\n'
+            f'{prefix}  ---\n'
+            f'{prefix}  duration_ms: 5000.1\n'
+            f"{prefix}  type: 'suite'\n"
+            f"{prefix}  failureType: 'subtestsFailed'\n"
+            f"{prefix}  error: '1 subtest failed'\n"
+            f'{prefix}  ...\n'
+            f'{prefix}ok 2 - sandbox/video-kit/immediate-ok\n'
+            f'{prefix}  ---\n'
+            f'{prefix}  duration_ms: 1.0\n'
+            f"{prefix}  type: 'suite'\n"
+            f'{prefix}  ...\n'
+            + passing_suites
+            + f'{prefix}1..29\n'
+            + f'{prefix}# tests 190\n'
+            + f'{prefix}# suites 36\n'
+            + f'{prefix}# pass 164\n'
+            + f'{prefix}# fail 0\n'
+            + f'{prefix}# cancelled 26\n'
+            + f'{prefix}##[error]Process completed with exit code 1.\n'
+        )
+
+        def _fake_tap_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_tap_log, stderr='')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_tap_run):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertNotIn('2026-12-01T21:40:', excerpt)
+        self.assertIn('not ok 1 - aborts hung request', excerpt)
+        self.assertIn("failureType: 'cancelledByParent'", excerpt)
+        self.assertIn("error: 'test did not finish before its parent and was cancelled'", excerpt)
+        self.assertIn('not ok 1 - sandbox/video-kit/mistral', excerpt)
+        self.assertIn('# cancelled 26', excerpt)
+        self.assertIn('##[error]Process completed with exit code 1.', excerpt)
+        self.assertNotIn('ok 2 - passing subtest after failure', excerpt)
+        self.assertNotIn('ok 2 - sandbox/video-kit/immediate-ok', excerpt)
+        self.assertLessEqual(len(excerpt), 4000)
+
+        spec_noise = ''.join(f'{prefix}✔ passing spec test {i:03d} padding text for tail truncation (1.0ms)\n' for i in range(60))
+        raw_spec_log = (
+            f'{prefix}▶ sandbox/video-kit/mistral\n'
+            f'{prefix}  ✖ retries on 429 (12.3ms)\n'
+            f"{prefix}    'expected 3 retry attempts'\n"
+            + spec_noise
+            + f'{prefix}ℹ fail 1\n'
+            + f'{prefix}##[error]Process completed with exit code 1.\n'
+        )
+
+        def _fake_spec_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_spec_log, stderr='')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_spec_run):
+            spec_excerpt, _, _ = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertIn('✖ retries on 429 (12.3ms)', spec_excerpt)
+        self.assertIn("'expected 3 retry attempts'", spec_excerpt)
+        self.assertIn('ℹ fail 1', spec_excerpt)
+        self.assertLessEqual(len(spec_excerpt), 4000)
+
 
 if __name__ == '__main__':
     unittest.main()
