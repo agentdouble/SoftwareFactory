@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import allocation, bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
+from . import allocation, auto_merge, bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -121,6 +121,28 @@ class Desk:
 
     def unpause_all(self, *, dispatch=True):
         return pause.unpause_all(self.factory, dispatch=dispatch)
+
+    def auto_merge_status(self):
+        return auto_merge.status(self.store)
+
+    def auto_merge_info(self):
+        return auto_merge.info(self.store, self.project, repo=self.repo)
+
+    def is_auto_merge(self):
+        return auto_merge.is_enabled(self.store, self.project, repo=self.repo)
+
+    def enable_auto_merge_project(self, *, dispatch=True):
+        self.ensure_registered()
+        return auto_merge.enable_project(self.factory, self.project, dispatch=dispatch)
+
+    def disable_auto_merge_project(self):
+        return auto_merge.disable_project(self.factory, self.project)
+
+    def enable_auto_merge_all(self, *, dispatch=True):
+        return auto_merge.enable_all(self.factory, dispatch=dispatch)
+
+    def disable_auto_merge_all(self):
+        return auto_merge.disable_all(self.factory, clear_projects=False)
 
     def ideas_policy(self):
         try:

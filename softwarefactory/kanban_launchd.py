@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import kanban, pause
+from . import auto_merge, kanban, pause
 from .storage import FactoryError
 
 LABEL = 'com.agentdouble.softwarefactory-kanban'
@@ -199,6 +199,7 @@ def service_status(store, *, plist_dir=None):
         except FactoryError:
             tickets = -1
     pause_state = pause.status(store)
+    auto_state = auto_merge.status(store)
     return {
         **cfg,
         'label': LABEL,
@@ -210,4 +211,6 @@ def service_status(store, *, plist_dir=None):
         'paused_all': pause_state['paused_all'],
         'paused_projects': sorted(pause_state['projects'].keys(), key=str.casefold),
         'paused_jobs': sorted(pause_state['jobs'].keys()),
+        'auto_merge_all': auto_state['enabled_all'],
+        'auto_merge_projects': sorted(auto_state['projects'].keys(), key=str.casefold),
     }

@@ -53,6 +53,7 @@ SLASH_COMMANDS = (
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
     ('/pause', 'Mettre en pause ou reprendre ce projet (ou toute la factory)', False),
+    ('/auto-merge', 'Activer ou couper le merge automatique (In Progress → Merge)', False),
     ('/allocation', 'Régler le nombre d’agents alloués (tâches, workers, débloqueurs)', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
@@ -347,7 +348,13 @@ class Workspace:
             def _chat_title():
                 info = self.desk.pause_info()
                 suffix = ' · EN PAUSE (globale)' if info and info['scope'] == 'all' else (' · EN PAUSE' if info else '')
-                return f'Coordinateur · {self.state}{suffix}'
+                auto_info = self.desk.auto_merge_info()
+                auto_suffix = (
+                    ' · AUTO-MERGE (global)'
+                    if auto_info and auto_info['scope'] == 'all'
+                    else (' · AUTO-MERGE' if auto_info else '')
+                )
+                return f'Coordinateur · {self.state}{suffix}{auto_suffix}'
 
             self.view = HSplit(
                 [
@@ -534,6 +541,36 @@ class Workspace:
                     ]
                 ),
                 title=f'Pause · {self.desk.project}',
+            )
+            target = btns
+        elif page == 'auto-merge':
+            st = self.desk.auto_merge_status()
+            proj_on = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
+            all_on = st['enabled_all']
+            proj_label = 'Activé' if proj_on else ('Activé (global)' if all_on else 'Désactivé')
+            all_label = 'Activé globalement' if all_on else 'Désactivé'
+            others = [name for name in st['projects'] if name.casefold() != self.desk.project.casefold()]
+            others_label = ', '.join(others) if others else 'Aucun'
+            proj_btn = 'Désactiver pour ce projet' if proj_on else 'Activer pour ce projet'
+            all_btn = 'Désactiver globalement' if all_on else 'Activer globalement'
+            btns = self.buttons(
+                [
+                    (proj_btn, self.toggle_project_auto_merge),
+                    (all_btn, self.toggle_global_auto_merge),
+                    ('Retour', lambda: self.show('chat')),
+                ]
+            )
+            self.view = Frame(
+                HSplit(
+                    [
+                        Label(f'Projet {self.desk.project} · {proj_label}'),
+                        Label(f'Factory globale · {all_label}'),
+                        Label(f'Autres projets en auto-merge · {others_label}'),
+                        btns,
+                        Window(),
+                    ]
+                ),
+                title=f'Auto-merge · {self.desk.project}',
             )
             target = btns
         elif page == 'settings-model-input':
@@ -815,6 +852,39 @@ class Workspace:
         self.show('pause')
         self.notice = msg
 
+    def toggle_project_auto_merge(self):
+        st = self.desk.auto_merge_status()
+        proj_on = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
+        try:
+            if proj_on:
+                self.desk.disable_auto_merge_project()
+                msg = f'Auto-merge désactivé pour {self.desk.project}'
+            else:
+                self.desk.enable_auto_merge_project()
+                msg = f'Auto-merge activé pour {self.desk.project}'
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('auto-merge')
+        self.notice = msg
+
+    def toggle_global_auto_merge(self):
+        st = self.desk.auto_merge_status()
+        try:
+            if st['enabled_all']:
+                self.desk.disable_auto_merge_all()
+                msg = 'Auto-merge global désactivé'
+            else:
+                self.desk.enable_auto_merge_all()
+                msg = 'Auto-merge activé globalement'
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('auto-merge')
+        self.notice = msg
+
     def _run_slash_command(self, command, draft):
         commands = {
             '/settings': 'settings',
@@ -827,6 +897,7 @@ class Workspace:
             '/ideas': 'ideas',
             '/unblock': 'unblock',
             '/pause': 'pause',
+            '/auto-merge': 'auto-merge',
             '/allocation': 'allocation',
         }
         if command not in commands:
@@ -904,6 +975,24 @@ class Workspace:
                 else:
                     self.desk.pause_project(reason=' '.join(tokens).strip())
                     msg = f'Projet {self.desk.project} mis en pause'
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = msg
+            elif command.split()[:1] == ['/auto-merge'] and len(command.split()) > 1:
+                mode = command.split()[1].casefold()
+                if mode in ('on', 'oui', '1'):
+                    self.desk.enable_auto_merge_project()
+                    msg = f'Auto-merge activé pour {self.desk.project}'
+                elif mode in ('off', 'non', '0'):
+                    self.desk.disable_auto_merge_project()
+                    msg = f'Auto-merge désactivé pour {self.desk.project}'
+                elif mode in ('all', 'global'):
+                    self.desk.enable_auto_merge_all()
+                    msg = 'Auto-merge activé globalement'
+                else:
+                    raise FactoryError('Usage : /auto-merge [on|off|all]')
                 self.editor.text = draft
                 self.editor.buffer.cursor_position = len(draft)
                 self.update()

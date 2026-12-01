@@ -254,7 +254,7 @@ class WelcomeTest(unittest.TestCase):
         workspace.editor.buffer.cursor_position = 1
         self.assertTrue(workspace._slash_visible())
         self.assertEqual([cmd for cmd, _, _ in workspace._slash_matches()], [
-            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent', '/modifier', '/qa', '/ideas', '/unblock', '/pause', '/allocation', '/bug'
+            '/settings', '/agents', '/demandes', '/projet', '/new', '/reprendre', '/merge-agent', '/modifier', '/qa', '/ideas', '/unblock', '/pause', '/auto-merge', '/allocation', '/bug'
         ])
 
         # Filtering with '/p' narrows to /projet and /pause, and Tab completes /projet
