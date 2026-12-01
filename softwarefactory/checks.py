@@ -54,6 +54,7 @@ _SAFE_WRITE_DEVICES = (
     '/dev/null',
     '/dev/zero',
     '/dev/tty',
+    '/dev/ptmx',
     '/dev/dtracehelper',
     '/dev/random',
     '/dev/urandom',
@@ -81,6 +82,7 @@ def _seatbelt_profile(checkout, env=None):
     write_rules = [f'  (subpath {_sbpl_quote(path)})' for path in writable_roots]
     write_rules.extend(f'  (literal {_sbpl_quote(device)})' for device in _SAFE_WRITE_DEVICES)
     write_rules.append('  (regex #"^/dev/fd/")')
+    write_rules.append('  (regex #"^/dev/ttys[0-9]+$")')
     git_path = _sbpl_quote(root / '.git')
     return '\n'.join([
         '(version 1)',

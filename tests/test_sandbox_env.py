@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from softwarefactory import Factory
 from softwarefactory.checks import (
     DEFAULT_CHECK_TIMEOUT,
     _effective_check_deadline,
+    _sandbox_exec_path,
     _sbpl_quote,
     _seatbelt_profile,
     run_checks,
@@ -430,14 +432,20 @@ class SandboxEnvTest(unittest.TestCase):
         self.assertEqual(1, profile.count(f'(subpath {_sbpl_quote(Path(tempfile.gettempdir()).resolve())})'))
         dedup_profile = _seatbelt_profile(special, {'TMPDIR': tempfile.gettempdir()})
         self.assertEqual(1, dedup_profile.count(f'(subpath {_sbpl_quote(Path(tempfile.gettempdir()).resolve())})'))
-        for device in ('/dev/null', '/dev/zero', '/dev/tty', '/dev/dtracehelper', '/dev/random', '/dev/urandom'):
+        for device in ('/dev/null', '/dev/zero', '/dev/tty', '/dev/ptmx', '/dev/dtracehelper', '/dev/random', '/dev/urandom'):
             self.assertIn(f'(literal "{device}")', profile)
         self.assertIn('(regex #"^/dev/fd/")', profile)
+        self.assertIn('(regex #"^/dev/ttys[0-9]+$")', profile)
 
         allow_write_idx = profile.index('(allow file-write*')
         deny_git_block = f'(deny file-write*\n  (literal {quoted_git})\n  (subpath {quoted_git})\n)'
         self.assertIn(deny_git_block, profile)
-        self.assertGreater(profile.index(deny_git_block), allow_write_idx)
+        deny_git_idx = profile.index(deny_git_block)
+        self.assertGreater(deny_git_idx, allow_write_idx)
+        for pty_rule in ('(literal "/dev/ptmx")', '(regex #"^/dev/ttys[0-9]+$")'):
+            rule_idx = profile.index(pty_rule)
+            self.assertGreater(rule_idx, allow_write_idx)
+            self.assertLess(rule_idx, deny_git_idx)
 
         deny_net_idx = profile.index('(deny network*)')
         for rule in (
@@ -451,6 +459,60 @@ class SandboxEnvTest(unittest.TestCase):
         ):
             self.assertIn(rule, profile)
             self.assertGreater(profile.index(rule), deny_net_idx)
+
+    def test_seatbelt_profile_allows_pty_allocation_on_macos(self):
+        sandbox_exec = _sandbox_exec_path()
+        if sys.platform != 'darwin' or not sandbox_exec:
+            self.skipTest('macOS sandbox-exec requis')
+        profile = _seatbelt_profile(self.repo)
+        script = (
+            'import os, pty, select\n'
+            'master, slave = pty.openpty()\n'
+            'try:\n'
+            '    name = os.ttyname(slave)\n'
+            '    assert name.startswith("/dev/ttys"), name\n'
+            '    os.write(slave, b"openpty-ok\\n")\n'
+            '    r, _, _ = select.select([master], [], [], 2.0)\n'
+            '    assert r, "timeout reading openpty"\n'
+            '    assert b"openpty-ok" in os.read(master, 64)\n'
+            'finally:\n'
+            '    os.close(slave)\n'
+            '    os.close(master)\n'
+            'pid, fd = pty.fork()\n'
+            'if pid == 0:\n'
+            '    os.write(1, b"forkpty-ok\\n")\n'
+            '    os._exit(0)\n'
+            'try:\n'
+            '    chunks = []\n'
+            '    while True:\n'
+            '        r, _, _ = select.select([fd], [], [], 2.0)\n'
+            '        if not r:\n'
+            '            break\n'
+            '        try:\n'
+            '            chunk = os.read(fd, 64)\n'
+            '        except OSError:\n'
+            '            break\n'
+            '        if not chunk:\n'
+            '            break\n'
+            '        chunks.append(chunk)\n'
+            '    _, status = os.waitpid(pid, 0)\n'
+            '    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status\n'
+            '    assert b"forkpty-ok" in b"".join(chunks), chunks\n'
+            'finally:\n'
+            '    os.close(fd)\n'
+            'print("PTY_OK")\n'
+        )
+        result = subprocess.run(
+            [sandbox_exec, '-p', profile, '--', sys.executable, '-c', script],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode != 0 and 'sandbox_apply: Operation not permitted' in result.stderr:
+            self.skipTest('sandbox-exec imbriqué interdit dans cet environnement')
+        self.assertEqual(0, result.returncode, result.stderr or result.stdout)
+        self.assertIn('PTY_OK', result.stdout)
 
     def test_sandbox_check_dispatch_prefers_seatbelt_on_macos_and_sets_srt_local_binding(self):
         log = self.root / 'dispatch.log'
