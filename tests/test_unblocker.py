@@ -746,6 +746,165 @@ class UnblockerTests(unittest.TestCase):
         cfg = unblocker.policy(self.store, enabled=True, cooldown_seconds=0, max_attempts_per_job=2)
         self.assertTrue(unblocker.should_auto_unblock(self.store, cand, cfg=cfg))
 
+    def _create_verified_pr_error_job(self, title, source, err_msg):
+        job_id = self.factory.submit('demo', title, source)
+        self.store.record(job_id, 'verified', 'abc1234', state='verified', candidate='abc1234', feedback='')
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (job_id, f'factory/{job_id}', '0000000', 'dev', '', '', 'error', '', err_msg),
+            )
+        return job_id
+
+    def test_pr_error_detection_dedup_phase_isolation_and_republish_siblings(self):
+        j1 = self._create_verified_pr_error_job(
+            'Durcir pi-bridge',
+            'manual:pr-err-1',
+            'pull request create failed: GraphQL: Something went wrong while executing your query on 2026-12-01T15:07:02Z. Please include `1209:167E69:768489:AFFE19:6B0EE295` when reporting this issue.',
+        )
+        j2 = self._create_verified_pr_error_job(
+            'Fiabiliser client API',
+            'manual:pr-err-2',
+            'pull request create failed: GraphQL: Something went wrong while executing your query on 2026-12-01T15:15:29Z. Please include `120B:3E0B5:454D7:73CC7:6B0EE490` when reporting this issue.',
+        )
+        kanban.sync_job(self.store, j1, create_if_missing=True)
+        kanban.sync_job(self.store, j2, create_if_missing=True)
+        unblocker.policy(self.store, enabled=True, cooldown_seconds=0, max_attempts_per_job=2, max_parallel=2)
+
+        # Even if j1 hit its build-phase cap earlier, pr_publish phase is isolated and still eligible
+        for idx in range(4):
+            unblocker._record_run(
+                self.store, f'unblock-old-{idx}', j1, 'demo', f'fp-build-{idx}',
+                kind='failed', category='task_guidance', action='revise_job', state='revised', summary='old build',
+            )
+
+        tickets = kanban.read_board(self.board)['tickets']
+        cands = unblocker.blocked_candidates(self.store, tickets)
+        self.assertEqual([j1, j2], [c['job_id'] for c in cands])
+        self.assertEqual(['pr_error', 'pr_error'], [c['kind'] for c in cands])
+        self.assertEqual(cands[0]['error_signature'], cands[1]['error_signature'])
+
+        # Deduplicated to 1 batch run despite max_parallel=2
+        batch = unblocker.find_next_blocked_batch(self.store, tickets)
+        self.assertEqual([j1], [c['job_id'] for c in batch])
+
+        republished_calls = []
+
+        def _fake_publish(store, job_id):
+            republished_calls.append(job_id)
+            with store.connection() as db:
+                db.execute(
+                    "UPDATE job_prs SET state='opened', url=?, error='' WHERE job=?",
+                    (f'https://github.com/acme/demo/pull/{len(republished_calls)}', job_id),
+                )
+
+        class _RepublishAgent:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                output.mkdir(parents=True, exist_ok=True)
+                self.prompt = prompt
+                return {
+                    'category': 'transient',
+                    'action': 'republish_pr',
+                    'summary': 'Erreur GitHub GraphQL transitoire lors de la création de PR.',
+                    'sf_fix_instructions': '',
+                    'sf_test_modules': [],
+                    'resume_feedback': '',
+                    'human_message': '',
+                    'related_job_ids': [j2],
+                }
+
+        agent = _RepublishAgent()
+        self.factory.agent = agent
+        with patch('softwarefactory.task_prs.publish_pending', side_effect=_fake_publish):
+            report = unblocker.run(self.factory, job_id=j1, sf_repo=self.sf_repo, dispatch=False)
+
+        self.assertEqual('republished_pr', report['state'])
+        self.assertEqual([j1, j2], report['resumed_jobs'])
+        self.assertEqual([j1, j2], republished_calls)
+        self.assertIn('"pr_error_info"', agent.prompt)
+
+        kanban.sync_board(self.factory, launch=False)
+        board = kanban.read_board(self.board)['tickets']
+        for jid in (j1, j2):
+            card = next(t for t in board if t.get('job_id') == jid)
+            self.assertEqual('review', card['status'])
+            self.assertFalse(card.get('needs_attention'))
+            self.assertIsNone(card.get('error'))
+            self.assertEqual('Vérifié · 1 PR', card['progress'])
+            self.assertTrue((card.get('pr_url') or '').startswith('https://github.com/acme/demo/pull/'))
+
+    def test_kanban_resume_requested_on_pr_error_triggers_publish_pr_launcher(self):
+        j1 = self._create_verified_pr_error_job(
+            'Durcir skills sync',
+            'manual:pr-err-resume',
+            'pull request create failed: GraphQL: Something went wrong',
+        )
+        kanban.sync_job(self.store, j1, create_if_missing=True)
+        doc = kanban.read_board(self.board)
+        card = next(t for t in doc['tickets'] if t.get('job_id') == j1)
+        self.assertTrue(card.get('needs_attention'))
+        card['resume_requested'] = True
+        kanban.write_board(self.board, doc)
+
+        pub_launched = []
+        unblock_launched = []
+        unblocker.policy(self.store, enabled=True, cooldown_seconds=0)
+        res = kanban.sync_board(
+            self.factory,
+            launch=True,
+            launcher=lambda _: None,
+            unblock_launcher=unblock_launched.append,
+            publish_pr_launcher=pub_launched.append,
+        )
+        self.assertEqual([j1], res['resumed'])
+        self.assertEqual([j1], pub_launched)
+        self.assertEqual([], unblock_launched)
+        updated = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == j1)
+        self.assertFalse(updated.get('needs_attention'))
+        self.assertIsNone(updated.get('error'))
+        self.assertEqual('Publication de la PR…', updated.get('progress'))
+
+    def test_cap_limit_surfaces_explicit_notice_on_kanban_card(self):
+        job_id = self._create_failed_job(
+            'Audit multi-tenant',
+            '/usr/bin/sandbox-exec a quitté avec le code 1: FAIL',
+            'manual:cap-phase-limit',
+        )
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+        unblocker.policy(self.store, enabled=True, cooldown_seconds=0, max_attempts_per_job=2)
+        for idx in range(4):
+            unblocker._record_run(
+                self.store, f'unblock-rev-{idx}', job_id, 'demo', f'different-fp-{idx}',
+                kind='failed', category='task_guidance', action='revise_job', state='revised', summary=f'Rev {idx}',
+            )
+
+        launched = []
+        kanban.sync_board(self.factory, launcher=lambda _: None, unblock_launcher=launched.append)
+        self.assertEqual([], launched)
+        card = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job_id)
+        self.assertTrue(card.get('needs_attention'))
+        self.assertIn('Débloqueur · plafond d’interventions atteint (4/4)', card['error'])
+        self.assertIn('sandbox-exec', card['error'])
+
+        # Same-fingerprint cap (2/2) also reports clear notice
+        job2 = self._create_failed_job(
+            'Same fp job',
+            'go test failed on TestFoo',
+            'manual:cap-same-fp',
+        )
+        kanban.sync_job(self.store, job2, create_if_missing=True)
+        fp2 = unblocker.failure_fingerprint(job2, 'failed', 'go test failed on TestFoo')
+        for idx in range(2):
+            unblocker._record_run(
+                self.store, f'unblock-same-{idx}', job2, 'demo', fp2,
+                kind='failed', category='transient', action='resume_job', state='resumed', summary='Retry',
+            )
+        kanban.sync_board(self.factory, launcher=lambda _: None, unblock_launcher=launched.append)
+        self.assertEqual([], launched)
+        card2 = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job2)
+        self.assertIn('Débloqueur · même blocage non résolu (2/2)', card2['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

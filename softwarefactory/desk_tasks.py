@@ -168,6 +168,28 @@ def main(home, action, *args):
                 qa.run_audit(factory, args[0], create_jobs=False)
         except KeyboardInterrupt:
             pass
+    elif action == 'publish_pr':
+        from . import kanban, task_prs
+
+        try:
+            job = factory.store.job(args[0])
+            if not pause.is_paused(
+                factory.store,
+                job['project'],
+                repo=(job.get('profile') or {}).get('repo'),
+                job_id=args[0],
+            ):
+                task_prs.publish_pending(factory.store, args[0])
+        except (FactoryError, OSError, ValueError):
+            pass
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            if not interrupted:
+                try:
+                    kanban.sync_job(factory.store, args[0])
+                except Exception:
+                    pass
     elif action == 'unblock':
         from . import kanban, unblocker
         from .storage import Busy

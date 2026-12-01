@@ -565,11 +565,22 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         needs_attention = True
         error = _clean_text(question, limit=360) or 'Question du coordinateur en attente'
     elif state == 'verified':
+        from . import unblocker
+
         status = 'review'
+        failed_task_prs = [pr for pr in task_prs if pr.get('state') == 'error']
         if jp and jp.get('state') == 'error' and not pr_urls:
             progress = 'Vérifié · PR en erreur'
             needs_attention = True
-            error = _clean_text(jp.get('error'), limit=360) or 'Erreur de publication de la PR'
+            raw_detail = str(jp.get('error') or '').strip() or 'Erreur de publication de la PR'
+            notice = unblocker.card_notice(store, job_id, 'pr_error', raw_detail)
+            error = _clean_text(notice or raw_detail, limit=360) or 'Erreur de publication de la PR'
+        elif not jp and failed_task_prs:
+            progress = f'Vérifié · {len(pr_urls)} PR · PR en erreur' if pr_urls else 'Vérifié · PR en erreur'
+            needs_attention = True
+            raw_detail = str(failed_task_prs[0].get('error') or '').strip() or 'Erreur de publication de la PR'
+            notice = unblocker.card_notice(store, job_id, 'pr_error', raw_detail)
+            error = _clean_text(notice or raw_detail, limit=360) or 'Erreur de publication de la PR'
         else:
             progress = f'Vérifié · {len(pr_urls)} PR' if pr_urls else 'Candidat vérifié'
     elif state == 'approved':
@@ -585,8 +596,7 @@ def job_projection(store, job_data, *, running_count=0, ticket_paused=False):
         needs_attention = True
         raw_detail = str(job_data.get('feedback') or '').strip() or 'Demande en échec'
         error = _clean_text(raw_detail, limit=360) or 'Demande en échec'
-        fp = unblocker.failure_fingerprint(job_id, 'failed', raw_detail)
-        notice = unblocker.latest_terminal_notice(store, job_id, fp)
+        notice = unblocker.card_notice(store, job_id, 'failed', raw_detail)
         if notice:
             error = _clean_text(notice, limit=360) or error
     elif state == 'cancelled':
@@ -1117,8 +1127,7 @@ def _sync_merge_ticket(factory, ticket, to_merge, merged_queued, errors, *, open
         raw_detail = row.get('detail') or f"Fusion bloquée · PR #{blocked[0]}"
         message = _clean_text(raw_detail, limit=360) or f"Fusion bloquée · PR #{blocked[0]}"
         if job_id:
-            fp = unblocker.failure_fingerprint(job_id, 'merge_blocked', raw_detail)
-            esc_notice = unblocker.latest_terminal_notice(store, job_id, fp)
+            esc_notice = unblocker.card_notice(store, job_id, 'merge_blocked', raw_detail)
             if esc_notice:
                 message = _clean_text(esc_notice, limit=360) or message
         if ticket.get('error') != message or not ticket.get('needs_attention') or ticket.get('progress') != 'Fusion bloquée':
@@ -1466,6 +1475,7 @@ def sync_board(
     merge_launcher=None,
     ideas_launcher=None,
     unblock_launcher=None,
+    publish_pr_launcher=None,
     _allow_repass=True,
     _already_launched=None,
     _open_prs_cache=None,
@@ -1497,6 +1507,7 @@ def sync_board(
     to_merge = []
     to_generate_ideas = []
     to_unblock = []
+    to_publish_pr = []
     feedback_error_ids = set()
     open_prs_cache = _open_prs_cache if _open_prs_cache is not None else {}
     pre_launched = set(_already_launched or ())
@@ -1591,7 +1602,7 @@ def sync_board(
                 job_id = ticket.get('job_id')
                 if not job_id:
                     continue
-                if job_id in feedback_error_ids:
+                if job_id in feedback_error_ids or job_id in to_publish_pr:
                     continue
                 try:
                     job_data = store.job(job_id)
@@ -1672,6 +1683,13 @@ def sync_board(
                         resumed.append(job_id)
                     elif job_data['state'] in ('queued', 'retry', 'design_resume', 'verify_resume'):
                         resumed.append(job_id)
+                    elif job_data['state'] in ('verified', 'approved', 'pr_opened'):
+                        jp = store.job_pr(job_id)
+                        failed_task_prs = [pr for pr in store.task_prs(job_id) if pr.get('state') == 'error']
+                        if (jp and jp.get('state') == 'error') or failed_task_prs:
+                            ticket['progress'] = 'Publication de la PR…'
+                            to_publish_pr.append(job_id)
+                            resumed.append(job_id)
                     continue
 
                 task_paused = bool(ticket.get('paused')) or pause.is_paused(
@@ -1717,7 +1735,7 @@ def sync_board(
                 job_id = ticket.get('job_id')
                 if not job_id:
                     continue
-                if job_id in feedback_error_ids:
+                if job_id in feedback_error_ids or job_id in to_publish_pr:
                     continue
                 try:
                     job_data = store.job(job_id)
@@ -1820,9 +1838,13 @@ def sync_board(
                     if ideas.should_auto_generate(store, proj_name, profile, tickets):
                         to_generate_ideas.append(proj_name)
 
-                # Step G: Auto-unblock failed / interrupted / merge-blocked tasks up to unblock_max_parallel
+                # Step G: Auto-unblock failed / interrupted / merge-blocked / pr-error tasks up to unblock_max_parallel
                 for candidate in unblocker.find_next_blocked_batch(store, tickets):
-                    if candidate['job_id'] in to_launch or candidate['job_id'] in pre_launched:
+                    if (
+                        candidate['job_id'] in to_launch
+                        or candidate['job_id'] in pre_launched
+                        or candidate['job_id'] in to_publish_pr
+                    ):
                         continue
                     to_unblock.append(candidate['job_id'])
                     _, target_ticket = _find_ticket(tickets, job_id=candidate['job_id'])
@@ -1836,7 +1858,13 @@ def sync_board(
         finally:
             _SYNCING.active = False
 
-    if launcher is None or merge_launcher is None or ideas_launcher is None or unblock_launcher is None:
+    if (
+        launcher is None
+        or merge_launcher is None
+        or ideas_launcher is None
+        or unblock_launcher is None
+        or publish_pr_launcher is None
+    ):
         from . import desk_tasks
 
     spawn = launcher if launcher is not None else (lambda jid: desk_tasks.launch(store, 'run', jid))
@@ -1845,6 +1873,14 @@ def sync_board(
         launched.append(job_id)
 
     if launch:
+        spawn_publish_pr = (
+            publish_pr_launcher
+            if publish_pr_launcher is not None
+            else (lambda jid: desk_tasks.launch(store, 'publish_pr', jid))
+        )
+        for jid in to_publish_pr:
+            spawn_publish_pr(jid)
+
         spawn_merge = (
             merge_launcher
             if merge_launcher is not None
@@ -1897,6 +1933,7 @@ def sync_board(
             merge_launcher=merge_launcher,
             ideas_launcher=ideas_launcher,
             unblock_launcher=unblock_launcher,
+            publish_pr_launcher=publish_pr_launcher,
             _allow_repass=False,
             _already_launched=pre_launched | set(launched),
             _open_prs_cache=open_prs_cache,

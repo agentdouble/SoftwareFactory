@@ -95,7 +95,7 @@ MERGE_CONFLICT = obj({
 })
 UNBLOCK_DIAGNOSIS = obj({
     'category': {'type': 'string', 'enum': ['sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human']},
-    'action': {'type': 'string', 'enum': ['fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'escalate_human']},
+    'action': {'type': 'string', 'enum': ['fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'republish_pr', 'escalate_human']},
     'summary': STRING,
     'sf_fix_instructions': STRING,
     'sf_test_modules': array(STRING),

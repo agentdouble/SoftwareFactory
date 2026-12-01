@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import allocation, kanban, merge_queue, pause, providers, pull_inbox, sandbox_env, usage
+from . import allocation, kanban, merge_queue, pause, providers, pull_inbox, sandbox_env, task_prs, usage
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
@@ -38,7 +38,7 @@ CORE_SF_TEST_MODULES = (
 )
 TEST_TIMEOUT_SECONDS = 420
 VALID_CATEGORIES = frozenset({'sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human'})
-VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'escalate_human'})
+VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'republish_pr', 'escalate_human'})
 
 
 def _utc_now():
@@ -300,6 +300,8 @@ def active_label_for_job(store, job_id):
 def _normalize_detail(text):
     cleaned = str(text or '').strip()
     cleaned = re.sub(r'attempt-\d+-\d+', 'attempt-N', cleaned)
+    cleaned = re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z', '<ts>', cleaned)
+    cleaned = re.sub(r'\b[0-9A-Fa-f]{3,8}(?::[0-9A-Fa-f]{3,8}){2,}\b', '<req-id>', cleaned)
     cleaned = re.sub(r'/Users/[^/\s]+/[^\s]+', '<path>', cleaned)
     cleaned = re.sub(r'\b[0-9a-f]{12,40}\b', '<sha>', cleaned)
     return ' '.join(cleaned.split())[:260]
@@ -390,6 +392,35 @@ def _blocked_merge_info(store, ticket):
     }
 
 
+def _pr_error_info(store, job_data):
+    if job_data.get('state') not in ('verified', 'approved', 'pr_opened'):
+        return None
+    job_id = job_data['id']
+    jp = store.job_pr(job_id)
+    if jp and jp.get('state') == 'error':
+        detail = str(jp.get('error') or '').strip() or 'Erreur de publication de la PR'
+        return {
+            'mode': 'single',
+            'branch': jp.get('branch') or '',
+            'detail': detail,
+            'job_pr': jp,
+            'task_prs': [],
+        }
+    task_prs_rows = store.task_prs(job_id)
+    failed_prs = [row for row in task_prs_rows if row.get('state') == 'error']
+    if failed_prs:
+        first = failed_prs[0]
+        detail = str(first.get('error') or '').strip() or f"Erreur de publication de la PR ({first.get('task') or ''})"
+        return {
+            'mode': 'per_task',
+            'branch': '',
+            'detail': detail,
+            'job_pr': jp,
+            'task_prs': failed_prs,
+        }
+    return None
+
+
 def blocked_candidates(store, tickets=None):
     candidates = []
     seen_jobs = set()
@@ -466,6 +497,22 @@ def blocked_candidates(store, tickets=None):
                 'ticket_id': ticket.get('id') if ticket else None,
                 'paused': bool(ticket.get('paused')) if ticket else False,
             })
+        elif state in ('verified', 'approved', 'pr_opened'):
+            pr_error = _pr_error_info(store, job_data)
+            if pr_error is not None:
+                detail = pr_error['detail']
+                candidates.append({
+                    'job_id': job_id,
+                    'project': job_data['project'],
+                    'kind': 'pr_error',
+                    'detail': detail,
+                    'fingerprint': failure_fingerprint(job_id, 'pr_error', detail),
+                    'error_signature': shared_error_signature('pr_error', detail),
+                    'merge_info': None,
+                    'pr_error_info': pr_error,
+                    'ticket_id': ticket.get('id') if ticket else None,
+                    'paused': bool(ticket.get('paused')) if ticket else False,
+                })
     return candidates
 
 
@@ -548,15 +595,24 @@ def _record_run(
 
 
 def _candidate_phase(candidate):
-    return 'merge' if candidate.get('kind') == 'merge_blocked' else 'build'
+    kind = candidate.get('kind')
+    if kind == 'merge_blocked':
+        return 'merge'
+    if kind == 'pr_error':
+        return 'pr_publish'
+    return 'build'
 
 
 def _run_phase(row):
     kind = str(row.get('kind') or '').strip()
     if kind == 'merge_blocked':
         return 'merge'
+    if kind == 'pr_error':
+        return 'pr_publish'
     if kind:
         return 'build'
+    if row.get('action') == 'republish_pr' or row.get('state') == 'republished_pr':
+        return 'pr_publish'
     if (
         row.get('category') == 'merge_blocked'
         or row.get('action') == 'requeue_merge'
@@ -567,8 +623,11 @@ def _run_phase(row):
     if report_path.is_file():
         try:
             report = json.loads(report_path.read_text(encoding='utf-8'))
-            if isinstance(report, dict) and (report.get('kind') == 'merge_blocked' or report.get('merge_info')):
-                return 'merge'
+            if isinstance(report, dict):
+                if report.get('kind') == 'pr_error':
+                    return 'pr_publish'
+                if report.get('kind') == 'merge_blocked' or report.get('merge_info'):
+                    return 'merge'
         except (OSError, ValueError):
             pass
     return 'build'
@@ -638,6 +697,79 @@ def latest_terminal_notice(store, job_id, fingerprint):
 latest_escalation_notice = latest_terminal_notice
 
 
+def _cap_limit_reason(store, job_id, fp, detail, *, settings, phase_history, current_roles_sig):
+    same_fp = [row for row in phase_history if row.get('fingerprint') == fp]
+
+    def _is_internal_crash(row):
+        return row.get('state') == 'failed' and not row.get('category') and not row.get('action')
+
+    def _is_superseded_escalation(row):
+        return _escalation_superseded_by_provider_change(store, job_id, row, current_roles_sig)
+
+    same_fp_crashes = [row for row in same_fp if _is_internal_crash(row)]
+    same_fp_fixed_sf = [row for row in same_fp if row.get('state') == 'fixed_sf']
+    same_fp_effective = [
+        row
+        for row in same_fp
+        if not _is_internal_crash(row)
+        and row.get('state') != 'fixed_sf'
+        and not _is_superseded_escalation(row)
+    ]
+    non_sf_fix = [
+        row
+        for row in phase_history
+        if row.get('state') != 'fixed_sf'
+        and not _is_internal_crash(row)
+        and not _is_superseded_escalation(row)
+    ]
+    max_attempts = settings['max_attempts_per_job']
+    phase_limit = max_attempts + 2
+    total_limit = phase_limit * 3
+    short_detail = kanban._clean_text(detail, limit=180)
+    suffix = f' — {short_detail}' if short_detail else ''
+
+    if len(same_fp_effective) >= max_attempts:
+        return f"Débloqueur · même blocage non résolu ({len(same_fp_effective)}/{max_attempts}){suffix}"
+    if len(same_fp_fixed_sf) >= phase_limit:
+        return f"Débloqueur · plafond de correctifs SF atteint ({len(same_fp_fixed_sf)}/{phase_limit}){suffix}"
+    if len(same_fp_crashes) >= phase_limit:
+        return f"Débloqueur · erreurs internes répétées ({len(same_fp_crashes)}/{phase_limit}){suffix}"
+    if len(non_sf_fix) >= phase_limit:
+        return f"Débloqueur · plafond d’interventions atteint ({len(non_sf_fix)}/{phase_limit}){suffix}"
+    if len(phase_history) >= total_limit:
+        return f"Débloqueur · plafond global atteint ({len(phase_history)}/{total_limit}){suffix}"
+    return None
+
+
+def card_notice(store, job_id, kind, detail, *, cfg=None):
+    if not job_id:
+        return None
+    fp = failure_fingerprint(job_id, kind, detail)
+    notice = latest_terminal_notice(store, job_id, fp)
+    if notice:
+        return notice
+    settings = cfg if cfg is not None else policy(store)
+    if not settings['enabled']:
+        return None
+    history = list_runs(store, job_id=job_id, limit=50)
+    if not history:
+        return None
+    phase = _candidate_phase({'kind': kind})
+    phase_history = [row for row in history if _run_phase(row) == phase]
+    if not phase_history:
+        return None
+    current_roles_sig = providers.roles_signature(store)
+    return _cap_limit_reason(
+        store,
+        job_id,
+        fp,
+        detail,
+        settings=settings,
+        phase_history=phase_history,
+        current_roles_sig=current_roles_sig,
+    )
+
+
 def should_auto_unblock(store, candidate, *, cfg=None, now=None):
     settings = cfg if cfg is not None else policy(store)
     if not settings['enabled']:
@@ -672,38 +804,15 @@ def should_auto_unblock(store, candidate, *, cfg=None, now=None):
         for row in same_fp
     ):
         return False
-
-    def _is_internal_crash(row):
-        return row.get('state') == 'failed' and not row.get('category') and not row.get('action')
-
-    def _is_superseded_escalation(row):
-        return _escalation_superseded_by_provider_change(store, job_id, row, current_roles_sig)
-
-    same_fp_crashes = [row for row in same_fp if _is_internal_crash(row)]
-    same_fp_fixed_sf = [row for row in same_fp if row.get('state') == 'fixed_sf']
-    same_fp_effective = [
-        row
-        for row in same_fp
-        if not _is_internal_crash(row)
-        and row.get('state') != 'fixed_sf'
-        and not _is_superseded_escalation(row)
-    ]
-    if len(same_fp_effective) >= settings['max_attempts_per_job']:
-        return False
-    if len(same_fp_fixed_sf) >= settings['max_attempts_per_job'] + 2:
-        return False
-    if len(same_fp_crashes) >= settings['max_attempts_per_job'] + 2:
-        return False
-    non_sf_fix = [
-        row
-        for row in phase_history
-        if row.get('state') != 'fixed_sf'
-        and not _is_internal_crash(row)
-        and not _is_superseded_escalation(row)
-    ]
-    if len(non_sf_fix) >= settings['max_attempts_per_job'] + 2:
-        return False
-    if len(phase_history) >= (settings['max_attempts_per_job'] + 2) * 3:
+    if _cap_limit_reason(
+        store,
+        job_id,
+        fp,
+        candidate.get('detail', ''),
+        settings=settings,
+        phase_history=phase_history,
+        current_roles_sig=current_roles_sig,
+    ):
         return False
     return True
 
@@ -900,6 +1009,7 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
         for row in list_runs(store, job_id=job_id, limit=8)
     ]
 
+    include_pr_info = bool(merge_info or candidate.get('kind') == 'pr_error')
     return {
         'target': {
             'job_id': job_id,
@@ -914,8 +1024,9 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             'feedback': job_data.get('feedback') or candidate['detail'],
             'request': str(job_data.get('request') or '')[:1500],
             'merge_info': merge_info,
-            'job_pr': store.job_pr(job_id) if merge_info else None,
-            'task_prs': store.task_prs(job_id) if merge_info else None,
+            'pr_error_info': candidate.get('pr_error_info'),
+            'job_pr': store.job_pr(job_id) if include_pr_info else None,
+            'task_prs': store.task_prs(job_id) if include_pr_info else None,
             'plan_summary': plan_summary if merge_info else None,
             'job_snapshot_roles': (job_data.get('profile') or {}).get('roles'),
             'current_role_settings': providers.role_preferences(store),
@@ -1434,6 +1545,63 @@ def _requeue_merge_targets(store, candidates_by_job, job_ids, *, ignore_pause=Fa
     return requeued
 
 
+def _publish_pr_job(store, job_id, *, fresh_process=False, sf_repo=None):
+    if fresh_process and sf_repo is not None and (Path(sf_repo) / 'softwarefactory' / 'desk_tasks.py').is_file():
+        env = dict(os.environ)
+        sf_root = str(Path(sf_repo).resolve())
+        existing_pp = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = f'{sf_root}{os.pathsep}{existing_pp}' if existing_pp else sf_root
+        subprocess.run(
+            [sys.executable, '-m', 'softwarefactory.desk_tasks', str(store.home), 'publish_pr', str(job_id)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        return
+    task_prs.publish_pending(store, job_id)
+
+
+def _republish_pr_targets(store, candidates_by_job, job_ids, *, ignore_pause=False, fresh_process=False, sf_repo=None):
+    republished = []
+    seen = set()
+    for jid in job_ids:
+        if not jid or jid in seen:
+            continue
+        seen.add(jid)
+        cand = candidates_by_job.get(jid)
+        try:
+            job_data = store.job(jid)
+        except FactoryError:
+            continue
+        if not ignore_pause and (
+            (cand and cand.get('paused'))
+            or pause.is_paused(
+                store,
+                job_data['project'],
+                repo=(job_data.get('profile') or {}).get('repo'),
+                job_id=jid,
+            )
+        ):
+            continue
+        if controller_present(store.home, jid):
+            continue
+        if _pr_error_info(store, job_data) is None:
+            continue
+        try:
+            _publish_pr_job(store, jid, fresh_process=fresh_process, sf_repo=sf_repo)
+        except (FactoryError, OSError, ValueError, subprocess.SubprocessError):
+            continue
+        try:
+            refreshed = store.job(jid)
+        except FactoryError:
+            continue
+        if _pr_error_info(store, refreshed) is None:
+            republished.append(jid)
+    return republished
+
+
 def _update_ticket_notice(store, job_id, *, error_message=None, kanban_file=None):
     path = kanban.configured_file(store, kanban_file)
     if path is None or not path.exists():
@@ -1563,7 +1731,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
             try:
                 diag_prompt = (
                     'Act as the SoftwareFactory Unblocker (Ops Doctor) inspecting a blocked or failed task '
-                    '(including blocked merges in the Merge column).\n'
+                    '(including blocked merges in the Merge column and verified tasks with PR publication errors `kind="pr_error"`).\n'
                     'You are running in a read-only checkout of '
                     + ('SoftwareFactory itself (you can read softwarefactory/*.py to confirm framework bugs).'
                        if resolved_sf_repo is not None
@@ -1571,7 +1739,7 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     + '\n'
                     'Diagnose the true root cause from the events, logs, and code, then choose ONE action:\n'
                     '- fix_sf: ONLY when the root cause is a real bug in SoftwareFactory itself (sandbox, permissions, '
-                    'pull_inbox, pr_verification, merge_queue, project_memory, kanban, providers, previews, etc.) '
+                    'pull_inbox, pr_verification, merge_queue, task_prs, github, project_memory, kanban, providers, previews, etc.) '
                     'AND softwarefactory_repo is available. '
                     'Include concrete sf_fix_instructions, sf_test_modules, clean resume_feedback, and any related_job_ids '
                     'in other_blocked_jobs affected by the exact same SF bug.\n'
@@ -1585,6 +1753,8 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                     'or diminishing edge cases), prefer escalate_human with a concise French summary instead of endlessly adding attempts.\n'
                     '- requeue_merge: blocked merge caused by a transient GitHub/network/merge-ref issue or conflict '
                     'that the merge agent can now retry cleanly.\n'
+                    '- republish_pr: verified/approved job whose PR publication failed (kind="pr_error") due to a transient '
+                    'GitHub/network/GraphQL error that can be retried cleanly via task_prs.publish_pending without re-running the job.\n'
                     '- escalate_human: genuine product ambiguity, semantic merge conflict needing a product choice, '
                     'missing credentials/secrets, external account issue, '
                     'or contradiction requiring a human decision. Provide a clear concise French human_message.\n'
@@ -1694,10 +1864,38 @@ def run(factory, job_id=None, *, kanban_file=None, force=False, auto_fix_sf=None
                             ignore_pause=bool(force),
                         )
                         resumed_jobs.extend(merge_requeued)
+                        pr_republished = _republish_pr_targets(
+                            store,
+                            candidates_by_job,
+                            [jid for jid in target_ids if jid not in resumed_jobs],
+                            ignore_pause=bool(force),
+                            fresh_process=True,
+                            sf_repo=resolved_sf_repo,
+                        )
+                        resumed_jobs.extend(pr_republished)
                     else:
                         state = fix_result['state']
                         notice = f"Débloqueur · {error or summary}"
                         _update_ticket_notice(store, target_job_id, error_message=notice, kanban_file=kanban_file)
+
+            elif action == 'republish_pr' or (action == 'resume_job' and candidate.get('kind') == 'pr_error'):
+                target_ids = [target_job_id, *diagnosis['related_job_ids'], *same_error_siblings]
+                resumed_jobs = _republish_pr_targets(
+                    store,
+                    candidates_by_job,
+                    target_ids,
+                    ignore_pause=bool(force),
+                )
+                if resumed_jobs:
+                    state = 'republished_pr'
+                else:
+                    state = 'republish_failed'
+                    latest_pr_err = _pr_error_info(store, store.job(target_job_id))
+                    error = (
+                        latest_pr_err['detail']
+                        if latest_pr_err is not None
+                        else f'Impossible de republier la PR pour {target_job_id}.'
+                    )
 
             elif action == 'resume_job':
                 clean_note = diagnosis['resume_feedback'] or f'Reprise guidée par le Débloqueur : {summary}'
