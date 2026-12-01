@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,50 @@ from .time_budget import can_resume_timeout, deadline_for, legacy_default
 
 
 _COMPACT_REGRESSION_FIELDS = ('id', 'criterion', 'stage', 'state', 'expected', 'observed', 'recreated')
+_CONFLICT_MARKER_RE = re.compile(r'^(?:<{7}(?:\s|$)|={7}$|>{7}(?:\s|$))', re.M)
+
+
+def _is_ancestor(repo, ancestor, descendant):
+    return (
+        subprocess.run(
+            ['git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo),
+             'merge-base', '--is-ancestor', ancestor, descendant],
+            capture_output=True,
+            timeout=120,
+        ).returncode
+        == 0
+    )
+
+
+def _latest_target_base(profile):
+    repo = profile.get('repo')
+    branch = profile.get('branch')
+    if not repo or not branch or not Path(repo).is_dir():
+        return None
+    if branch == DEV or profile.get('production_branch'):
+        try:
+            return development_base(repo)
+        except FactoryError:
+            pass
+    try:
+        return git(repo, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
+    except FactoryError:
+        return None
+
+
+def _conflicted_marker_files(tree, paths):
+    leftover = []
+    for rel in paths:
+        target = Path(tree) / rel
+        if not target.is_file():
+            continue
+        try:
+            content = target.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if _CONFLICT_MARKER_RE.search(content):
+            leftover.append(rel)
+    return leftover
 
 
 def _reviewer_proof_rows(measured):
@@ -443,16 +488,196 @@ class Factory:
                     verify_pull_requests(self.store, updated, lock_fd)
                     return self.status(job)
 
+    def _resolve_sync_conflicts(self, job, bare, folder, lock_fd, deadline, candidate, latest_base, revisions):
+        key = job['id']
+        profile = job['profile']
+        branch = profile['branch']
+        sync_tree = folder / 'base-sync'
+        git(bare, 'worktree', 'add', '--detach', sync_tree, candidate)
+        try:
+            merge_proc = subprocess.run(
+                ['git', '-c', 'core.hooksPath=/dev/null', '-C', str(sync_tree),
+                 'merge', '--no-commit', '--no-ff', latest_base],
+                capture_output=True,
+                timeout=120,
+            )
+            conflicted = [
+                p for p in git(sync_tree, 'diff', '--name-only', '--diff-filter=U').splitlines()
+                if p.strip()
+            ]
+            if merge_proc.returncode and not conflicted:
+                detail = (
+                    merge_proc.stderr.decode(errors='replace').strip()
+                    or merge_proc.stdout.decode(errors='replace').strip()
+                    or 'git merge: échec'
+                )
+                raise FactoryError(f'synchronisation de base impossible ({branch}): {detail}')
+            if conflicted:
+                latest_revision = revisions[-1] if revisions else ''
+                sync_context = json.dumps(
+                    {
+                        'project': job['project'],
+                        'target_branch': branch,
+                        'old_base': job['base'],
+                        'new_base': latest_base,
+                        'conflicted_files': conflicted,
+                        'request': job['request'],
+                        'latest_revision': latest_revision,
+                    },
+                    ensure_ascii=False,
+                )
+                prompt = (
+                    f'Resolve ONLY the git merge conflicts in the listed conflicted files caused by syncing this '
+                    f'candidate onto the latest {branch} commit ({latest_base[:12]}). '
+                    'Preserve BOTH the newer target-branch changes and the existing candidate changes '
+                    '(taking latest_revision into account when relevant). '
+                    'Do NOT leave any conflict markers (<<<<<<<, =======, >>>>>>>). '
+                    'Do NOT modify unrelated files, do NOT run git commit or git push, and do NOT launch other agents. '
+                    'Leave the resolved files in this checkout; the controller stages and commits the merge.\n'
+                    'Merge context:\n' + sync_context
+                )
+                self._invoke(
+                    key,
+                    'worker',
+                    'base-sync',
+                    prompt,
+                    sync_tree,
+                    folder / 'worker-base-sync',
+                    deadline,
+                    lock_fd,
+                    profile['model'],
+                )
+                leftover = _conflicted_marker_files(sync_tree, conflicted)
+                if leftover:
+                    raise FactoryError(
+                        f'marqueurs de conflit restants après résolution ({branch}): {", ".join(leftover)}'
+                    )
+            git(sync_tree, 'add', '-A')
+            remaining = [
+                p for p in git(sync_tree, 'diff', '--name-only', '--diff-filter=U').splitlines()
+                if p.strip()
+            ]
+            if remaining:
+                raise FactoryError(
+                    f'fichiers non fusionnés restants après résolution ({branch}): {", ".join(remaining)}'
+                )
+            has_merge_head = (
+                subprocess.run(
+                    ['git', '-c', 'core.hooksPath=/dev/null', '-C', str(sync_tree),
+                     'rev-parse', '-q', '--verify', 'MERGE_HEAD'],
+                    capture_output=True,
+                    timeout=120,
+                ).returncode
+                == 0
+            )
+            if has_merge_head:
+                git(sync_tree, 'commit', '--no-edit', '-m', f'Sync {branch} ({latest_base[:12]})')
+            merged = git(sync_tree, 'rev-parse', 'HEAD')
+            if not (_is_ancestor(bare, candidate, merged) and _is_ancestor(bare, latest_base, merged)):
+                raise FactoryError(
+                    f'le commit de synchronisation ({merged[:12]}) ne préserve pas les deux parents'
+                )
+            return merged
+        finally:
+            try:
+                git(bare, 'worktree', 'remove', '--force', sync_tree)
+            except FactoryError:
+                shutil.rmtree(sync_tree, ignore_errors=True)
+                try:
+                    git(bare, 'worktree', 'prune')
+                except FactoryError:
+                    pass
+
+    def _sync_revision_base(self, job, bare, folder, lock_fd, deadline, revisions=None):
+        key = job['id']
+        profile = job['profile']
+        old_base = job['base']
+        latest_base = _latest_target_base(profile)
+        if not latest_base or latest_base == old_base:
+            return False
+        git(bare, 'fetch', '--no-tags', profile['repo'], latest_base)
+        if not _is_ancestor(bare, old_base, latest_base):
+            return False
+        candidate = job.get('candidate')
+        if not candidate:
+            self.store.record(
+                key,
+                'base_synced',
+                json.dumps({'old_base': old_base, 'new_base': latest_base}),
+                base=latest_base,
+            )
+            job['base'] = latest_base
+            return True
+        if candidate == old_base:
+            self.store.record(
+                key,
+                'base_synced',
+                json.dumps({'old_base': old_base, 'new_base': latest_base, 'candidate': latest_base}),
+                base=latest_base,
+                candidate=latest_base,
+            )
+            job['base'] = latest_base
+            job['candidate'] = latest_base
+            return True
+        if _is_ancestor(bare, latest_base, candidate):
+            self.store.record(
+                key,
+                'base_synced',
+                json.dumps({'old_base': old_base, 'new_base': latest_base, 'candidate': candidate}),
+                base=latest_base,
+            )
+            job['base'] = latest_base
+            return True
+        merge_args = ['merge-tree', '--write-tree']
+        if _is_ancestor(bare, old_base, candidate):
+            merge_args.append('--merge-base=' + old_base)
+        merge_args.extend([latest_base, candidate])
+        try:
+            tree = git(bare, *merge_args).splitlines()[0].strip()
+            merged = git(
+                bare,
+                'commit-tree',
+                tree,
+                '-p',
+                candidate,
+                '-p',
+                latest_base,
+                '-m',
+                f"Sync {profile['branch']} ({latest_base[:12]})",
+            )
+        except FactoryError:
+            if revisions is None:
+                revisions = [e['detail'] for e in self.store.events(key) if e['kind'] == 'revision_requested']
+            merged = self._resolve_sync_conflicts(
+                job, bare, folder, lock_fd, deadline, candidate, latest_base, revisions
+            )
+        git(bare, 'update-ref', f'refs/sfactory/base_sync/{merged}', merged)
+        self.store.record(
+            key,
+            'base_synced',
+            json.dumps({'old_base': old_base, 'new_base': latest_base, 'candidate': merged}),
+            base=latest_base,
+            candidate=merged,
+        )
+        job['base'] = latest_base
+        job['candidate'] = merged
+        return True
+
     def _attempt(self, job, bare, folder, lock_fd, deadline, previous):
         key = job['id']
         profile = job['profile']
+        events = self.store.events(key)
+        user_notes = [e['detail'] for e in events if e['kind'] == 'user_note']
+        revisions = [e['detail'] for e in events if e['kind'] == 'revision_requested']
+        base_synced = False
+        if revisions:
+            base_synced = self._sync_revision_base(job, bare, folder, lock_fd, deadline, revisions)
+            if base_synced:
+                events = self.store.events(key)
         base = job['candidate'] or job['base']
         workspace = folder / 'integration'
         git(bare, 'worktree', 'add', '--detach', workspace, base)
         plan = job['plan']
-        events = self.store.events(key)
-        user_notes = [e['detail'] for e in events if e['kind'] == 'user_note']
-        revisions = [e['detail'] for e in events if e['kind'] == 'revision_requested']
         pending_revision = None
         for ev in reversed(events):
             if ev['kind'] in (
@@ -462,6 +687,8 @@ class Factory:
                 if ev['kind'] == 'revision_requested':
                     pending_revision = ev['detail']
                 break
+        if base_synced and pending_revision is None and revisions:
+            pending_revision = revisions[-1]
         revision_selected = None
         previous_plan = None
         if pending_revision and plan is not None and job['candidate']:
@@ -681,7 +908,10 @@ class Factory:
             retry_owners(self.store.events(key)) if job['candidate'] else None
         )
         complete = {t['id'] for t in plan['tasks'] if selected is not None and t['id'] not in selected}
-        if job['state'] in ('design_resume', 'verify_resume') or (previous and job['candidate'] and (previous / 'verify').is_dir()):
+        if not base_synced and (
+            job['state'] in ('design_resume', 'verify_resume')
+            or (previous and job['candidate'] and (previous / 'verify').is_dir())
+        ):
             complete = {t['id'] for t in plan['tasks']}
         if git(workspace, 'rev-parse', 'HEAD') != base or git(workspace, 'status', '--porcelain'):
             git(workspace, 'reset', '--hard', base)
@@ -792,6 +1022,8 @@ class Factory:
             (e['detail'] for e in reversed(events) if e['kind'] == 'review_started' and e.get('detail') not in ('', sha, job['base'])),
             None,
         )
+        if previous_reviewed_sha and not _is_ancestor(bare, job['base'], previous_reviewed_sha):
+            previous_reviewed_sha = None
         inspection = 'Inspect git diff and actual code.'
         if previous_reviewed_sha:
             inspection += (

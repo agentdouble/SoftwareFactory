@@ -188,6 +188,103 @@ class _RevisionAgent:
         raise AssertionError(f'rôle inattendu: {role}')
 
 
+def _commit_on_dev(repo: Path, files: dict[str, str], message: str) -> str:
+    git(repo, 'checkout', 'dev')
+    for name, content in files.items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding='utf-8')
+    git(repo, 'add', '-A')
+    git(
+        repo,
+        '-c', 'user.name=Test',
+        '-c', 'user.email=test@example.invalid',
+        'commit', '-m', message,
+    )
+    return git(repo, 'rev-parse', 'HEAD')
+
+
+class _BaseSyncAgent:
+    def __init__(self, *, mode='clean'):
+        self.mode = mode
+        self.calls = []
+        self.worker_seen_metrics = []
+        self.sync_prompts = []
+        self.sync_saw_conflict_markers = False
+        self.reviewer_prompts = []
+
+    def invoke(self, role, prompt, checkout, output, deadline, lock_fd, model):
+        output.mkdir(parents=True, exist_ok=True)
+        self.calls.append((role, output.name))
+        if role == 'coordinator':
+            if self.mode == 'conflict':
+                return {
+                    'question': '',
+                    'criteria': ['app.txt mis à jour'],
+                    'tasks': [
+                        {
+                            'id': 'app',
+                            'instructions': 'Mettre à jour app.txt',
+                            'files': ['app.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                        }
+                    ],
+                    'checks': [[sys.executable, '-B', '-c', "assert 'candidate-' in open('app.txt').read()"]],
+                    'proofs': [],
+                    'recreated_journeys': [],
+                }
+            return {
+                'question': '',
+                'criteria': ['UI prête'],
+                'tasks': [
+                    {
+                        'id': 'ui',
+                        'instructions': 'Écrire ui.txt',
+                        'files': ['ui.txt'],
+                        'depends_on': [],
+                        'visual': False,
+                    }
+                ],
+                'checks': [[sys.executable, '-B', '-c', "assert open('ui.txt').read().strip().startswith('btn:')"]],
+                'proofs': [],
+                'recreated_journeys': [],
+            }
+        if role == 'revision-router':
+            task = 'app' if self.mode == 'conflict' else 'ui'
+            return {'tasks': [task], 'replan': False, 'reason': 'Mise à jour ciblée.'}
+        if role == 'worker':
+            if output.name == 'worker-base-sync':
+                self.sync_prompts.append(prompt)
+                conflicted_text = (checkout / 'app.txt').read_text(encoding='utf-8')
+                self.sync_saw_conflict_markers = '<<<<<<<' in conflicted_text and '>>>>>>>' in conflicted_text
+                (checkout / 'app.txt').write_text('dev-metrics\ncandidate-v1\n', encoding='utf-8')
+                return 'ok'
+            if output.name == 'worker-app':
+                current = (checkout / 'app.txt').read_text(encoding='utf-8')
+                if 'dev-metrics' in current:
+                    (checkout / 'app.txt').write_text('dev-metrics\ncandidate-v2\n', encoding='utf-8')
+                else:
+                    (checkout / 'app.txt').write_text('candidate-v1\n', encoding='utf-8')
+                return 'ok'
+            if output.name == 'worker-ui':
+                metrics_file = checkout / 'metrics.txt'
+                self.worker_seen_metrics.append(metrics_file.read_text(encoding='utf-8').strip() if metrics_file.is_file() else None)
+                if metrics_file.is_file() and 'withMetrics' in prompt:
+                    (checkout / 'ui.txt').write_text('btn:gauche+metrics\n', encoding='utf-8')
+                else:
+                    (checkout / 'ui.txt').write_text('btn:gauche\n', encoding='utf-8')
+                return 'ok'
+        if role == 'reviewer':
+            self.reviewer_prompts.append(prompt)
+            criteria = json.loads(prompt.split('\nCriteria: ', 1)[1].split('\n', 1)[0])
+            return {
+                'results': [{'criterion': c, 'passed': True, 'evidence': 'vérifié'} for c in criteria],
+                'findings': [],
+            }
+        raise AssertionError(f'rôle inattendu: {role}')
+
+
 class RevisionWorkflowTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -423,6 +520,111 @@ class RevisionWorkflowTest(unittest.TestCase):
         self.assertNotIn('review_feedback', card1)
         self.assertTrue(card1['needs_attention'])
         self.assertIn('fusionnée', card1['error'])
+
+    def test_revise_syncs_clean_dev_advance_and_keeps_diff_clean(self):
+        agent = _BaseSyncAgent(mode='clean')
+        factory = Factory(self.home, agent=agent)
+        factory.register('demo', self.repo)
+        job = factory.submit('demo', 'Créer UI', 'manual:sync-clean')
+
+        first = factory.run(job)
+        self.assertEqual('verified', first['state'])
+        old_base = first['base']
+        first_sha = first['candidate']
+        bare = self.home / 'runs' / job / 'objects.git'
+
+        new_dev = _commit_on_dev(self.repo, {'metrics.txt': 'withMetrics=enabled\n'}, 'add metrics on dev')
+        self.assertNotEqual(old_base, new_dev)
+
+        agent.calls.clear()
+        factory.revise(job, 'Intégrer withMetrics dans ui.txt')
+        second = factory.run(job)
+        self.assertEqual('verified', second['state'])
+        self.assertEqual(new_dev, second['base'])
+
+        sync_events = [json.loads(e['detail']) for e in second['events'] if e['kind'] == 'base_synced']
+        self.assertEqual(1, len(sync_events))
+        self.assertEqual(old_base, sync_events[0]['old_base'])
+        self.assertEqual(new_dev, sync_events[0]['new_base'])
+        sync_sha = sync_events[0]['candidate']
+        parents = git(bare, 'rev-list', '--parents', '-n', '1', sync_sha).split()[1:]
+        self.assertEqual([first_sha, new_dev], parents)
+
+        self.assertEqual([None, 'withMetrics=enabled'], agent.worker_seen_metrics)
+        self.assertEqual('withMetrics=enabled', git(bare, 'show', f"{second['candidate']}:metrics.txt"))
+        self.assertEqual('btn:gauche+metrics', git(bare, 'show', f"{second['candidate']}:ui.txt"))
+        self.assertEqual(['ui.txt'], git(bare, 'diff', '--name-only', second['base'], second['candidate']).splitlines())
+        self.assertNotIn('A prior review already inspected', agent.reviewer_prompts[-1])
+
+    def test_revise_syncs_conflicting_dev_advance_via_conflict_worker(self):
+        agent = _BaseSyncAgent(mode='conflict')
+        factory = Factory(self.home, agent=agent)
+        factory.register('demo', self.repo)
+        job = factory.submit('demo', 'Mettre à jour app.txt', 'manual:sync-conflict')
+
+        first = factory.run(job)
+        self.assertEqual('verified', first['state'])
+        first_sha = first['candidate']
+        bare = self.home / 'runs' / job / 'objects.git'
+
+        new_dev = _commit_on_dev(self.repo, {'app.txt': 'dev-metrics\n'}, 'conflicting dev update')
+
+        agent.calls.clear()
+        factory.revise(job, 'Conserver dev-metrics avec candidate-v2')
+        second = factory.run(job)
+        self.assertEqual('verified', second['state'])
+        self.assertEqual(new_dev, second['base'])
+        self.assertTrue(agent.sync_saw_conflict_markers)
+        self.assertEqual(1, len(agent.sync_prompts))
+        self.assertIn('app.txt', agent.sync_prompts[0])
+        self.assertIn('Conserver dev-metrics avec candidate-v2', agent.sync_prompts[0])
+
+        call_names = [name for _, name in agent.calls]
+        self.assertIn('worker-base-sync', call_names)
+        self.assertLess(call_names.index('worker-base-sync'), call_names.index('revision-router'))
+        self.assertLess(call_names.index('revision-router'), call_names.index('worker-app'))
+
+        sync_events = [json.loads(e['detail']) for e in second['events'] if e['kind'] == 'base_synced']
+        self.assertEqual(1, len(sync_events))
+        sync_sha = sync_events[0]['candidate']
+        parents = git(bare, 'rev-list', '--parents', '-n', '1', sync_sha).split()[1:]
+        self.assertEqual([first_sha, new_dev], parents)
+        self.assertEqual('dev-metrics\ncandidate-v1', git(bare, 'show', f'{sync_sha}:app.txt'))
+        self.assertEqual('dev-metrics\ncandidate-v2', git(bare, 'show', f"{second['candidate']}:app.txt"))
+        self.assertFalse(any((self.home / 'runs' / job).glob('attempt-*/base-sync')))
+
+    def test_resume_verify_only_on_failed_revision_syncs_dev_and_routes_revision(self):
+        agent = _BaseSyncAgent(mode='clean')
+        factory = Factory(self.home, agent=agent)
+        factory.register('demo', self.repo)
+        job = factory.submit('demo', 'Créer UI', 'manual:sync-verify-resume')
+
+        first = factory.run(job)
+        self.assertEqual('verified', first['state'])
+        first_sha = first['candidate']
+        bare = self.home / 'runs' / job / 'objects.git'
+
+        factory.revise(job, 'Intégrer withMetrics dans ui.txt')
+        factory.store.record(job, 'failed', 'revue en échec: withMetrics absent', state='failed', feedback='withMetrics absent')
+
+        new_dev = _commit_on_dev(self.repo, {'metrics.txt': 'withMetrics=enabled\n'}, 'add metrics after failure')
+
+        factory.resume(job, feedback='Base synchronisée sur le dernier dev', verify_only=True)
+        self.assertEqual('verify_resume', factory.store.job(job)['state'])
+
+        agent.calls.clear()
+        resumed = factory.run(job)
+        self.assertEqual('verified', resumed['state'])
+        self.assertEqual(new_dev, resumed['base'])
+
+        roles = [role for role, _ in agent.calls]
+        workers = [name for role, name in agent.calls if role == 'worker']
+        self.assertIn('revision-router', roles)
+        self.assertEqual(['worker-ui'], workers)
+        self.assertEqual('withMetrics=enabled', agent.worker_seen_metrics[-1])
+        self.assertEqual('btn:gauche+metrics', git(bare, 'show', f"{resumed['candidate']}:ui.txt"))
+        self.assertEqual(['ui.txt'], git(bare, 'diff', '--name-only', resumed['base'], resumed['candidate']).splitlines())
+        self.assertNotIn('A prior review already inspected', agent.reviewer_prompts[-1])
 
 
 if __name__ == '__main__':
