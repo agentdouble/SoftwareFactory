@@ -20,6 +20,7 @@ _FAILURE_MARKER = re.compile(
     r'|Test Case .* failed'
     r'|error\[E'
     r'|^\s*[×✕] '
+    r'|^\s*##\[error\]'
     r')'
 )
 _CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b)')
@@ -47,28 +48,7 @@ def _leading_indent(line):
     return len(line) - len(line.lstrip(' \t'))
 
 
-def _failure_excerpt(logfile, tail_limit=1200, max_excerpt=2400, max_scan=524288):
-    path = Path(logfile)
-    try:
-        size = path.stat().st_size
-        if size <= 0:
-            return ''
-        scan_limit = max(max_scan, tail_limit)
-        with path.open('rb') as log:
-            log.seek(max(0, size - scan_limit))
-            raw = log.read()
-    except OSError:
-        return ''
-
-    tail_raw = raw[-tail_limit:] if tail_limit > 0 else b''
-    tail = tail_raw.decode(errors='replace').strip()
-    if size <= tail_limit or max_excerpt <= 0:
-        return tail
-
-    text = raw.decode(errors='replace')
-    tail_decoded = tail_raw.decode(errors='replace')
-    tail_char_start = max(0, len(text) - len(tail_decoded))
-
+def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_excerpt):
     raw_lines = text.splitlines(keepends=True)
     lines = []
     line_starts = []
@@ -151,6 +131,58 @@ def _failure_excerpt(logfile, tail_limit=1200, max_excerpt=2400, max_scan=524288
     if not tail:
         return excerpt
     return f'{excerpt}{sep}{tail}'
+
+
+def failure_excerpt_text(text, tail_limit=1500, max_excerpt=2500, max_scan=524288):
+    if not text:
+        return ''
+    text = str(text)
+    if max_scan and max_scan > 0:
+        scan_limit = max(max_scan, tail_limit)
+        if len(text) > scan_limit:
+            text = text[-scan_limit:]
+    tail_raw = text[-tail_limit:] if tail_limit > 0 else ''
+    tail = tail_raw.strip()
+    if len(text) <= tail_limit or max_excerpt <= 0:
+        return tail
+    tail_char_start = max(0, len(text) - len(tail_raw))
+    return _extract_failure_excerpt(
+        text,
+        tail,
+        tail_char_start,
+        tail_limit=tail_limit,
+        max_excerpt=max_excerpt,
+    )
+
+
+def _failure_excerpt(logfile, tail_limit=1200, max_excerpt=2400, max_scan=524288):
+    path = Path(logfile)
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return ''
+        scan_limit = max(max_scan, tail_limit)
+        with path.open('rb') as log:
+            log.seek(max(0, size - scan_limit))
+            raw = log.read()
+    except OSError:
+        return ''
+
+    tail_raw = raw[-tail_limit:] if tail_limit > 0 else b''
+    tail = tail_raw.decode(errors='replace').strip()
+    if size <= tail_limit or max_excerpt <= 0:
+        return tail
+
+    text = raw.decode(errors='replace')
+    tail_decoded = tail_raw.decode(errors='replace')
+    tail_char_start = max(0, len(text) - len(tail_decoded))
+    return _extract_failure_excerpt(
+        text,
+        tail,
+        tail_char_start,
+        tail_limit=tail_limit,
+        max_excerpt=max_excerpt,
+    )
 
 
 def _kill_process_group(pid):

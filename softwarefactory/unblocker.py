@@ -12,7 +12,7 @@ from pathlib import Path
 from . import allocation, kanban, merge_queue, pause, providers, pull_inbox, sandbox_env, task_prs, usage
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
-from .process import git
+from .process import failure_excerpt_text, git
 from .storage import Busy, FactoryError, candidate_ready_for_verify
 from .time_budget import deadline_for
 
@@ -39,6 +39,11 @@ CORE_SF_TEST_MODULES = (
 TEST_TIMEOUT_SECONDS = 420
 VALID_CATEGORIES = frozenset({'sf_bug', 'transient', 'task_guidance', 'merge_blocked', 'needs_human'})
 VALID_ACTIONS = frozenset({'fix_sf', 'resume_job', 'revise_job', 'requeue_merge', 'republish_pr', 'escalate_human'})
+_GH_ACTIONS_JOB_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/\d+/job/(\d+)')
+_GH_ACTIONS_TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?')
+_GH_CHECK_LOG_MAX_JOBS = 2
+_GH_CHECK_LOG_TIMEOUT = 30
+_GH_CHECK_FALLBACK_LIMIT = 4000
 
 
 def _utc_now():
@@ -863,6 +868,176 @@ def _tail_text(path, limit=3500):
     return raw[-limit:]
 
 
+def _clip_text(text, limit):
+    if limit <= 0:
+        return ''
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return text[:1]
+    return text[:limit - 1].rstrip() + '…'
+
+
+def _extract_github_action_jobs(merge_info, detail, *, limit=_GH_CHECK_LOG_MAX_JOBS):
+    sources = []
+    if isinstance(merge_info, dict):
+        for row in merge_info.get('blocked_rows') or []:
+            if isinstance(row, dict) and row.get('detail'):
+                sources.append(str(row['detail']))
+        if merge_info.get('detail'):
+            sources.append(str(merge_info['detail']))
+    if detail:
+        sources.append(str(detail))
+
+    jobs = []
+    seen = set()
+    for text in sources:
+        for match in _GH_ACTIONS_JOB_URL.finditer(text):
+            pair = (match.group(1), match.group(2))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            jobs.append(pair)
+            if len(jobs) >= limit:
+                return jobs
+    return jobs
+
+
+def _strip_github_log_timestamps(raw_log):
+    cleaned_lines = [
+        _GH_ACTIONS_TIMESTAMP.sub('', line)
+        for line in raw_log.lstrip('\ufeff').splitlines()
+    ]
+    return '\n'.join(cleaned_lines)
+
+
+def _gh_api_get(endpoint, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
+    env = dict(os.environ, GH_PROMPT_DISABLED='1')
+    try:
+        proc = subprocess.run(
+            ['gh', 'api', endpoint],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout or ''
+
+
+def _fetch_github_check_run_fallback(slug, job_id, *, cwd=None, max_chars=_GH_CHECK_FALLBACK_LIMIT):
+    header_parts = []
+    text_part = ''
+    run_raw = _gh_api_get(f'repos/{slug}/check-runs/{job_id}', cwd=cwd)
+    if run_raw and run_raw.strip():
+        try:
+            payload = json.loads(run_raw)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            output = payload.get('output')
+            if isinstance(output, dict):
+                title = str(output.get('title') or '').strip()
+                summary = str(output.get('summary') or '').strip()
+                text_part = str(output.get('text') or '').strip()
+                if title:
+                    header_parts.append(title)
+                if summary and summary != title:
+                    header_parts.append(summary)
+
+    annotation_lines = []
+    ann_raw = _gh_api_get(f'repos/{slug}/check-runs/{job_id}/annotations', cwd=cwd)
+    if ann_raw and ann_raw.strip():
+        try:
+            ann_payload = json.loads(ann_raw)
+        except ValueError:
+            ann_payload = None
+        if isinstance(ann_payload, list):
+            for item in ann_payload:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get('path') or '').strip()
+                line = item.get('start_line') or item.get('line') or item.get('end_line') or ''
+                level = str(item.get('annotation_level') or '').strip()
+                title = str(item.get('title') or '').strip()
+                message = str(item.get('message') or '').strip()
+                loc = f'{path}:{line}' if (path and line) else path
+                prefix = f'[{level}] {loc}' if (level and loc) else (loc or (f'[{level}]' if level else ''))
+                body = f'{title}: {message}' if (title and message and title not in message) else (message or title)
+                entry = f'{prefix}: {body}' if (prefix and body) else (prefix or body)
+                if entry:
+                    annotation_lines.append(entry)
+
+    sections = []
+    if header_parts:
+        sections.append('\n'.join(header_parts))
+    if text_part:
+        sections.append(text_part)
+    if annotation_lines:
+        sections.append('Annotations:\n' + '\n'.join(annotation_lines))
+    combined = '\n\n'.join(sections).strip()
+    if len(combined) <= max_chars:
+        return combined
+
+    bounded_sections = []
+    remaining = max_chars
+    header_block = _clip_text('\n'.join(header_parts), min(800, remaining)) if header_parts else ''
+    if header_block:
+        bounded_sections.append(header_block)
+        remaining = max(0, remaining - len(header_block) - 2)
+    ann_block = ''
+    if annotation_lines and remaining > 0:
+        ann_limit = min(1500, remaining) if text_part else remaining
+        ann_block = _clip_text('Annotations:\n' + '\n'.join(annotation_lines), ann_limit)
+        if ann_block:
+            remaining = max(0, remaining - len(ann_block) - 2)
+    if text_part and remaining > 0:
+        if len(text_part) <= remaining:
+            text_block = text_part
+        else:
+            tail_budget = min(1000, remaining // 2)
+            excerpt_budget = max(0, remaining - tail_budget)
+            text_block = failure_excerpt_text(text_part, tail_limit=tail_budget, max_excerpt=excerpt_budget)
+            text_block = _clip_text(text_block, remaining)
+        if text_block:
+            bounded_sections.append(text_block)
+    if ann_block:
+        bounded_sections.append(ann_block)
+    return _clip_text('\n\n'.join(bounded_sections).strip(), max_chars)
+
+
+def _collect_github_check_logs(merge_info, detail):
+    jobs = _extract_github_action_jobs(merge_info, detail)
+    if not jobs:
+        return {}
+    repo_dir = None
+    if isinstance(merge_info, dict) and merge_info.get('repo'):
+        candidate_repo = Path(str(merge_info['repo']))
+        if candidate_repo.is_dir():
+            repo_dir = str(candidate_repo)
+
+    collected = {}
+    for slug, job_id in jobs:
+        try:
+            raw_log = _gh_api_get(f'repos/{slug}/actions/jobs/{job_id}/logs', cwd=repo_dir)
+            if raw_log and raw_log.strip():
+                cleaned = _strip_github_log_timestamps(raw_log)
+                excerpt = failure_excerpt_text(cleaned, tail_limit=1500, max_excerpt=2500)
+                if excerpt:
+                    collected[f'github-check:{job_id}'] = excerpt
+                    continue
+            fallback = _fetch_github_check_run_fallback(slug, job_id, cwd=repo_dir)
+            if fallback:
+                collected[f'github-check:{job_id}'] = fallback
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return collected
+
+
 def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
     job_id = candidate['job_id']
     job_data = store.job(job_id)
@@ -946,6 +1121,10 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
                 content = _tail_text(match.group(1), limit=2500)
                 if content:
                     logs[f"merge-journal:pr-{row['number']}"] = content
+
+    if merge_info or _GH_ACTIONS_JOB_URL.search(str(candidate.get('detail') or '')):
+        for key, content in _collect_github_check_logs(merge_info, candidate.get('detail')).items():
+            logs[key] = content
 
     sf_context = None
     if sf_repo is not None and Path(sf_repo).is_dir():

@@ -905,6 +905,174 @@ class UnblockerTests(unittest.TestCase):
         card2 = next(t for t in kanban.read_board(self.board)['tickets'] if t.get('job_id') == job2)
         self.assertIn('Débloqueur · même blocage non résolu (2/2)', card2['error'])
 
+    def test_collect_diagnostics_fetches_github_actions_job_logs_strips_timestamps_and_excerpts_failures(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_url = f'https://github.com/{slug}/actions/runs/46737383629/job/142964843743'
+        detail = f'Contrôle GitHub en échec · backend (FAILURE) · {job_url}'
+        job_id, _ = self._create_merge_blocked_card(
+            'Tests PostgreSQL CI', 48, detail, slug=slug, source_id='GH-LOG-1'
+        )
+
+        noise = ''.join(
+            f'2026-12-01T20:31:{i % 60:02d}.1234567Z ok  \tformable/backend/internal/pkg{i:03d}\t0.42s padding noise line\n'
+            for i in range(80)
+        )
+        raw_ci_log = (
+            '\ufeff2026-12-01T20:30:00.0000001Z === RUN   TestPostgresIsolation\n'
+            '2026-12-01T20:30:01.1234567Z --- FAIL: TestPostgresIsolation (0.12s)\n'
+            '2026-12-01T20:30:01.2345678Z     store_test.go:292: pq: relation "users" does not exist\n'
+            '2026-12-01T20:30:01.3456789Z --- PASS: TestOtherFast (0.00s)\n'
+            + noise
+            + '2026-12-01T20:32:59.9999999Z FAIL\tformable/backend/internal/store\t1.234s\n'
+            + '2026-12-01T20:33:00.0000000Z ##[error]Process completed with exit code 1.\n'
+        )
+
+        recorded_calls = []
+        real_run = subprocess.run
+
+        def _fake_run(cmd, **kwargs):
+            if not cmd or cmd[0] != 'gh':
+                return real_run(cmd, **kwargs)
+            recorded_calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_ci_log, stderr='')
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_run):
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
+
+        self.assertEqual(1, len(recorded_calls))
+        cmd, kwargs = recorded_calls[0]
+        self.assertEqual(['gh', 'api', f'repos/{slug}/actions/jobs/142964843743/logs'], cmd)
+        self.assertEqual(str(self.repo), kwargs['cwd'])
+        self.assertEqual('1', kwargs['env']['GH_PROMPT_DISABLED'])
+        self.assertEqual(30, kwargs['timeout'])
+
+        excerpt = diag['logs']['github-check:142964843743']
+        self.assertNotIn('2026-12-01T20:30:', excerpt)
+        self.assertNotIn('\ufeff', excerpt)
+        self.assertIn('--- FAIL: TestPostgresIsolation (0.12s)', excerpt)
+        self.assertIn('store_test.go:292: pq: relation "users" does not exist', excerpt)
+        self.assertIn('FAIL\tformable/backend/internal/store\t1.234s', excerpt)
+        self.assertIn('##[error]Process completed with exit code 1.', excerpt)
+        self.assertNotIn('--- PASS: TestOtherFast', excerpt)
+        self.assertLessEqual(len(excerpt), 4000)
+
+        # Deduplication and cap at 2 jobs across blocked_rows / detail
+        many_detail = (
+            f'https://github.com/{slug}/actions/runs/1/job/111 '
+            f'https://github.com/{slug}/actions/runs/1/job/111 '
+            f'https://github.com/{slug}/actions/runs/1/job/222 '
+            f'https://github.com/{slug}/actions/runs/1/job/333'
+        )
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_run):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo), 'detail': many_detail}, many_detail)
+        self.assertEqual(['github-check:111', 'github-check:222'], list(collected.keys()))
+
+    def test_collect_github_check_logs_falls_back_to_check_runs_and_annotations(self):
+        import json
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_url = f'https://github.com/{slug}/actions/runs/46737383629/job/999888777'
+        detail = f'Contrôle GitHub en échec · backend (FAILURE) · {job_url}'
+        self._create_merge_blocked_card(
+            'Fallback check-runs', 49, detail, slug=slug, source_id='GH-FALLBACK-1'
+        )
+
+        check_run_json = json.dumps({
+            'output': {
+                'title': 'backend check failed',
+                'summary': '1 Go integration test failed',
+                'text': ('INFO setup step padding\n' * 120)
+                + '--- FAIL: TestStoreMigration (0.05s)\n    migration_test.go:44: duplicate key\n'
+                + ('INFO cleanup line padding\n' * 120),
+            }
+        })
+        annotations_json = json.dumps([
+            {
+                'path': 'backend/internal/store/store_test.go',
+                'start_line': 292,
+                'annotation_level': 'failure',
+                'title': 'TestStoreMigration',
+                'message': 'duplicate key value violates unique constraint',
+            },
+            {
+                'path': '.github/workflows/checks.yml',
+                'start_line': 18,
+                'annotation_level': 'failure',
+                'message': 'Process completed with exit code 1.',
+            },
+        ])
+
+        real_run = subprocess.run
+
+        def _fallback_run(cmd, **kwargs):
+            if not cmd or cmd[0] != 'gh':
+                return real_run(cmd, **kwargs)
+            endpoint = cmd[2]
+            if endpoint.endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 410 Gone')
+            if endpoint.endswith('/annotations'):
+                return subprocess.CompletedProcess(cmd, 0, stdout=annotations_json, stderr='')
+            if '/check-runs/999888777' in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, stdout=check_run_json, stderr='')
+            raise AssertionError(f'unexpected endpoint: {endpoint}')
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_fallback_run):
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
+
+        fallback_text = diag['logs']['github-check:999888777']
+        self.assertIn('backend check failed', fallback_text)
+        self.assertIn('1 Go integration test failed', fallback_text)
+        self.assertIn('--- FAIL: TestStoreMigration (0.05s)', fallback_text)
+        self.assertIn('backend/internal/store/store_test.go:292', fallback_text)
+        self.assertIn('duplicate key value violates unique constraint', fallback_text)
+        self.assertIn('.github/workflows/checks.yml:18', fallback_text)
+        self.assertLessEqual(len(fallback_text), 4000)
+
+        # Also falls back when /logs succeeds with empty output
+        def _empty_logs_run(cmd, **kwargs):
+            endpoint = cmd[2]
+            if endpoint.endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 0, stdout='   \n', stderr='')
+            return _fallback_run(cmd, **kwargs)
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_empty_logs_run):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+        self.assertIn('github-check:999888777', collected)
+        self.assertIn('backend check failed', collected['github-check:999888777'])
+
+    def test_collect_github_check_logs_noop_on_timeout_and_oserror(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        detail = f'Contrôle GitHub en échec · backend (FAILURE) · https://github.com/{slug}/actions/runs/10/job/555444'
+        self._create_merge_blocked_card(
+            'Timeout GH', 50, detail, slug=slug, source_id='GH-ERR-1'
+        )
+
+        real_run = subprocess.run
+
+        def _timeout_gh(cmd, **kwargs):
+            if not cmd or cmd[0] != 'gh':
+                return real_run(cmd, **kwargs)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_timeout_gh):
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
+        self.assertNotIn('github-check:555444', diag['logs'])
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=FileNotFoundError('gh not found')):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+        self.assertEqual({}, collected)
+
 
 if __name__ == '__main__':
     unittest.main()
