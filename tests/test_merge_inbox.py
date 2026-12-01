@@ -75,10 +75,11 @@ class MergeInboxTest(unittest.TestCase):
     def gh(self, repo, action, number, *args):
         n = int(number)
         if action == 'view':
+            rollup = self.checks() if callable(self.checks) else self.checks
             return json.dumps(
                 dict(
                     reviewDecision='',
-                    statusCheckRollup=self.checks,
+                    statusCheckRollup=rollup,
                     headRefOid=self.pulls[n]['head']['sha'],
                     baseRefOid=git(repo, 'rev-parse', 'dev'),
                     baseRefName=self.pulls[n]['base']['ref'],
@@ -249,3 +250,98 @@ class MergeInboxTest(unittest.TestCase):
             thread.join(10)
             self.assertFalse(thread.is_alive())
         self.assertEqual([1, 2], [n for n, base in self.merges])
+
+    def test_pending_check_run_polls_until_success_and_merges(self):
+        snapshots = iter(
+            [
+                [dict(name='sandbox', status='QUEUED')],
+                [dict(name='sandbox', status='IN_PROGRESS')],
+                [dict(name='sandbox', status='COMPLETED', conclusion='SUCCESS')],
+            ]
+        )
+        self.checks = lambda: next(snapshots)
+        sleeps = []
+        self.queue(1)
+        with (
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_TIMEOUT', 30.0),
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_INTERVAL', 2.0),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=sleeps.append),
+        ):
+            self.drain()
+        self.assertEqual([1], [n for n, _ in self.merges])
+        self.assertEqual(['merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertEqual(2, len(sleeps))
+
+    def test_pending_status_context_polls_until_success_and_merges(self):
+        snapshots = iter(
+            [
+                [dict(context='ci/build', state='PENDING')],
+                [dict(context='ci/build', state='SUCCESS')],
+            ]
+        )
+        self.checks = lambda: next(snapshots)
+        sleeps = []
+        self.queue(1)
+        with (
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_TIMEOUT', 30.0),
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_INTERVAL', 1.0),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=sleeps.append),
+        ):
+            self.drain()
+        self.assertEqual([1], [n for n, _ in self.merges])
+        self.assertEqual(['merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertEqual(1, len(sleeps))
+
+    def test_failing_check_run_blocks_immediately_without_sleeping(self):
+        self.checks = [
+            dict(name='lint', status='IN_PROGRESS'),
+            dict(
+                name='sandbox',
+                status='COMPLETED',
+                conclusion='FAILURE',
+                detailsUrl='https://github.com/test/shop/runs/42',
+            ),
+        ]
+        self.queue(1)
+        with patch('softwarefactory.pull_inbox.time.sleep') as sleep:
+            self.drain()
+        sleep.assert_not_called()
+        self.assertEqual([], self.merges)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertEqual(
+            'Contrôle GitHub en échec · sandbox (FAILURE) · https://github.com/test/shop/runs/42',
+            row['detail'],
+        )
+
+    def test_pending_check_run_times_out_with_pending_message(self):
+        self.checks = [
+            dict(
+                name='sandbox',
+                status='IN_PROGRESS',
+                detailsUrl='https://github.com/test/shop/runs/99',
+            )
+        ]
+        clock = [100.0]
+        sleeps = []
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        self.queue(1)
+        with (
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_TIMEOUT', 10.0),
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_INTERVAL', 4.0),
+            patch('softwarefactory.pull_inbox.time.monotonic', side_effect=lambda: clock[0]),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=fake_sleep),
+        ):
+            self.drain()
+        self.assertEqual([], self.merges)
+        self.assertEqual([4.0, 4.0, 2.0], sleeps)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertEqual(
+            'Contrôle GitHub toujours en attente · sandbox (IN_PROGRESS) · https://github.com/test/shop/runs/99',
+            row['detail'],
+        )

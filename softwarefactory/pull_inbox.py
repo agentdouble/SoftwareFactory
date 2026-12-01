@@ -64,6 +64,8 @@ def tracked_job(store, url):
 CONFLICT_MARKERS = ('<<<<<<<', '=======', '>>>>>>>')
 SF_CONFLICT_EMAIL = 'agent@softwarefactory.local'
 SF_CONFLICT_MARKER = '(conflits résolus par SoftwareFactory)'
+GITHUB_CHECK_POLL_TIMEOUT = 180.0
+GITHUB_CHECK_POLL_INTERVAL = 5.0
 
 
 def _sync_tracked_head(store, url, old_head, new_head):
@@ -771,6 +773,65 @@ def merged_notice(store, pr, sha, reason=''):
     return 'Fusionnée · ' + sha[:8] + (' · ' + reason if reason else '')
 
 
+def _classify_github_check(check):
+    name = check.get('name') or check.get('context') or 'check'
+    url = (check.get('detailsUrl') or check.get('targetUrl') or '').strip()
+    if check.get('status'):
+        status = str(check['status']).upper()
+        if status == 'COMPLETED':
+            conclusion = (check.get('conclusion') or '').upper()
+            if conclusion in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+                return ('passed', name, conclusion, url)
+            return ('failed', name, conclusion or 'UNKNOWN', url)
+        return ('pending', name, status, url)
+    state = (check.get('state') or '').upper()
+    if state in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+        return ('passed', name, state, url)
+    if state in ('PENDING', 'EXPECTED', ''):
+        return ('pending', name, state or 'PENDING', url)
+    return ('failed', name, state, url)
+
+
+def _wait_for_github_checks(repo, slug, item, accepted_bases):
+    deadline = time.monotonic() + GITHUB_CHECK_POLL_TIMEOUT
+    while True:
+        checks = json.loads(
+            gh(
+                repo,
+                'view',
+                str(item['number']),
+                '--repo',
+                slug,
+                '--json',
+                'reviewDecision,statusCheckRollup,headRefOid,baseRefOid,baseRefName',
+            )
+        )
+        if (
+            checks.get('headRefOid') != item['head']
+            or checks.get('baseRefOid') not in accepted_bases
+            or checks.get('baseRefName') != 'dev'
+        ):
+            raise FactoryError('La branche a avancé depuis la revue.')
+        if checks.get('reviewDecision') in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
+            raise FactoryError('GitHub attend une revue ou des corrections.')
+        pending = []
+        for check in checks.get('statusCheckRollup') or []:
+            kind, name, label, url = _classify_github_check(check)
+            if kind == 'failed':
+                raise FactoryError(f'Contrôle GitHub en échec · {name} ({label})' + (f' · {url}' if url else ''))
+            if kind == 'pending':
+                pending.append((name, label, url))
+        if not pending:
+            return
+        now = time.monotonic()
+        if now >= deadline:
+            name, label, url = pending[0]
+            raise FactoryError(
+                f'Contrôle GitHub toujours en attente · {name} ({label})' + (f' · {url}' if url else '')
+            )
+        time.sleep(min(GITHUB_CHECK_POLL_INTERVAL, max(0.0, deadline - now)))
+
+
 def merge(store, repo, item, lock_fd):
     remote, slug = origin(repo)
     if not slug or slug.casefold() != item['slug']:
@@ -902,31 +963,7 @@ def merge(store, repo, item, lock_fd):
             return merged_notice(store, latest, latest['merge_commit_sha'])
         if latest['base']['sha'] not in accepted_bases:
             raise FactoryError('dev a avancé pendant la vérification. Remettre cette PR en file.')
-        checks = json.loads(
-            gh(
-                repo,
-                'view',
-                str(item['number']),
-                '--repo',
-                slug,
-                '--json',
-                'reviewDecision,statusCheckRollup,headRefOid,baseRefOid,baseRefName',
-            )
-        )
-        if (
-            checks['headRefOid'] != item['head']
-            or checks['baseRefOid'] not in accepted_bases
-            or checks['baseRefName'] != 'dev'
-        ):
-            raise FactoryError('La branche a avancé depuis la revue.')
-        if checks['reviewDecision'] in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
-            raise FactoryError('GitHub attend une revue ou des corrections.')
-        for check in checks['statusCheckRollup']:
-            result = check.get('conclusion') if check.get('status') == 'COMPLETED' else check.get('state')
-            if result not in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
-                raise FactoryError(
-                    'Contrôle GitHub en attente ou en échec · ' + (check.get('name') or check.get('context', ''))
-                )
+        _wait_for_github_checks(repo, slug, item, accepted_bases)
         if latest['draft']:
             gh(repo, 'ready', str(item['number']), '--repo', slug)
             ready = api(repo, path)
