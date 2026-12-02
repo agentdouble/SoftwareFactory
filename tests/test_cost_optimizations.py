@@ -474,8 +474,21 @@ class CostOptimizationTests(unittest.TestCase):
         self.assertNotIn('"tracked_files"', captured['prompt'])
         self.assertIn('8-15 focused files max', captured['prompt'])
 
-        # Same SHA within 30 min does NOT auto-trigger again even if ideas column is emptied
+        # When previous run created ideas and the user emptied the ideas column, auto-trigger immediately even on same SHA
         profile = self.store.profile('demo')
+        now = datetime.now(timezone.utc)
+        self.assertTrue(ideas.should_auto_generate(self.store, 'demo', profile, [], now=now + timedelta(seconds=10)))
+
+        # When a run finds 0 new ideas on the same SHA, apply the 30 min same-SHA cooldown to avoid idle loops
+        class _EmptyIdeator:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                return {'summary': 'Rien à proposer', 'ideas': []}
+
+        self.factory.agent = _EmptyIdeator()
+        rep_empty = ideas.generate(self.factory, 'demo', force=True)
+        self.assertEqual('ok', rep_empty['state'])
+        self.assertEqual([], rep_empty['created'])
+
         now = datetime.now(timezone.utc)
         self.assertFalse(ideas.should_auto_generate(self.store, 'demo', profile, [], now=now + timedelta(minutes=5)))
         # After cooldown expires OR when dev advances to a new commit, auto-generation is allowed again

@@ -190,9 +190,17 @@ def should_auto_generate(store, project, profile, tickets, *, now=None):
         current_now = now or datetime.now(timezone.utc)
         if finished_at is not None:
             age = (current_now - finished_at).total_seconds()
-            if age < AUTO_COOLDOWN_SECONDS and (recent.get('state') != 'ok' or int(recent.get('created_count') or 0) == 0):
+            created_count = int(recent.get('created_count') or 0)
+            if age < AUTO_COOLDOWN_SECONDS and (
+                recent.get('state') != 'ok' or (created_count == 0 and not recent.get('sha'))
+            ):
                 return False
-            if age < SAME_SHA_COOLDOWN_SECONDS and recent.get('state') == 'ok' and recent.get('sha'):
+            if (
+                age < SAME_SHA_COOLDOWN_SECONDS
+                and recent.get('state') == 'ok'
+                and created_count == 0
+                and recent.get('sha')
+            ):
                 try:
                     target_rev = profile.get('branch') or development_base(repo)
                     current_sha = git(repo, 'rev-parse', target_rev)
