@@ -542,6 +542,59 @@ def base_env():
     }
 
 
+def _prepare_writable_npm_cache(scratch):
+    raw = os.environ.get('npm_config_cache') or os.environ.get('NPM_CONFIG_CACHE')
+    if raw:
+        host_cache = Path(raw).expanduser()
+    elif os.environ.get('HOME'):
+        host_cache = Path(os.environ['HOME']) / '.npm'
+    else:
+        return None
+    host_cacache = host_cache / '_cacache'
+    host_content = host_cacache / 'content-v2'
+    host_index = host_cacache / 'index-v5'
+    try:
+        if not (host_content.is_dir() and host_index.is_dir()):
+            return None
+        npm_cache = scratch / 'npm-cache'
+        cacache = npm_cache / '_cacache'
+        cacache.mkdir(parents=True, exist_ok=True)
+        os.symlink(host_content.resolve(), cacache / 'content-v2')
+        shutil.copytree(host_index, cacache / 'index-v5', dirs_exist_ok=True)
+        (cacache / 'tmp').mkdir(parents=True, exist_ok=True)
+        return str(npm_cache)
+    except (OSError, shutil.Error):
+        shutil.rmtree(scratch / 'npm-cache', ignore_errors=True)
+        return None
+
+
+def _populate_cache_dirs(scratch):
+    clang_cache = scratch / 'clang-module-cache'
+    swiftpm_cache = scratch / 'swiftpm-cache'
+    xdg_cache = scratch / 'xdg-cache'
+    go_cache = scratch / 'go-build'
+    go_tmp = scratch / 'go-tmp'
+    npm_logs = scratch / 'npm-logs'
+    pycache = scratch / 'pycache'
+    for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp, npm_logs, pycache):
+        folder.mkdir(parents=True, exist_ok=True)
+    result = {
+        'PYTHONPYCACHEPREFIX': str(pycache),
+        'CLANG_MODULE_CACHE_PATH': str(clang_cache),
+        'SWIFTPM_MODULECACHE_OVERRIDE': str(clang_cache),
+        'SWIFT_PACKAGE_CACHE_PATH': str(swiftpm_cache),
+        'XDG_CACHE_HOME': str(xdg_cache),
+        'GOCACHE': str(go_cache),
+        'GOTMPDIR': str(go_tmp),
+        'GOTELEMETRY': 'off',
+        'npm_config_logs_dir': str(npm_logs),
+    }
+    npm_cache = _prepare_writable_npm_cache(scratch)
+    if npm_cache:
+        result['npm_config_cache'] = npm_cache
+    return result
+
+
 @contextmanager
 def prepared_sandbox(checkout, *, repo=None):
     root = Path(checkout).resolve()
@@ -552,22 +605,7 @@ def prepared_sandbox(checkout, *, repo=None):
     try:
         if root.is_dir():
             scratch = Path(tempfile.mkdtemp(prefix='.sfactory-sandbox-', dir=root))
-            clang_cache = scratch / 'clang-module-cache'
-            swiftpm_cache = scratch / 'swiftpm-cache'
-            xdg_cache = scratch / 'xdg-cache'
-            go_cache = scratch / 'go-build'
-            go_tmp = scratch / 'go-tmp'
-            npm_logs = scratch / 'npm-logs'
-            for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp, npm_logs):
-                folder.mkdir(parents=True, exist_ok=True)
-            env['CLANG_MODULE_CACHE_PATH'] = str(clang_cache)
-            env['SWIFTPM_MODULECACHE_OVERRIDE'] = str(clang_cache)
-            env['SWIFT_PACKAGE_CACHE_PATH'] = str(swiftpm_cache)
-            env['XDG_CACHE_HOME'] = str(xdg_cache)
-            env['GOCACHE'] = str(go_cache)
-            env['GOTMPDIR'] = str(go_tmp)
-            env['GOTELEMETRY'] = 'off'
-            env['npm_config_logs_dir'] = str(npm_logs)
+            env.update(_populate_cache_dirs(scratch))
             linked = _hydrate_node_modules(root, repo)
         yield env
     finally:
@@ -582,24 +620,9 @@ def worker_cache_env():
     """Provide writable isolated build caches in /tmp for write-role agents without polluting the git worktree."""
     scratch = Path(tempfile.mkdtemp(prefix='sfactory-agent-cache-'))
     try:
-        clang_cache = scratch / 'clang-module-cache'
-        swiftpm_cache = scratch / 'swiftpm-cache'
-        xdg_cache = scratch / 'xdg-cache'
-        go_cache = scratch / 'go-build'
-        go_tmp = scratch / 'go-tmp'
-        npm_logs = scratch / 'npm-logs'
-        for folder in (clang_cache, swiftpm_cache, xdg_cache, go_cache, go_tmp, npm_logs):
-            folder.mkdir(parents=True, exist_ok=True)
         yield {
             'PYTHONDONTWRITEBYTECODE': '1',
-            'CLANG_MODULE_CACHE_PATH': str(clang_cache),
-            'SWIFTPM_MODULECACHE_OVERRIDE': str(clang_cache),
-            'SWIFT_PACKAGE_CACHE_PATH': str(swiftpm_cache),
-            'XDG_CACHE_HOME': str(xdg_cache),
-            'GOCACHE': str(go_cache),
-            'GOTMPDIR': str(go_tmp),
-            'GOTELEMETRY': 'off',
-            'npm_config_logs_dir': str(npm_logs),
+            **_populate_cache_dirs(scratch),
         }
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

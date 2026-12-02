@@ -26,6 +26,7 @@ from softwarefactory.sandbox_env import (
     local_node_modules,
     normalize_command,
     prepared_sandbox,
+    worker_cache_env,
 )
 
 
@@ -1175,6 +1176,78 @@ class SandboxEnvTest(unittest.TestCase):
         self.assertIn('--- FAIL: TestX (0.00s)', message)
         self.assertIn('sample_test.go:88: expected 200, got 500', message)
         self.assertIn('FAIL\texample/pkg\t0.5s', message)
+
+    def test_sandbox_sets_writable_pythonpycacheprefix_and_runs_py_compile(self):
+        script = self.repo / 'sample.py'
+        script.write_text('def answer():\n    return 42\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+        with prepared_sandbox(self.repo) as sandbox_env:
+            pycache = Path(sandbox_env['PYTHONPYCACHEPREFIX'])
+            self.assertTrue(pycache.is_dir())
+            self.assertTrue(pycache.resolve().is_relative_to(self.repo.resolve()))
+        self.assertFalse(pycache.exists())
+
+        with worker_cache_env() as worker_env:
+            worker_pycache = Path(worker_env['PYTHONPYCACHEPREFIX'])
+            self.assertTrue(worker_pycache.is_dir())
+        self.assertFalse(worker_pycache.exists())
+
+        py_cmd = '/usr/bin/python3' if Path('/usr/bin/python3').is_file() else sys.executable
+        log = self.root / 'py_compile.log'
+        with (self.root / 'lock').open('a') as lock:
+            sandbox_check(
+                self.repo,
+                [py_cmd, '-m', 'py_compile', 'sample.py'],
+                log,
+                None,
+                lock.fileno(),
+                repo=str(self.repo),
+            )
+        self.assertEqual('', git(self.repo, 'status', '--porcelain'))
+        self.assertFalse((self.repo / '__pycache__').exists())
+
+    def test_sandbox_exposes_writable_cow_npm_cache_without_mutating_host_cache(self):
+        fake_home = self.root / 'fake-home'
+        host_cacache = fake_home / '.npm' / '_cacache'
+        (host_cacache / 'content-v2' / 'sha512').mkdir(parents=True)
+        (host_cacache / 'content-v2' / 'sha512' / 'blob').write_text('tarball-bytes')
+        (host_cacache / 'index-v5' / 'aa').mkdir(parents=True)
+        host_index_file = host_cacache / 'index-v5' / 'aa' / 'entry'
+        host_index_file.write_text('original-index')
+
+        with patch.dict(os.environ, {'HOME': str(fake_home)}, clear=False):
+            os.environ.pop('npm_config_cache', None)
+            os.environ.pop('NPM_CONFIG_CACHE', None)
+            with prepared_sandbox(self.repo) as sandbox_env:
+                npm_cache = Path(sandbox_env['npm_config_cache'])
+                self.assertTrue(npm_cache.resolve().is_relative_to(self.repo.resolve()))
+                content_link = npm_cache / '_cacache' / 'content-v2'
+                self.assertTrue(content_link.is_symlink())
+                self.assertEqual('tarball-bytes', (content_link / 'sha512' / 'blob').read_text())
+                sandbox_index = npm_cache / '_cacache' / 'index-v5' / 'aa' / 'entry'
+                self.assertFalse(sandbox_index.is_symlink())
+                sandbox_index.write_text('compacted-in-sandbox')
+                self.assertTrue((npm_cache / '_cacache' / 'tmp').is_dir())
+            self.assertFalse(npm_cache.exists())
+            self.assertEqual('original-index', host_index_file.read_text())
+            self.assertEqual('tarball-bytes', (host_cacache / 'content-v2' / 'sha512' / 'blob').read_text())
+
+            with worker_cache_env() as worker_env:
+                worker_npm_cache = Path(worker_env['npm_config_cache'])
+                self.assertTrue((worker_npm_cache / '_cacache' / 'content-v2').is_symlink())
+                self.assertTrue((worker_npm_cache / '_cacache' / 'index-v5' / 'aa' / 'entry').is_file())
+            self.assertFalse(worker_npm_cache.exists())
+            self.assertEqual('tarball-bytes', (host_cacache / 'content-v2' / 'sha512' / 'blob').read_text())
+
+        empty_home = self.root / 'empty-home'
+        empty_home.mkdir()
+        with patch.dict(os.environ, {'HOME': str(empty_home)}, clear=False):
+            os.environ.pop('npm_config_cache', None)
+            os.environ.pop('NPM_CONFIG_CACHE', None)
+            with prepared_sandbox(self.repo) as sandbox_env:
+                self.assertNotIn('npm_config_cache', sandbox_env)
 
 
 if __name__ == '__main__':
