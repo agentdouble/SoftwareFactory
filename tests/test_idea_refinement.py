@@ -104,6 +104,7 @@ class IdeaRefinementTests(unittest.TestCase):
         self.assertEqual('idea-refiner', seen[0][0])
         self.assertEqual('sonnet-ideas', seen[0][1])
         self.assertIn('non il faut le rouge', seen[0][2])
+        self.assertIn(ideas.DESCRIPTION_FORMAT_INSTRUCTION, seen[0][2])
 
         card_after = kanban.read_board(self.board)['tickets'][0]
         self.assertEqual('Ajouter un bouton rouge dans Paramètres', card_after['title'])

@@ -24,6 +24,17 @@ SAME_SHA_COOLDOWN_SECONDS = 1800
 DOC_CANDIDATES = ('SPEC.md', 'PRD.md', 'ROADMAP.md', 'README.md')
 KEY_REFINE_ERRORS = 'idea_refine_errors'
 REFINING_PROGRESS = 'Idéateur · ajuste l’idée…'
+DESCRIPTION_FORMAT_INSTRUCTION = (
+    'Format EVERY `description` in two parts separated by a blank line:\n'
+    '1. First paragraph (1 to 3 short, natural French sentences): start directly with a very simple, '
+    'accessible, non-technical sentence explaining concretely what changes for the user or product and why '
+    'it matters, so the reader understands the idea immediately. Do not add a heading or prefix like '
+    '"Résumé :" or "En bref :", and use ZERO technical jargon in this first paragraph (no file paths, '
+    'code symbols, API routes, SQL/table/component names, acronyms, or backticks).\n'
+    '2. Second part (following paragraph(s) or bullet list after a blank line): enter into the full '
+    'concrete, actionable technical specification grounded in the real codebase (files, routes, data model, '
+    'edge cases, observable expected behavior) ready to be executed directly as a SoftwareFactory task.\n'
+)
 
 
 def _utc_now():
@@ -391,13 +402,14 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
                     + f'Propose up to {needed} concrete, independent, high-value tasks ready to be executed as '
                     'SoftwareFactory runs. Each idea must:\n'
                     '- be grounded in the real codebase (never invent non-existent files or unrelated products),\n'
-                    '- have a concise French title (max 90 chars) and a clear, actionable French description with observable expected behavior,\n'
+                    '- have a concise, readable French title (max 90 chars) and a clear, actionable French description with observable expected behavior,\n'
                     '- be completable in a single PR without requiring external secrets or manual credentials,\n'
                     '- NEVER duplicate or closely resemble anything in existing_ideas, active_and_done_tickets, recent_jobs, '
                     'or rejected_ideas_do_not_repropose (the user explicitly rejected those ideas),\n'
                     '- respect any user_replies on rejected_ideas_do_not_repropose or existing_ideas '
                     '(they express explicit user preferences, constraints, or reasons for refusing an idea).\n'
-                    'Return JSON matching the schema with a short French summary and the ideas list (empty list if nothing genuinely valuable remains).\n'
+                    + DESCRIPTION_FORMAT_INSTRUCTION
+                    + 'Return JSON matching the schema with a short French summary and the ideas list (empty list if nothing genuinely valuable remains).\n'
                     'Project context:\n'
                     + json.dumps(context, ensure_ascii=False)
                 )
@@ -735,7 +747,9 @@ def refine_ticket(factory, ticket_id, *, kanban_file=None, force=False):
                     'contradictions from the old version, and set `changed: true`.\n'
                     '- Keep the updated card concrete, self-contained, grounded in the actual codebase, in clear '
                     'actionable French (`title` max 120 chars), ready to launch directly as a SoftwareFactory task.\n'
-                    '- If the user is only asking a question or seeking clarification without requesting a change to '
+                    '- Whenever you rewrite `description`, follow this exact two-part structure:\n'
+                    + DESCRIPTION_FORMAT_INSTRUCTION
+                    + '- If the user is only asking a question or seeking clarification without requesting a change to '
                     'the card, keep `title` and `description` unchanged (`changed: false`) and answer clearly.\n'
                     '- Always write a concise, direct French `reply` addressed to the user summarizing what you '
                     'changed on the card (or answering their question).\n'

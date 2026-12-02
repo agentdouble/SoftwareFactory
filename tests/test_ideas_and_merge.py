@@ -151,6 +151,7 @@ class IdeasAndMergeTests(unittest.TestCase):
         self.assertEqual('ideator', captured['role'])
         self.assertIn('Priorité sécurité : auth et validation', captured['prompt'])
         self.assertIn('Ajouter un mode sombre', captured['prompt'])
+        self.assertIn(ideas.DESCRIPTION_FORMAT_INSTRUCTION, captured['prompt'])
         self.assertEqual('ok', report['state'])
         self.assertEqual(4, len(report['created']))
         self.assertEqual(1, report['skipped_duplicates'])
