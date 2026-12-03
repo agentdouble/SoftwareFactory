@@ -6,7 +6,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from softwarefactory import Factory, FactoryError, providers
-from softwarefactory.agents import DIAGNOSIS, REVIEW, SCHEMAS, ReviewFormatError, verdict
+from softwarefactory.agents import (
+    DIAGNOSIS,
+    REVIEW,
+    SCHEMAS,
+    ReviewFormatError,
+    describe_review_criteria_mismatch,
+    verdict,
+)
 from softwarefactory.agy import Agy, review_evidence
 from softwarefactory.engine import _reviewer_proof_rows
 from softwarefactory.events import event_message
@@ -834,6 +841,469 @@ class ReviewRepairAndReplanTest(unittest.TestCase):
         self.assertEqual(recreated_log.read_bytes(), Path(evidence_rows[2]['log']).read_bytes())
         self.assertIs(True, evidence_rows[2]['recreated'])
         self.assertEqual(measured[2]['command'], evidence_rows[2]['command'])
+
+    def test_reviewer_and_worker_prompts_serialize_accented_criteria_as_utf8(self):
+        criteria = [
+            'Téléchargements média : streaming borné à 50 Mio',
+            'L’assemblage vérifie « l\'encodage » des titres',
+        ]
+
+        class Utf8PromptTeam:
+            def __init__(self):
+                self.worker_prompt = ''
+                self.reviewer_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': criteria,
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    self.worker_prompt = prompt
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    self.reviewer_prompt = prompt
+                    # Slightly reformatted criteria -> matched directly and canonicalized in review.json
+                    return {
+                        'results': [
+                            {
+                                'criterion': 'Telechargements media: streaming borne a 50 Mio',
+                                'passed': True,
+                                'evidence': 'streaming vérifié',
+                            },
+                            {
+                                'criterion': 'L\'assemblage vérifie "l\'encodage" des titres',
+                                'passed': True,
+                                'evidence': 'encodage vérifié',
+                            },
+                        ],
+                        'findings': [],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = Utf8PromptTeam()
+        factory = Factory(self.root / 'state-utf8', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'utf8-1')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertIn('Téléchargements média : streaming borné à 50 Mio', team.reviewer_prompt)
+        self.assertIn('L’assemblage vérifie « l\'encodage » des titres', team.reviewer_prompt)
+        self.assertNotIn('\\u00e9', team.reviewer_prompt)
+        self.assertNotIn('\\u2019', team.reviewer_prompt)
+        self.assertIn('Téléchargements média : streaming borné à 50 Mio', team.worker_prompt)
+        self.assertNotIn('\\u00e9', team.worker_prompt)
+
+        review_files = list((self.root / 'state-utf8' / 'runs' / job).glob('attempt-1-*/review.json'))
+        self.assertEqual(1, len(review_files))
+        persisted = json.loads(review_files[0].read_text(encoding='utf-8'))
+        self.assertEqual(criteria, [r['criterion'] for r in persisted['review']['results']])
+
+    def test_verdict_matches_escapes_markdown_french_punct_truncated_prefix_and_minor_typo(self):
+        criteria = [
+            "Téléchargements média : erreur d'URL validée",
+            'Dans sandbox/media/client.mjs (falUpload), valider MAX_MEDIA_DOWNLOAD_BYTES',
+            'ErrorBoundary affiche « Un problème grave » : bouton "Réessayer" !',
+            'Validation des URL directes renvoyées par fal.ai avec liste blanche stricte avant fetch',
+            'Assemblage final contrôle strictement les chemins des portraits et l’encodage des titres',
+            'Nettoyage atomique du fichier temporaire',
+        ]
+        results = [
+            {
+                # Literal \uXXXX escapes copied from ASCII JSON
+                'criterion': 'T\\u00e9l\\u00e9chargements m\\u00e9dia : erreur d\\u2019URL valid\\u00e9e',
+                'passed': True,
+                'evidence': 'ok escapes',
+            },
+            {
+                # Added markdown backticks & bold delimiters
+                'criterion': 'Dans `sandbox/media/client.mjs` (`falUpload`), valider **MAX_MEDIA_DOWNLOAD_BYTES**',
+                'passed': True,
+                'evidence': 'ok markdown',
+            },
+            {
+                # French guillemets vs straight quotes + French spaces before : and !
+                'criterion': 'ErrorBoundary affiche "Un problème grave": bouton « Réessayer »!',
+                'passed': True,
+                'evidence': 'ok french punct',
+            },
+            {
+                # Long truncated prefix (>= 24 chars) with Unicode ellipsis
+                'criterion': 'Validation des URL directes renvoyées par fal.ai…',
+                'passed': True,
+                'evidence': 'ok long prefix',
+            },
+            {
+                # Minor typo on a long criterion (ratio >= 0.86, unique best match with margin >= 0.08)
+                'criterion': 'Assemblage final controle strcitement les chemins des portraits et l\'encodage des titres',
+                'passed': True,
+                'evidence': 'ok minor typo',
+            },
+            {
+                # Shorter truncated prefix (>= 12 chars and >= 50% of target) with ASCII ellipsis
+                'criterion': 'Nettoyage atomique du fichier...',
+                'passed': True,
+                'evidence': 'ok half prefix',
+            },
+        ]
+        self.assertEqual([], verdict({'results': results, 'findings': []}, criteria))
+        self.assertEqual(
+            {'missing': [], 'unmatched': [], 'duplicates': []},
+            describe_review_criteria_mismatch(results, criteria),
+        )
+
+        # Ambiguous truncated prefix matching two criteria -> ReviewFormatError
+        shared_criteria = [
+            'Validation des URL directes renvoyées par fal.ai pour falUpload',
+            'Validation des URL directes renvoyées par fal.ai pour falGenerateImage',
+        ]
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Validation des URL directes renvoyées par fal.ai...', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'Validation des URL directes renvoyées par fal.ai pour falGenerateImage', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                shared_criteria,
+            )
+        self.assertIn('résultat de revue sans critère unique', str(ctx.exception))
+
+        # Normalized/loose duplicate of an already-matched long criterion must NOT match a similar remaining criterion
+        near_criteria = [
+            'Le module sandbox vérifie strictement le flux alpha',
+            'Le module sandbox vérifie strictement le flux bravo',
+        ]
+        dup_rows = [
+            {'criterion': 'Le module sandbox vérifie strictement le flux alpha', 'passed': True, 'evidence': 'ok'},
+            {'criterion': '1. Le module sandbox verifie strictement le flux alpha.', 'passed': True, 'evidence': 'dup'},
+        ]
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict({'results': dup_rows, 'findings': []}, near_criteria)
+        self.assertIn('résultat de revue sans critère unique', str(ctx.exception))
+        self.assertEqual(
+            {
+                'missing': ['Le module sandbox vérifie strictement le flux bravo'],
+                'unmatched': [],
+                'duplicates': ['1. Le module sandbox verifie strictement le flux alpha.'],
+            },
+            describe_review_criteria_mismatch(dup_rows, near_criteria),
+        )
+
+        # Too-short prefix (< 12 chars or < 50% when < 24 chars) -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Validation des...', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                ['Validation des URL directes renvoyées par fal.ai avec liste blanche stricte'],
+            )
+        self.assertIn('résultat de revue sans critère unique', str(ctx.exception))
+
+        # Ambiguous minor typos against two very close criteria (gap < 0.08) -> ReviewFormatError
+        with self.assertRaises(ReviewFormatError) as ctx:
+            verdict(
+                {
+                    'results': [
+                        {'criterion': 'Le module sandbox verifii strictement le flux A', 'passed': True, 'evidence': 'ok'},
+                        {'criterion': 'Le module sandbox verifii strictement le flux B', 'passed': True, 'evidence': 'ok'},
+                    ],
+                    'findings': [],
+                },
+                [
+                    'Le module sandbox vérifie strictement le flux A',
+                    'Le module sandbox vérifie strictement le flux B',
+                ],
+            )
+        self.assertIn('résultat de revue sans critère unique', str(ctx.exception))
+
+        # True paraphrases continue to be rejected so reviewer-repair handles them
+        for draft_crit, expected_crit in (
+            ('critère paraphrasé', 'aucune régression'),
+            ('Aucun changement sur dossier.txt', 'dossier.txt est intact'),
+        ):
+            with self.assertRaises(ReviewFormatError) as ctx:
+                verdict(
+                    {'results': [{'criterion': draft_crit, 'passed': True, 'evidence': 'ok'}], 'findings': []},
+                    [expected_crit],
+                )
+            self.assertIn('résultat de revue sans critère unique', str(ctx.exception))
+
+        # describe_review_criteria_mismatch handles non-list inputs cleanly
+        self.assertEqual(
+            {'missing': ['Critère A'], 'unmatched': [], 'duplicates': []},
+            describe_review_criteria_mismatch(None, ['Critère A']),
+        )
+
+    def test_reviewer_repair_targets_mismatch_and_preserves_valid_nonblocking_findings(self):
+        valid_findings = [
+            {
+                'severity': 'low',
+                'category': 'logic',
+                'file': 'files.txt',
+                'title': 'Cap audio trop bas',
+                'detail': 'Détail volumineux unique-marker-nonblocking-1 déjà validé par le contrôleur.',
+                'reproduction': 'Repro détaillée non-bloquante 1',
+            },
+            {
+                'severity': 'medium',
+                'category': 'regression',
+                'file': 'dossier.txt',
+                'title': 'Hôte apex rejeté',
+                'detail': 'Détail volumineux unique-marker-nonblocking-2 déjà validé par le contrôleur.',
+                'reproduction': 'Repro détaillée non-bloquante 2',
+            },
+        ]
+        criteria = ['Téléchargements média sécurisés', 'dossier.txt est intact']
+
+        class LightDraftRepairTeam:
+            def __init__(self):
+                self.roles = []
+                self.repair_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': criteria,
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    return {
+                        'results': [
+                            {'criterion': 'Téléchargements média sécurisés', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'Aucun changement sur dossier.txt', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': valid_findings,
+                    }
+                if role == 'reviewer-repair':
+                    self.repair_prompt = prompt
+                    # Follow controller instruction: return findings=[] and fix results only
+                    return {
+                        'results': [
+                            {'criterion': 'Téléchargements média sécurisés', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'dossier.txt est intact', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': [],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = LightDraftRepairTeam()
+        factory = Factory(self.root / 'state-rev-light-ok', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-light-ok')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(['coordinator', 'worker', 'reviewer', 'reviewer-repair'], team.roles)
+        self.assertIn('Missing expected criteria (1): ["dossier.txt est intact"]', team.repair_prompt)
+        self.assertIn(
+            'Invalid/unmatched or duplicate draft criteria (1): ["Aucun changement sur dossier.txt"]',
+            team.repair_prompt,
+        )
+        self.assertIn('2 valid findings', team.repair_prompt)
+        self.assertNotIn('unique-marker-nonblocking-1', team.repair_prompt)
+        self.assertNotIn('unique-marker-nonblocking-2', team.repair_prompt)
+        self.assertNotIn('\\u00e9', team.repair_prompt)
+
+        # Persisted review.json keeps both canonical criteria AND restored valid findings
+        review_files = list((self.root / 'state-rev-light-ok' / 'runs' / job).glob('attempt-1-*/review.json'))
+        self.assertEqual(1, len(review_files))
+        persisted = json.loads(review_files[0].read_text(encoding='utf-8'))
+        self.assertEqual(criteria, [r['criterion'] for r in persisted['review']['results']])
+        self.assertEqual(valid_findings, persisted['review']['findings'])
+        # review_findings recorded once (from draft), never duplicated
+        self.assertEqual(1, len(result['review_findings']))
+        self.assertEqual(2, len(result['review_findings'][0]['findings']))
+
+    def test_reviewer_repair_restores_valid_blocking_findings_and_triggers_diagnostician(self):
+        blocking_finding = {
+            'severity': 'high',
+            'category': 'security',
+            'file': 'files.txt',
+            'title': 'Faille bloquante déjà détectée',
+            'detail': 'Détail unique-marker-blocking-1 devant bloquer la vérification.',
+            'reproduction': 'repro bloquante',
+        }
+        criteria = ['files.txt est sécurisé', 'dossier.txt est intact']
+
+        class BlockingFindingPreservedTeam:
+            def __init__(self):
+                self.roles = []
+                self.repair_prompt = ''
+                self.worker_runs = 0
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                self.roles.append(role)
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': criteria,
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip().startswith('safe')"]],
+                    }
+                if role == 'worker':
+                    self.worker_runs += 1
+                    (cwd / 'files.txt').write_text('safe-v2\n' if self.worker_runs > 1 else 'safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    if (cwd / 'files.txt').read_text(encoding='utf-8').strip() == 'safe':
+                        return {
+                            'results': [
+                                {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                                {'criterion': 'Aucun changement sur dossier.txt', 'passed': True, 'evidence': 'intact'},
+                            ],
+                            'findings': [blocking_finding],
+                        }
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'safe-v2'},
+                            {'criterion': 'dossier.txt est intact', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': [],
+                    }
+                if role == 'reviewer-repair':
+                    self.repair_prompt = prompt
+                    return {
+                        'results': [
+                            {'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'},
+                            {'criterion': 'dossier.txt est intact', 'passed': True, 'evidence': 'intact'},
+                        ],
+                        'findings': [],
+                    }
+                if role == 'diagnostician':
+                    return {
+                        'tasks': ['symlinks'],
+                        'replan': False,
+                        'reason': 'Corriger la faille bloquante dans files.txt',
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = BlockingFindingPreservedTeam()
+        factory = Factory(self.root / 'state-rev-light-block', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-light-block')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertEqual(2, result['attempt'])
+        self.assertEqual(
+            ['coordinator', 'worker', 'reviewer', 'reviewer-repair', 'diagnostician', 'worker', 'reviewer'],
+            team.roles,
+        )
+        self.assertIn('1 valid findings', team.repair_prompt)
+        self.assertNotIn('unique-marker-blocking-1', team.repair_prompt)
+        attempt1_reviews = list((self.root / 'state-rev-light-block' / 'runs' / job).glob('attempt-1-*/review.json'))
+        self.assertEqual(1, len(attempt1_reviews))
+        persisted = json.loads(attempt1_reviews[0].read_text(encoding='utf-8'))
+        self.assertEqual(criteria, [r['criterion'] for r in persisted['review']['results']])
+        self.assertEqual([blocking_finding], persisted['review']['findings'])
+
+    def test_reviewer_repair_sends_full_draft_when_findings_schema_is_invalid(self):
+        invalid_finding = {
+            'severity': 'not-a-severity',
+            'category': 'logic',
+            'file': 'files.txt',
+            'title': 'Invalid finding marker',
+            'detail': 'unique-invalid-finding-detail',
+            'reproduction': '',
+        }
+        criteria = ['files.txt est sécurisé']
+
+        class InvalidFindingsRepairTeam:
+            def __init__(self):
+                self.repair_prompt = ''
+
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                if role == 'coordinator':
+                    return {
+                        'question': '',
+                        'criteria': criteria,
+                        'tasks': [{
+                            'id': 'symlinks',
+                            'instructions': 'Sécuriser files.txt',
+                            'files': ['files.txt'],
+                            'depends_on': [],
+                            'visual': False,
+                            'hints': ['files.txt:1'],
+                        }],
+                        'proofs': [],
+                        'recreated_journeys': [],
+                        'checks': [[sys.executable, '-c', "assert open('files.txt').read().strip() == 'safe'"]],
+                    }
+                if role == 'worker':
+                    (cwd / 'files.txt').write_text('safe\n', encoding='utf-8')
+                    return 'ok'
+                if role == 'reviewer':
+                    return {
+                        'results': [{'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'}],
+                        'findings': [invalid_finding],
+                    }
+                if role == 'reviewer-repair':
+                    self.repair_prompt = prompt
+                    return {
+                        'results': [{'criterion': 'files.txt est sécurisé', 'passed': True, 'evidence': 'ok'}],
+                        'findings': [{**invalid_finding, 'severity': 'low'}],
+                    }
+                raise AssertionError(f'Rôle inattendu: {role}')
+
+        team = InvalidFindingsRepairTeam()
+        factory = Factory(self.root / 'state-rev-invalid-findings', team)
+        factory.register('demo', self.repo, attempts=2)
+        job = factory.submit('demo', 'Sécuriser files.txt', 'rev-invalid-findings')
+        with patch('softwarefactory.checks.sandbox_check', side_effect=_direct_sandbox_check):
+            result = factory.run(job)
+
+        self.assertEqual('verified', result['state'], result['feedback'])
+        self.assertIn('unique-invalid-finding-detail', team.repair_prompt)
+        self.assertIn('not-a-severity', team.repair_prompt)
+        self.assertNotIn('already preserved', team.repair_prompt)
+        self.assertEqual(1, len(result['review_findings']))
+        self.assertEqual('low', result['review_findings'][0]['findings'][0]['severity'])
 
 
 if __name__ == '__main__':

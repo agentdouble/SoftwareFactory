@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -221,6 +222,8 @@ def validate_findings(raw, *, allow_probe=False):
 
 
 _CRITERION_TRANSLATION = str.maketrans({
+    '\u00ab': '"',
+    '\u00bb': '"',
     '\u2018': "'",
     '\u2019': "'",
     '\u201a': "'",
@@ -239,52 +242,272 @@ _CRITERION_TRANSLATION = str.maketrans({
     '\u2014': '-',
     '\u2015': '-',
     '\u2212': '-',
+    '\u2026': '...',
 })
+_SURROGATE_PAIR_RE = re.compile(
+    r'\\u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})'
+)
+_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9a-fA-F]{4})')
+_FRENCH_OPEN_QUOTE_SPACE_RE = re.compile(r'«\s+')
+_FRENCH_CLOSE_QUOTE_SPACE_RE = re.compile(r'\s+»')
+_FRENCH_PUNCT_SPACE_RE = re.compile(r'\s+([:;?!])')
+_MARKDOWN_DELIM_RE = re.compile(r'[`*_]+')
 _LEADING_INDEX_RE = re.compile(
     r'^(?:(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|\d+\s*[.):-])|[-*•])\s+'
 )
 
 
+def _decode_unicode_escapes(text):
+    if '\\u' not in text:
+        return text
+    text = _SURROGATE_PAIR_RE.sub(
+        lambda m: chr(0x10000 + ((int(m.group(1), 16) - 0xD800) << 10) + (int(m.group(2), 16) - 0xDC00)),
+        text,
+    )
+    return _UNICODE_ESCAPE_RE.sub(
+        lambda m: m.group(0) if 0xD800 <= (cp := int(m.group(1), 16)) <= 0xDFFF else chr(cp),
+        text,
+    )
+
+
 def _normalize_criterion(text):
-    normalized = unicodedata.normalize('NFKC', text).translate(_CRITERION_TRANSLATION)
+    normalized = unicodedata.normalize('NFKC', _decode_unicode_escapes(text))
+    normalized = _FRENCH_OPEN_QUOTE_SPACE_RE.sub('«', normalized)
+    normalized = _FRENCH_CLOSE_QUOTE_SPACE_RE.sub('»', normalized)
+    normalized = _FRENCH_PUNCT_SPACE_RE.sub(r'\1', normalized)
+    normalized = normalized.translate(_CRITERION_TRANSLATION)
     normalized = ' '.join(normalized.split())
     while True:
         stripped = _LEADING_INDEX_RE.sub('', normalized)
         if not stripped or stripped == normalized:
             break
         normalized = stripped
-    normalized = normalized.rstrip('.; \t')
+    normalized = normalized.rstrip('.;: \t')
     return normalized.casefold()
 
 
-def _match_review_criteria(rows, criteria):
+def _loose_criterion(text):
+    normalized = _normalize_criterion(text)
+    decomposed = ''.join(
+        ch for ch in unicodedata.normalize('NFD', normalized)
+        if unicodedata.category(ch) != 'Mn'
+    )
+    without_markdown = _MARKDOWN_DELIM_RE.sub('', decomposed)
+    alnum_spaced = ''.join(ch if ch.isalnum() else ' ' for ch in without_markdown)
+    return ' '.join(alnum_spaced.split())
+
+
+def _is_truncated_prefix_text(prefix, target):
+    if not prefix or not target or len(prefix) >= len(target):
+        return False
+    if not target.startswith(prefix):
+        return False
+    return len(prefix) >= 24 or (len(prefix) >= 12 and len(prefix) * 2 >= len(target))
+
+
+def _is_truncated_prefix(row_norm, row_loose, crit_norm, crit_loose):
+    return (
+        _is_truncated_prefix_text(row_norm.rstrip('.,;: \t'), crit_norm.rstrip('.,;: \t'))
+        or _is_truncated_prefix_text(row_loose, crit_loose)
+    )
+
+
+def _match_by_key(remaining_rows, remaining_criteria, key_fn, seen, matched, duplicate_items):
+    seen_keys = {key for c in seen if (key := key_fn(c))}
+    by_crit_key = {}
+    for crit in remaining_criteria:
+        key = key_fn(crit)
+        if key:
+            by_crit_key.setdefault(key, []).append(crit)
+    by_row_key = {}
+    for idx, raw in remaining_rows:
+        key = key_fn(raw)
+        if key:
+            by_row_key.setdefault(key, []).append((idx, raw))
+
+    next_rows = []
+    for idx, raw in remaining_rows:
+        key = key_fn(raw)
+        if not key:
+            next_rows.append((idx, raw))
+            continue
+        crit_matches = by_crit_key.get(key, ())
+        row_matches = by_row_key.get(key, ())
+        if len(crit_matches) == 1 and len(row_matches) == 1:
+            crit = crit_matches[0]
+            matched[idx] = crit
+            seen.add(crit)
+            seen_keys.add(key)
+        elif (len(crit_matches) == 1 and len(row_matches) > 1) or (not crit_matches and key in seen_keys):
+            duplicate_items.append((idx, raw))
+        else:
+            next_rows.append((idx, raw))
+    next_criteria = [c for c in remaining_criteria if c not in seen]
+    return next_rows, next_criteria
+
+
+def _resolve_review_criteria(rows, criteria):
+    if not isinstance(rows, list):
+        return {}, list(criteria), [], []
     criteria_set = set(criteria)
+    matched = {}
     seen = set()
-    unmatched_rows = []
-    for row in rows:
+    duplicate_items = []
+    unmatched_items = []
+    remaining_rows = []
+
+    # Pass 1: exact match
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict) or not isinstance(row.get('criterion'), str):
-            raise ReviewFormatError('résultat de revue sans critère unique')
+            unmatched_items.append((idx, row.get('criterion') if isinstance(row, dict) else row))
+            continue
         raw = row['criterion']
         if raw in criteria_set:
             if raw in seen:
-                raise ReviewFormatError('résultat de revue sans critère unique')
-            seen.add(raw)
+                duplicate_items.append((idx, raw))
+            else:
+                matched[idx] = raw
+                seen.add(raw)
         else:
-            unmatched_rows.append(row)
-    if unmatched_rows:
-        by_norm = {}
-        for criterion in criteria:
-            if criterion in seen:
+            remaining_rows.append((idx, raw))
+
+    remaining_criteria = [c for c in criteria if c not in seen]
+
+    # Pass 2: normalized match (1-to-1 unique)
+    if remaining_rows:
+        remaining_rows, remaining_criteria = _match_by_key(
+            remaining_rows, remaining_criteria, _normalize_criterion,
+            seen, matched, duplicate_items,
+        )
+
+    # Pass 3: loose match (accent/markdown/punctuation-insensitive, 1-to-1 unique)
+    if remaining_rows:
+        remaining_rows, remaining_criteria = _match_by_key(
+            remaining_rows, remaining_criteria, _loose_criterion,
+            seen, matched, duplicate_items,
+        )
+
+    # Pass 4: unambiguous truncated prefix
+    if remaining_rows and remaining_criteria:
+        norm_by_crit = {c: _normalize_criterion(c) for c in criteria}
+        loose_by_crit = {c: _loose_criterion(c) for c in criteria}
+        remaining_criteria_set = set(remaining_criteria)
+        row_candidates = {}
+        crit_candidates = {}
+        for idx, raw in remaining_rows:
+            r_norm = _normalize_criterion(raw)
+            r_loose = _loose_criterion(raw)
+            hits_all = [
+                c for c in criteria
+                if _is_truncated_prefix(r_norm, r_loose, norm_by_crit[c], loose_by_crit[c])
+            ]
+            if len(hits_all) == 1 and hits_all[0] in remaining_criteria_set:
+                target = hits_all[0]
+                row_candidates[idx] = target
+                crit_candidates.setdefault(target, []).append(idx)
+            elif hits_all:
+                for target in hits_all:
+                    if target in remaining_criteria_set:
+                        crit_candidates.setdefault(target, []).append(idx)
+        for idx, target in row_candidates.items():
+            if len(crit_candidates.get(target, ())) == 1:
+                matched[idx] = target
+                seen.add(target)
+        remaining_rows = [(idx, raw) for idx, raw in remaining_rows if idx not in matched]
+        remaining_criteria = [c for c in remaining_criteria if c not in seen]
+
+    # Pass 5: unambiguous minor typo via SequenceMatcher on _loose_criterion
+    if remaining_rows and remaining_criteria:
+        loose_by_crit = {c: _loose_criterion(c) for c in criteria}
+        loose_by_row = {idx: _loose_criterion(raw) for idx, raw in remaining_rows}
+        seen_criteria = [c for c in criteria if c in seen]
+        scores = {}
+        for idx, _raw in remaining_rows:
+            r_loose = loose_by_row[idx]
+            if not r_loose:
                 continue
-            key = _normalize_criterion(criterion)
-            if key:
-                by_norm.setdefault(key, []).append(criterion)
-        for row in unmatched_rows:
-            key = _normalize_criterion(row['criterion'])
-            matches = by_norm.get(key, ())
-            if len(matches) != 1 or matches[0] in seen:
-                raise ReviewFormatError('résultat de revue sans critère unique')
-            seen.add(matches[0])
+            scores[idx] = {
+                c: SequenceMatcher(None, r_loose, loose_by_crit[c]).ratio()
+                for c in remaining_criteria
+                if loose_by_crit[c]
+            }
+        best_crit_for_row = {}
+        for idx, crit_scores in scores.items():
+            if len(loose_by_row[idx]) < 12 or not crit_scores:
+                continue
+            ranked = sorted(crit_scores.items(), key=lambda kv: kv[1], reverse=True)
+            top_crit, top_score = ranked[0]
+            if len(loose_by_crit[top_crit]) < 12 or top_score < 0.86:
+                continue
+            second_remaining = ranked[1][1] if len(ranked) > 1 else 0.0
+            best_seen = max(
+                (
+                    SequenceMatcher(None, loose_by_row[idx], loose_by_crit[sc]).ratio()
+                    for sc in seen_criteria
+                    if loose_by_crit[sc]
+                ),
+                default=0.0,
+            )
+            if top_score - max(second_remaining, best_seen) < 0.08:
+                continue
+            best_crit_for_row[idx] = top_crit
+
+        best_row_for_crit = {}
+        for c in remaining_criteria:
+            if len(loose_by_crit[c]) < 12:
+                continue
+            row_scores = [(idx, scores[idx][c]) for idx in scores if c in scores[idx]]
+            if not row_scores:
+                continue
+            ranked = sorted(row_scores, key=lambda kv: kv[1], reverse=True)
+            top_idx, top_score = ranked[0]
+            if len(loose_by_row[top_idx]) < 12 or top_score < 0.86:
+                continue
+            second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+            if top_score - second_score < 0.08:
+                continue
+            best_row_for_crit[c] = top_idx
+
+        for idx, crit in best_crit_for_row.items():
+            if best_row_for_crit.get(crit) == idx:
+                matched[idx] = crit
+                seen.add(crit)
+        remaining_rows = [(idx, raw) for idx, raw in remaining_rows if idx not in matched]
+        remaining_criteria = [c for c in remaining_criteria if c not in seen]
+
+    unmatched_items.extend(remaining_rows)
+    unmatched_items.sort(key=lambda item: item[0])
+    duplicate_items.sort(key=lambda item: item[0])
+    missing = [c for c in criteria if c not in seen]
+    unmatched = [val for _idx, val in unmatched_items]
+    duplicates = [val for _idx, val in duplicate_items]
+    return matched, missing, unmatched, duplicates
+
+
+def _match_review_criteria(rows, criteria):
+    matched, missing, unmatched, duplicates = _resolve_review_criteria(rows, criteria)
+    if missing or unmatched or duplicates or len(matched) != len(criteria) or len(matched) != len(rows):
+        raise ReviewFormatError('résultat de revue sans critère unique')
+    return matched
+
+
+def canonicalize_review_criteria(review, criteria):
+    if not isinstance(review, dict) or not isinstance(review.get('results'), list):
+        return review, False
+    rows = review['results']
+    try:
+        matched = _match_review_criteria(rows, criteria)
+    except ReviewFormatError:
+        return review, False
+    if all(rows[idx]['criterion'] == matched[idx] for idx in range(len(rows))):
+        return review, False
+    canonical_rows = [{**row, 'criterion': matched[idx]} for idx, row in enumerate(rows)]
+    return {**review, 'results': canonical_rows}, True
+
+
+def describe_review_criteria_mismatch(rows, criteria):
+    _matched, missing, unmatched, duplicates = _resolve_review_criteria(rows, criteria)
+    return {'missing': missing, 'unmatched': unmatched, 'duplicates': duplicates}
 
 
 def verdict(review, criteria):

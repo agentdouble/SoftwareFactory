@@ -9,7 +9,17 @@ from datetime import datetime
 from pathlib import Path
 
 from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, sandbox_env, usage, web_health
-from .agents import BLOCKING_SEVERITIES, WRITE_ROLES, Agent, ReviewFormatError, validate_findings, validate_plan, verdict
+from .agents import (
+    BLOCKING_SEVERITIES,
+    WRITE_ROLES,
+    Agent,
+    ReviewFormatError,
+    canonicalize_review_criteria,
+    describe_review_criteria_mismatch,
+    validate_findings,
+    validate_plan,
+    verdict,
+)
 from .branches import DEV, PROD, current_target, development_base
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
@@ -1153,7 +1163,8 @@ class Factory:
             'fully addressed and covered; fail a criterion or add a high finding if any revision is missing. '
             'If user_notes is non-empty, you MUST also verify that every user precision in user_notes is honored. '
             'Do not change files. Executed checks and output: '
-            + json.dumps(reports + reviewer_measured + extra_evidence) + '\nCriteria: ' + json.dumps(plan['criteria']) + '\n' + reviewer_context)
+            + json.dumps(reports + reviewer_measured + extra_evidence, ensure_ascii=False)
+            + '\nCriteria: ' + json.dumps(plan['criteria'], ensure_ascii=False) + '\n' + reviewer_context)
         self.store.record(key, 'review_started', sha)
         review = self._invoke(key, 'reviewer', '', prompt, review_tree, folder / 'reviewer', deadline, lock_fd, profile['model'])
         (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': review}, ensure_ascii=False, indent=2))
@@ -1272,9 +1283,43 @@ class Factory:
         self, key, review, criteria, profile, job, sha, review_tree, folder, deadline, lock_fd, *, findings_recorded=False
     ):
         try:
-            return verdict(review, criteria)
+            findings = verdict(review, criteria)
         except ReviewFormatError as exc:
             self.store.record(key, 'review_validation_failed', str(exc))
+            mismatch = describe_review_criteria_mismatch(
+                review.get('results') if isinstance(review, dict) else None,
+                criteria,
+            )
+            draft_findings = None
+            if isinstance(review, dict) and isinstance(review.get('findings'), list) and review['findings']:
+                try:
+                    draft_findings = validate_findings(review['findings'])
+                except FactoryError:
+                    draft_findings = None
+            if draft_findings:
+                draft_for_repair = {**review, 'findings': []}
+                findings_instruction = (
+                    f'The controller already preserved the {len(draft_findings)} valid findings from the draft review; '
+                    'return "findings": [] so you focus exclusively on fixing results (do NOT re-emit those findings).\n'
+                )
+            else:
+                draft_for_repair = review
+                findings_instruction = (
+                    'Preserve every concrete finding from the draft in findings (or [] if none), ensuring each finding conforms '
+                    'to the required schema.\n'
+                )
+            mismatch_sections = ''
+            if mismatch['missing']:
+                mismatch_sections += (
+                    f'Missing expected criteria ({len(mismatch["missing"])}): '
+                    f'{json.dumps(mismatch["missing"], ensure_ascii=False)}\n'
+                )
+            bad_draft_criteria = [*mismatch['unmatched'], *mismatch['duplicates']]
+            if bad_draft_criteria:
+                mismatch_sections += (
+                    f'Invalid/unmatched or duplicate draft criteria ({len(bad_draft_criteria)}): '
+                    f'{json.dumps(bad_draft_criteria, ensure_ascii=False)}\n'
+                )
             repair_prompt = (
                 'Your previous SoftwareFactory JSON review failed controller format validation. '
                 'Do NOT re-explore the repository or run shell commands. '
@@ -1282,11 +1327,11 @@ class Factory:
                 'Return in results EXACTLY one entry per exact criterion string listed in Expected criteria '
                 '(copy each criterion string verbatim without paraphrasing, omitting, or duplicating any criterion), '
                 'with a boolean passed and a non-empty evidence string. '
-                'Preserve every concrete finding from the draft in findings (or [] if none), ensuring each finding conforms '
-                'to the required schema.\n'
+                + findings_instruction +
                 f'Validation error: {exc}\n'
                 f'Expected criteria ({len(criteria)}): {json.dumps(criteria, ensure_ascii=False)}\n'
-                'Draft review:\n' + json.dumps(review, ensure_ascii=False)
+                + mismatch_sections +
+                'Draft review:\n' + json.dumps(draft_for_repair, ensure_ascii=False)
             )
             try:
                 repaired = self._invoke(
@@ -1295,23 +1340,38 @@ class Factory:
                 )
             except (FactoryError, ValueError, OSError, subprocess.SubprocessError):
                 raise exc from None
-            if not isinstance(repaired, dict) or repaired == review:
+            if not isinstance(repaired, dict):
+                raise exc from None
+            if draft_findings and repaired.get('findings') in (None, []):
+                repaired = {**repaired, 'findings': list(draft_findings)}
+            if repaired == review:
                 raise exc from None
             try:
                 findings = verdict(repaired, criteria)
             except ReviewFormatError:
                 raise
             except FactoryError:
-                (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': repaired}, ensure_ascii=False, indent=2))
+                canonical, _ = canonicalize_review_criteria(repaired, criteria)
+                (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': canonical}, ensure_ascii=False, indent=2))
                 self.store.record(key, 'review_repaired', str(exc))
                 if not findings_recorded:
-                    self._record_review_findings(key, job, sha, repaired)
+                    self._record_review_findings(key, job, sha, canonical)
                 raise
-            (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': repaired}, ensure_ascii=False, indent=2))
+            canonical, _ = canonicalize_review_criteria(repaired, criteria)
+            (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': canonical}, ensure_ascii=False, indent=2))
             self.store.record(key, 'review_repaired', str(exc))
             if not findings_recorded:
-                self._record_review_findings(key, job, sha, repaired)
+                self._record_review_findings(key, job, sha, canonical)
             return findings
+        except FactoryError:
+            canonical, changed = canonicalize_review_criteria(review, criteria)
+            if changed:
+                (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': canonical}, ensure_ascii=False, indent=2))
+            raise
+        canonical, changed = canonicalize_review_criteria(review, criteria)
+        if changed:
+            (folder / 'review.json').write_text(json.dumps({'sha': sha, 'review': canonical}, ensure_ascii=False, indent=2))
+        return findings
 
     def _repair(self, error, plan, job, checkout, folder, deadline, lock_fd):
         if not plan.get('proofs') and job['profile'].get('proof_version', 0) < 2:
@@ -1354,7 +1414,7 @@ class Factory:
             'For a visual task, exercise the real changed screen with representative data in the assigned '
             'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +
-            json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria) + '\n' + context)
+            json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria, ensure_ascii=False) + '\n' + context)
         self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model,
                      effort_override=effort_override)
         git(tree, 'add', '-A')
