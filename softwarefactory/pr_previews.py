@@ -3,6 +3,7 @@ import re
 import subprocess
 import tempfile
 from fnmatch import fnmatchcase
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
 from . import native_previews, preview_assets
@@ -29,6 +30,10 @@ RENDERER_VERSION = 2
 
 
 class RenderError(FactoryError):
+    pass
+
+
+class AutoWebUnavailable(FactoryError):
     pass
 
 
@@ -72,6 +77,96 @@ def revision(info, slug, head=None):
 
 
 AUTO_OUT_DIRS = ('dist', 'build', 'out', '.output/public')
+_JS_SCRIPT_TYPES = frozenset({
+    'module',
+    'text/javascript',
+    'application/javascript',
+    'text/ecmascript',
+    'application/ecmascript',
+})
+_UNBUILT_SCRIPT_SUFFIXES = ('.jsx', '.tsx', '.ts', '.mts', '.cts', '.vue', '.svelte')
+_HTML_COMMENT_RE = re.compile(r'<!--.*?-->', re.DOTALL)
+
+
+class _UnbuiltScriptDetector(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.unbuilt = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.unbuilt or tag != 'script':
+            return
+        attr_map = {}
+        for key, value in attrs:
+            if key not in attr_map:
+                attr_map[key] = value
+        script_type = (attr_map.get('type') or '').split(';', 1)[0].strip().lower()
+        if script_type and script_type not in _JS_SCRIPT_TYPES:
+            return
+        src = (attr_map.get('src') or '').strip().lower()
+        if not src or src.startswith(('http://', 'https://', '//', 'data:')):
+            return
+        clean_path = re.split(r'[?#]', src, maxsplit=1)[0]
+        if clean_path.endswith(_UNBUILT_SCRIPT_SUFFIXES):
+            self.unbuilt = True
+
+
+def _is_unbuilt_html(html: str) -> bool:
+    stripped = _HTML_COMMENT_RE.sub('', html)
+    if '%PUBLIC_URL%' in stripped:
+        return True
+    parser = _UnbuiltScriptDetector()
+    parser.feed(stripped)
+    parser.close()
+    return parser.unbuilt
+
+
+def _unmounted_auto_output_error(app_root, checkout_root):
+    nested_entries = []
+    non_empty_dirs = []
+    for out in AUTO_OUT_DIRS:
+        raw_out = app_root / out
+        if raw_out.is_symlink():
+            continue
+        if any((app_root / parent).is_symlink() for parent in PurePosixPath(out).parents if str(parent) != '.'):
+            continue
+        candidate = raw_out.resolve()
+        if not candidate.is_relative_to(checkout_root) or not candidate.is_dir():
+            continue
+        try:
+            children = [child for child in candidate.iterdir() if child.name != '.gitkeep']
+        except OSError:
+            continue
+        if not children:
+            continue
+        non_empty_dirs.append(candidate.relative_to(checkout_root).as_posix())
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if not child.resolve().is_relative_to(checkout_root):
+                continue
+            nested_index = child / 'index.html'
+            if nested_index.is_symlink() or not nested_index.is_file():
+                continue
+            resolved_index = nested_index.resolve()
+            if resolved_index.is_relative_to(checkout_root):
+                nested_entries.append(resolved_index.relative_to(checkout_root).as_posix())
+    if nested_entries:
+        unique_entries = sorted(set(nested_entries))
+        listed = ', '.join(unique_entries[:4])
+        if len(unique_entries) > 4:
+            listed += f' (+{len(unique_entries) - 4})'
+        return (
+            f'sorties HTML imbriquées sans index.html racine ({listed}) : '
+            'prévoir .sfactory/capture ou configurer les vues avec sf design configure'
+        )
+    if non_empty_dirs:
+        listed = ', '.join(dict.fromkeys(non_empty_dirs))
+        return (
+            f'dossier de build sans index.html racine ({listed}) : '
+            'prévoir .sfactory/capture ou configurer les vues avec sf design configure'
+        )
+    return None
 
 
 def _web_commands(manager, install_dir, app_dir):
@@ -149,13 +244,17 @@ def auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd):
     finally:
         if linked_modules:
             cleanup_node_modules(linked_modules)
-    app_root = (checkout / spec['app_dir']).resolve() if spec['app_dir'] else checkout.resolve()
+    checkout_root = checkout.resolve()
+    app_root = (checkout / spec['app_dir']).resolve() if spec['app_dir'] else checkout_root
     for out in AUTO_OUT_DIRS:
         candidate = (app_root / out).resolve()
-        if candidate.is_relative_to(checkout.resolve()) and (candidate / 'index.html').is_file():
+        if candidate.is_relative_to(checkout_root) and (candidate / 'index.html').is_file():
             mount = str(PurePosixPath(spec['app_dir']) / out) if spec['app_dir'] else out
             return dict(mounts={'/': mount}, views=[dict(id='accueil', path='/', ready='body', require_content=True)],
                         spa=True)
+    reason = _unmounted_auto_output_error(app_root, checkout_root)
+    if reason:
+        raise AutoWebUnavailable(reason)
     return fallback_policy(bare, sha)
 
 
@@ -164,7 +263,16 @@ def fallback_policy(bare, sha):
     paths = git(bare, 'ls-tree', '-r', '--name-only', sha, '--', *entries).splitlines()
     entry = next((entry for entry in entries if entry in paths), None)
     if entry is None:
-        raise FactoryError('prévoir .sfactory/capture ou une vue web rendue avec sf design configure')
+        raise AutoWebUnavailable('prévoir .sfactory/capture ou une vue web rendue avec sf design configure')
+    try:
+        content = git(bare, 'show', f'{sha}:{entry}')
+    except FactoryError:
+        content = ''
+    if content and _is_unbuilt_html(content):
+        raise AutoWebUnavailable(
+            f'entrée HTML source non compilée ({entry}) : '
+            'prévoir .sfactory/capture ou configurer le build avec sf design configure'
+        )
     root = str(PurePosixPath(entry).parent)
     return dict(mounts={'/': root}, views=[dict(id='accueil', path='/', ready='body', require_content=True)])
 

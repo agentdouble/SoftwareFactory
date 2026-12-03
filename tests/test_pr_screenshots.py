@@ -14,6 +14,20 @@ from softwarefactory import native_previews, pr_previews, preview_assets
 from softwarefactory.process import git
 
 
+def _has_macos_xctest():
+    if sys.platform != 'darwin':
+        return False
+    try:
+        return subprocess.run(
+            ['xcrun', '--find', 'xctest'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class PreviewTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -71,7 +85,7 @@ class PreviewTest(unittest.TestCase):
         self.head = self.info['head']['sha'] = git(self.repo, 'rev-parse', 'HEAD')
         self.files = [[dict(filename=name) for name in files]]
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'AppKit requiert macOS')
+    @unittest.skipUnless(_has_macos_xctest(), 'AppKit/XCTest requiert macOS avec Xcode')
     def test_swiftpm_journey_publishes_the_view_from_the_pr(self):
         journey = 'Tests/ShopTests/CartJourneyTests.swift'
         self.commit_files({'Package.swift': """// swift-tools-version: 5.9
@@ -398,3 +412,200 @@ final class CartJourneyTests: XCTestCase {
         missing_js = FakeRoute('http://sfactory.test/assets/missing.js')
         browser.serve(missing_js, self.repo, policy)
         self.assertEqual(404, missing_js.result['status'])
+
+    def test_multi_target_build_raises_auto_web_unavailable_and_skips_capture(self):
+        git(self.repo, 'rm', 'index.html')
+        self.commit_files({
+            'web/package.json': json.dumps({'name': 'shop-web', 'scripts': {'build': 'vite build'}}),
+            'web/package-lock.json': '{"name":"shop-web","lockfileVersion":3}\n',
+            'web/index.html': '<div id="root"></div><script type="module" src="/src/main.jsx"></script>',
+            'web/src/main.jsx': 'export const app = 1;\n',
+        })
+
+        def fake_sandbox(checkout, cmd, log, deadline, fd):
+            if 'build' in cmd:
+                for target in ('legacy', 'storefront'):
+                    out = checkout / 'web' / 'dist' / target
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / 'index.html').write_text(f'<main><h1>{target}</h1></main>')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            checkout = folder / 'checkout'
+            git(self.remote, 'worktree', 'add', '--detach', checkout, self.head)
+            try:
+                with (folder / 'lock').open('a') as lock, patch(
+                    'softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox
+                ):
+                    with self.assertRaises(pr_previews.AutoWebUnavailable) as ctx:
+                        pr_previews.auto_web_policy(
+                            self.profile, self.remote, checkout, folder, self.head, None, lock.fileno()
+                        )
+            finally:
+                git(self.remote, 'worktree', 'remove', '--force', checkout)
+
+        message = str(ctx.exception)
+        self.assertIn('web/dist/legacy/index.html', message)
+        self.assertIn('web/dist/storefront/index.html', message)
+        self.assertIn('sf design configure', message)
+        self.assertIn('.sfactory/capture', message)
+
+        with (
+            patch('softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox),
+            patch('softwarefactory.pr_previews.capture') as mock_capture,
+        ):
+            with self.assertRaises(pr_previews.RenderError) as publish_ctx:
+                self.publish()
+        mock_capture.assert_not_called()
+        self.assertIn('web/dist/legacy/index.html', str(publish_ctx.exception))
+        self.assertIn('web/dist/storefront/index.html', str(publish_ctx.exception))
+        self.assertEqual([], self.patches)
+
+    def test_multi_target_build_caps_listed_nested_outputs_to_four(self):
+        git(self.repo, 'rm', 'index.html')
+        self.commit_files({
+            'web/package.json': json.dumps({'name': 'multi', 'scripts': {'build': 'vite build'}}),
+            'web/package-lock.json': '{"name":"multi","lockfileVersion":3}\n',
+        })
+
+        def fake_sandbox(checkout, cmd, log, deadline, fd):
+            if 'build' in cmd:
+                for target in ('app5', 'app1', 'app4', 'app2', 'app3'):
+                    out = checkout / 'web' / 'dist' / target
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / 'index.html').write_text('<main>ok</main>')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            checkout = folder / 'checkout'
+            git(self.remote, 'worktree', 'add', '--detach', checkout, self.head)
+            try:
+                with (folder / 'lock').open('a') as lock, patch(
+                    'softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox
+                ):
+                    with self.assertRaises(pr_previews.AutoWebUnavailable) as ctx:
+                        pr_previews.auto_web_policy(
+                            self.profile, self.remote, checkout, folder, self.head, None, lock.fileno()
+                        )
+            finally:
+                git(self.remote, 'worktree', 'remove', '--force', checkout)
+
+        message = str(ctx.exception)
+        for target in ('app1', 'app2', 'app3', 'app4'):
+            self.assertIn(f'web/dist/{target}/index.html', message)
+        self.assertNotIn('web/dist/app5/index.html', message)
+        self.assertIn('(+1)', message)
+
+    def test_non_empty_dist_without_root_index_raises_auto_web_unavailable_for_plain_js_template(self):
+        git(self.repo, 'rm', 'index.html')
+        self.commit_files({
+            'web/package.json': json.dumps({'name': 'lib-web', 'scripts': {'build': 'vite build'}}),
+            'web/package-lock.json': '{"name":"lib-web","lockfileVersion":3}\n',
+            'web/index.html': '<div id="root"></div><script type="module" src="/src/main.js"></script>',
+            'web/src/main.js': 'export const app = 1;\n',
+        })
+
+        def fake_sandbox(checkout, cmd, log, deadline, fd):
+            if 'build' in cmd:
+                out = checkout / 'web' / 'dist'
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'index.js').write_text('export default 1;\n')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            checkout = folder / 'checkout'
+            git(self.remote, 'worktree', 'add', '--detach', checkout, self.head)
+            try:
+                with (folder / 'lock').open('a') as lock, patch(
+                    'softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox
+                ):
+                    with self.assertRaises(pr_previews.AutoWebUnavailable) as ctx:
+                        pr_previews.auto_web_policy(
+                            self.profile, self.remote, checkout, folder, self.head, None, lock.fileno()
+                        )
+            finally:
+                git(self.remote, 'worktree', 'remove', '--force', checkout)
+
+        self.assertIn('web/dist', str(ctx.exception))
+        self.assertIn('sf design configure', str(ctx.exception))
+        self.assertIn('.sfactory/capture', str(ctx.exception))
+
+    def test_fallback_policy_rejects_unbuilt_html_and_allows_browser_ready_scripts(self):
+        unbuilt_samples = (
+            '<div id="root"></div><script type="module" src="/src/main.tsx"></script>',
+            '<div id="root"></div><script type="module" src="/src/main.tsx?v=1"></script>',
+            '<div id="root"></div><script src="/src/main.JSX#entry"></script>',
+            '<div id="root"></div><script type="text/javascript; charset=utf-8" src="./app.ts"></script>',
+            '<div id="root"></div><script type="application/javascript" src="./app.mts"></script>',
+            '<div id="root"></div><script type="application/ecmascript" src="./app.cts"></script>',
+            '<div id="root"></div><script type="text/ecmascript" src="./App.vue"></script>',
+            '<div id="root"></div><script type="module" src="./App.svelte"></script>',
+            '<link rel="icon" href="%PUBLIC_URL%/favicon.ico"><div id="root"></div>',
+        )
+        for sample in unbuilt_samples:
+            with self.subTest(unbuilt=sample):
+                self.commit_files({'index.html': sample})
+                with self.assertRaises(pr_previews.AutoWebUnavailable) as ctx:
+                    pr_previews.fallback_policy(self.remote, self.head)
+                self.assertIn('configurer le build', str(ctx.exception))
+                self.assertIn('sf design configure', str(ctx.exception))
+
+        allowed_samples = (
+            '<main><h1>OK</h1></main><script src="/missing-build.js"></script>',
+            '<!-- <script type="module" src="/src/main.tsx"></script> %PUBLIC_URL% --><main>OK</main>',
+            '<main>OK</main><script type="module" src="https://cdn.example.invalid/main.tsx"></script>',
+            '<main>OK</main><script src="http://cdn.example.invalid/main.jsx"></script>',
+            '<main>OK</main><script src="//cdn.example.invalid/main.ts"></script>',
+            '<main>OK</main><script src="data:text/javascript,void(0)//.tsx"></script>',
+            '<main>OK</main><script type="text/babel" src="/app.jsx"></script>',
+            '<main>OK</main><script type="text/jsx" src="/app.jsx"></script>',
+            '<main>OK</main><script type="application/json" src="/data.ts"></script>',
+            '<main>OK</main><script type="application/ld+json" src="/schema.ts"></script>',
+            '<main>OK</main><script type="importmap" src="/map.ts"></script>',
+            '<main>OK</main><script type="text/template" src="/tpl.vue"></script>',
+            '<main>OK</main><script type="text/plain" src="/raw.svelte"></script>',
+        )
+        for sample in allowed_samples:
+            with self.subTest(allowed=sample):
+                self.commit_files({'index.html': sample})
+                policy = pr_previews.fallback_policy(self.remote, self.head)
+                self.assertEqual({'/': '.'}, policy['mounts'])
+
+        git(self.repo, 'rm', 'index.html')
+        self.commit_files({'README.md': 'no html\n'})
+        with self.assertRaisesRegex(
+            pr_previews.AutoWebUnavailable,
+            r'^prévoir \.sfactory/capture ou une vue web rendue avec sf design configure$',
+        ):
+            pr_previews.fallback_policy(self.remote, self.head)
+
+    def test_in_place_build_without_auto_out_dir_falls_back_to_browser_ready_index(self):
+        self.commit_files({
+            'package.json': json.dumps({'name': 'inplace', 'scripts': {'build': 'esbuild app.js'}}),
+            'package-lock.json': '{"name":"inplace","lockfileVersion":3}\n',
+            'index.html': '<main><h1>Statique</h1></main><script src="/bundle.js"></script>',
+        })
+
+        def fake_sandbox(checkout, cmd, log, deadline, fd):
+            if 'build' in cmd:
+                (checkout / 'bundle.js').write_text('console.log("ok");\n')
+                empty_dist = checkout / 'dist'
+                empty_dist.mkdir(exist_ok=True)
+                (empty_dist / '.gitkeep').write_text('')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            checkout = folder / 'checkout'
+            git(self.remote, 'worktree', 'add', '--detach', checkout, self.head)
+            try:
+                with (folder / 'lock').open('a') as lock, patch(
+                    'softwarefactory.pr_previews.sandbox_check', side_effect=fake_sandbox
+                ):
+                    policy = pr_previews.auto_web_policy(
+                        self.profile, self.remote, checkout, folder, self.head, None, lock.fileno()
+                    )
+            finally:
+                git(self.remote, 'worktree', 'remove', '--force', checkout)
+
+        self.assertEqual({'/': '.'}, policy['mounts'])
+        self.assertNotIn('spa', policy)

@@ -4,7 +4,7 @@ from pathlib import Path
 from playwright.sync_api import Error as BrowserError
 
 from .design.browser import capture
-from .pr_previews import auto_web_policy, detect_web_build, fallback_policy, frontend
+from .pr_previews import AutoWebUnavailable, auto_web_policy, detect_web_build, fallback_policy, frontend
 from .process import git
 from .storage import FactoryError
 
@@ -146,7 +146,14 @@ def inspect_checkout(profile, bare, checkout, sha, folder, deadline, lock_fd, *,
                     report['reason'] = 'aucune entrée web statique ou buildable détectée'
                 (folder / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
                 return report
-            policy = auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd)
+            try:
+                policy = auto_web_policy(profile, bare, checkout, folder, sha, deadline, lock_fd)
+            except AutoWebUnavailable as exc:
+                if require_web:
+                    raise
+                report['reason'] = str(exc)
+                (folder / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
+                return report
         pages = capture(
             checkout, policy, folder, sha, deadline, lock_fd,
             runtime_only=True, explore=explore, repo=profile.get('repo'),
