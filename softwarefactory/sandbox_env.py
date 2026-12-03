@@ -136,21 +136,35 @@ def _sibling_worktrees(checkout_root):
     return siblings
 
 
+def canonical_repo_root(repo):
+    raw = Path(repo).expanduser()
+    try:
+        repo_path = raw.resolve()
+    except OSError:
+        return raw
+    try:
+        common_text = git(repo_path, 'rev-parse', '--git-common-dir').strip()
+        if common_text:
+            common = Path(common_text)
+            common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
+            if common.name == '.git':
+                return common.parent
+    except (FactoryError, OSError):
+        pass
+    return repo_path
+
+
 def local_node_modules(repo, checkout, install_dir, lockfile):
     if not lockfile or not checkout:
         return None
     checkout_root = Path(checkout).resolve()
     candidates = []
     if repo:
-        repo_path = Path(repo).resolve()
+        repo_path = Path(repo).expanduser().resolve()
         candidates.append(repo_path)
-        try:
-            common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
-            common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
-            if common.name == '.git' and common.parent not in candidates:
-                candidates.append(common.parent)
-        except FactoryError:
-            pass
+        canonical = canonical_repo_root(repo_path)
+        if canonical not in candidates:
+            candidates.append(canonical)
     for sibling in _sibling_worktrees(checkout_root):
         if sibling not in candidates:
             candidates.append(sibling)
@@ -867,13 +881,9 @@ def resolve_test_database_url(repo=None):
         try:
             repo_path = Path(repo).expanduser().resolve()
             candidates.append(repo_path)
-            try:
-                common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
-                common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
-                if common.name == '.git' and common.parent not in candidates:
-                    candidates.append(common.parent)
-            except FactoryError:
-                pass
+            canonical = canonical_repo_root(repo_path)
+            if canonical not in candidates:
+                candidates.append(canonical)
         except OSError:
             candidates = []
         for base in candidates:

@@ -1,3 +1,5 @@
+import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -5,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,6 +17,9 @@ from softwarefactory import Factory
 from softwarefactory.checks import (
     DEFAULT_CHECK_TIMEOUT,
     _effective_check_deadline,
+    _infer_job_id,
+    _infer_store_home,
+    _repo_check_lock,
     _sandbox_exec_path,
     _sbpl_quote,
     _seatbelt_profile,
@@ -29,11 +35,14 @@ from softwarefactory.process import (
     execute,
     failure_excerpt_text,
     git,
+    reap_checkout_processes,
+    reap_inactive_repo_processes,
     reap_stale_job_processes,
 )
-from softwarefactory.storage import FactoryError
+from softwarefactory.storage import FactoryError, Store
 from softwarefactory.sandbox_env import (
     base_env,
+    canonical_repo_root,
     command_uses_node,
     local_node_modules,
     normalize_command,
@@ -2576,6 +2585,588 @@ class SandboxEnvTest(unittest.TestCase):
         self.assertIn('TAIL_PW_FAILURE', body)
         self.assertNotIn('FIRST_PW_FAILURE', _log_tail(log, limit=600))
         self.assertLessEqual(len(body), 1800)
+
+    def test_sandbox_check_serializes_per_canonical_repo_and_respects_deadline_and_timeout(self):
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        worktree = self.root / 'repo-wt'
+        git(self.repo, 'worktree', 'add', '--detach', worktree, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', worktree))
+        subdir = worktree / 'web'
+        subdir.mkdir()
+
+        plain_dir = self.root / 'not-a-git-repo'
+        plain_dir.mkdir()
+        self.assertEqual(self.repo.resolve(), canonical_repo_root(self.repo))
+        self.assertEqual(self.repo.resolve(), canonical_repo_root(worktree))
+        self.assertEqual(self.repo.resolve(), canonical_repo_root(subdir))
+        self.assertEqual(plain_dir.resolve(), canonical_repo_root(plain_dir))
+
+        other_repo = self.root / 'other-repo'
+        other_repo.mkdir()
+        git(other_repo, 'init', '-b', 'dev')
+        git(other_repo, 'config', 'user.name', 'Test')
+        git(other_repo, 'config', 'user.email', 'test@example.invalid')
+        git(other_repo, 'commit', '--allow-empty', '-m', 'other-base')
+
+        store = Store(self.root / 'state')
+        job_log = store.home / 'runs' / 'job-alpha' / 'attempt-1' / 'check-1.log'
+        merge_log = store.home / 'merge-runs' / 'org_repo' / 'pr-7' / '100' / 'check-1.log'
+        qa_log = store.home / 'qa' / 'qa-123' / 'check-1.log'
+        for path in (job_log, merge_log, qa_log):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(store.home, _infer_store_home(job_log))
+        self.assertEqual(store.home, _infer_store_home(merge_log))
+        self.assertEqual(store.home, _infer_store_home(qa_log))
+        self.assertIsNone(_infer_store_home(self.root / 'standalone.log'))
+        self.assertEqual('job-alpha', _infer_job_id(store.home, job_log))
+        self.assertIsNone(_infer_job_id(store.home, merge_log))
+
+        # Re-entrancy on the same thread does not deadlock, only marks outer acquisition,
+        # and keeps the lock file descriptor non-inheritable (close-on-exec).
+        orig_os_open = os.open
+        lock_inheritable = []
+
+        def spy_open(path_arg, flags, mode=0o777, *args, **kwargs):
+            fd = orig_os_open(path_arg, flags, mode, *args, **kwargs)
+            if str(path_arg).endswith('.lock'):
+                lock_inheritable.append(os.get_inheritable(fd))
+            return fd
+
+        with patch('softwarefactory.checks.os.open', side_effect=spy_open):
+            with _repo_check_lock(self.repo, None, store_home=store.home) as outer:
+                self.assertTrue(outer)
+                with _repo_check_lock(worktree, None, store_home=store.home) as inner:
+                    self.assertFalse(inner)
+        self.assertEqual([False], lock_inheritable)
+
+        # Fallback to tempfile.gettempdir() when /tmp lock directory cannot be created.
+        orig_mkdir = Path.mkdir
+
+        def fail_tmp_mkdir(path_obj, *args, **kwargs):
+            if str(path_obj).startswith('/tmp/sfactory-check-locks-'):
+                raise PermissionError('read-only /tmp')
+            return orig_mkdir(path_obj, *args, **kwargs)
+
+        fallback_tmp = self.root / 'fallback-tmp'
+        fallback_tmp.mkdir()
+        with patch.object(Path, 'mkdir', autospec=True, side_effect=fail_tmp_mkdir), \
+                patch('softwarefactory.checks.tempfile.gettempdir', return_value=str(fallback_tmp)):
+            with _repo_check_lock(self.repo, None, store_home=None) as acquired:
+                self.assertTrue(acquired)
+        self.assertTrue(any((fallback_tmp / f'sfactory-check-locks-{os.getuid()}').glob('*.lock')))
+
+        # Two concurrent checks targeting the same canonical repo (main path + detached worktree)
+        # must serialize, while a check for a different repo overlaps freely.
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        other_overlapped = threading.Event()
+        state_guard = threading.Lock()
+        active_same = 0
+        max_same = 0
+        timings = {}
+        errors = []
+
+        def fake_execute(command, cwd, logfile, deadline, lock_fd, env=None):
+            nonlocal active_same, max_same
+            tag = command[-1]
+            if tag == 'other':
+                if first_entered.is_set() and not release_first.is_set():
+                    other_overlapped.set()
+                return
+            entered = time.monotonic()
+            with state_guard:
+                active_same += 1
+                max_same = max(max_same, active_same)
+                timings[tag] = (entered, deadline)
+            try:
+                if tag == 'first':
+                    first_entered.set()
+                    release_first.wait(timeout=5.0)
+            finally:
+                with state_guard:
+                    active_same -= 1
+
+        def run_one(tag, checkout_dir, repo_arg, log_path, *, deadline=None, check_timeout=None):
+            try:
+                with (self.root / f'{tag}.lock').open('a') as lock:
+                    sandbox_check(
+                        checkout_dir,
+                        ['true', tag],
+                        log_path,
+                        deadline,
+                        lock.fileno(),
+                        repo=str(repo_arg),
+                        check_timeout=check_timeout,
+                    )
+            except BaseException as exc:
+                errors.append((tag, exc))
+
+        with patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                patch('softwarefactory.checks.execute', side_effect=fake_execute), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', return_value=set()), \
+                patch('softwarefactory.checks.reap_checkout_processes', return_value=set()), \
+                patch('softwarefactory.checks._CHECK_LOCK_POLL_INTERVAL', 0.02):
+            t1 = threading.Thread(target=run_one, args=('first', self.repo, self.repo, job_log))
+            t1.start()
+            self.assertTrue(first_entered.wait(timeout=3.0))
+
+            # Unrelated repo runs concurrently without waiting on self.repo's lock.
+            t_other = threading.Thread(target=run_one, args=('other', other_repo, other_repo, qa_log))
+            t_other.start()
+            t_other.join(timeout=3.0)
+            self.assertTrue(other_overlapped.is_set(), 'different repositories should run concurrently')
+
+            # Tight deadline while lock is held raises FactoryError('temps maximal atteint').
+            with (self.root / 'timeout.lock').open('a') as lock:
+                with self.assertRaises(FactoryError) as timeout_ctx:
+                    sandbox_check(
+                        worktree,
+                        ['true', 'timed-out'],
+                        merge_log,
+                        time.monotonic() + 0.08,
+                        lock.fileno(),
+                        repo=str(worktree),
+                    )
+            self.assertEqual('temps maximal atteint', str(timeout_ctx.exception))
+            self.assertNotIn('timed-out', timings)
+
+            # Second check on detached worktree waits for first, and waiting does not shrink check_timeout.
+            queued_at = time.monotonic()
+            t2 = threading.Thread(
+                target=run_one,
+                args=('second', worktree, worktree, merge_log),
+                kwargs={'check_timeout': 5.0},
+            )
+            t2.start()
+            time.sleep(0.2)
+            self.assertNotIn('second', timings)
+            release_first.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+
+        self.assertEqual([], errors)
+        self.assertEqual(1, max_same)
+        second_entered, second_deadline = timings['second']
+        self.assertGreaterEqual(second_entered - queued_at, 0.18)
+        self.assertGreaterEqual(second_deadline - second_entered, 4.7)
+
+        # Cross-process flock exclusion on the same canonical repo lock file.
+        digest = hashlib.sha256(str(self.repo.resolve()).encode('utf-8')).hexdigest()[:32]
+        lock_file = store.home / 'check-locks' / f'{digest}.lock'
+        ready_file = self.root / 'holder.ready'
+        holder_script = (
+            'import fcntl, pathlib, sys, time\n'
+            'with open(sys.argv[1], "a+") as f:\n'
+            '    fcntl.flock(f, fcntl.LOCK_EX)\n'
+            '    pathlib.Path(sys.argv[2]).write_text("locked")\n'
+            '    time.sleep(10)\n'
+        )
+        holder = subprocess.Popen([sys.executable, '-c', holder_script, str(lock_file), str(ready_file)])
+        self.addCleanup(lambda: (holder.kill(), holder.wait(timeout=2)) if holder.poll() is None else None)
+        wait_until = time.monotonic() + 3.0
+        while not ready_file.exists() and time.monotonic() < wait_until:
+            time.sleep(0.02)
+        self.assertTrue(ready_file.exists())
+        with patch('softwarefactory.checks._CHECK_LOCK_POLL_INTERVAL', 0.02):
+            with self.assertRaises(FactoryError) as proc_ctx:
+                with _repo_check_lock(worktree, time.monotonic() + 0.08, store_home=store.home):
+                    pass
+        self.assertEqual('temps maximal atteint', str(proc_ctx.exception))
+        holder.terminate()
+        holder.wait(timeout=2)
+
+    def test_reap_checkout_processes_and_sandbox_check_cleanup_without_prefix_collision(self):
+        verify = self.root / 'verify'
+        verify_sibling = self.root / 'verify-2'
+        verify.mkdir()
+        verify_sibling.mkdir()
+
+        rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (300, 1, 300, f'tail -f {verify}/check.log'),
+            (400, 300, 300, 'python3 -m unittest'),
+            (500, 400, 500, 'sf worker'),
+            # Detached command path inside verify (long GOTMPDIR binary) + parent in same PGID.
+            (2000, 1, 2000, 'sh -c go run ./cmd/server'),
+            (2001, 2000, 2000, f'{verify}/.sfactory-sandbox-1/go-tmp/exe/server --port 8096'),
+            # Exact checkout path at end of command and after '='.
+            (2100, 1, 2100, f'tool --cwd={verify}'),
+            # Relative command matched only via lsof cwd.
+            (2200, 1, 2200, 'node server.js'),
+            # Prefix collisions that MUST NOT be matched.
+            (7000, 1, 7000, f'{verify_sibling}/.sfactory-sandbox-1/go-tmp/exe/server'),
+            (7001, 1, 7001, f'{verify}_other/bin/server'),
+            (7002, 1, 7002, f'{verify}.bak/bin/server'),
+            (7003, 1, 7003, 'node sibling.js'),
+        ]
+        cwds = {
+            2200: str(verify / 'web'),
+            7003: str(verify_sibling / 'web'),
+            500: str(verify),
+        }
+        alive = {2000, 2001, 2100, 2200}
+        signals_sent = []
+
+        def fake_killpg(pgid, sig):
+            signals_sent.append(('killpg', pgid, sig))
+            if sig == signal.SIGTERM and pgid == 2000:
+                alive.discard(2000)
+            elif sig == signal.SIGKILL:
+                for pid, grp in ((2001, 2000), (2100, 2100), (2200, 2200)):
+                    if grp == pgid:
+                        alive.discard(pid)
+
+        def fake_kill(pid, sig):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            signals_sent.append(('kill', pid, sig))
+            if sig == signal.SIGKILL:
+                alive.discard(pid)
+
+        with patch('softwarefactory.process._snapshot_process_table', return_value=rows), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value=cwds), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500), \
+                patch('softwarefactory.process.os.killpg', side_effect=fake_killpg), \
+                patch('softwarefactory.process.os.kill', side_effect=fake_kill), \
+                patch('softwarefactory.process._TERMINATE_POLL_INTERVAL', 0.0):
+            reaped = reap_checkout_processes(verify, grace=0.01)
+
+        self.assertEqual({2000, 2001, 2100, 2200}, reaped)
+        for kind, target, _ in signals_sent:
+            self.assertNotIn(target, {0, 1, 300, 400, 500, 7000, 7001, 7002, 7003},
+                             f'unexpected {kind} on {target}: {signals_sent}')
+
+        with patch('softwarefactory.process._snapshot_process_table', side_effect=PermissionError('denied')):
+            self.assertEqual(set(), reap_checkout_processes(verify))
+
+        # Verify sandbox_check calls reap_checkout_processes on exit 0 and exit 1 BEFORE removing
+        # .sfactory-sandbox-* and BEFORE releasing _repo_check_lock, and skips when checkout == repo.
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        worktree = self.root / 'isolated-wt'
+        git(self.repo, 'worktree', 'add', '--detach', worktree, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', worktree))
+        store = Store(self.root / 'cleanup-state')
+        log = store.home / 'runs' / 'job-1' / 'attempt-1' / 'check-1.log'
+        log.parent.mkdir(parents=True)
+        digest = hashlib.sha256(str(self.repo.resolve()).encode('utf-8')).hexdigest()[:32]
+        repo_lock_file = store.home / 'check-locks' / f'{digest}.lock'
+
+        observations = []
+
+        def record_reap(checkout_arg, **kwargs):
+            scratch_dirs = list(Path(checkout_arg).glob('.sfactory-sandbox-*'))
+            lock_held = False
+            with repo_lock_file.open('r+') as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_held = True
+                else:
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+            observations.append((Path(checkout_arg).resolve(), bool(scratch_dirs), lock_held))
+            return set()
+
+        with (self.root / 'job.lock').open('a') as lock, \
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', return_value=set()), \
+                patch('softwarefactory.checks.reap_checkout_processes', side_effect=record_reap):
+            # Exit 0 on isolated worktree -> reaps while scratch exists and repo lock is held.
+            with patch('softwarefactory.checks.execute', return_value=None):
+                sandbox_check(worktree, ['true'], log, None, lock.fileno(), repo=str(self.repo))
+            # Exit 1 (FactoryError) on isolated worktree -> still reaps and re-raises.
+            with patch('softwarefactory.checks.execute', side_effect=FactoryError('code 1')):
+                with self.assertRaises(FactoryError):
+                    sandbox_check(worktree, ['false'], log, None, lock.fileno(), repo=str(self.repo))
+            # checkout == repo -> MUST NOT reap.
+            with patch('softwarefactory.checks.execute', return_value=None):
+                sandbox_check(self.repo, ['true'], log, None, lock.fileno(), repo=str(self.repo))
+            # checkout == canonical_repo_root(repo) (repo passed as worktree) -> MUST NOT reap.
+            with patch('softwarefactory.checks.execute', return_value=None):
+                sandbox_check(self.repo, ['true'], log, None, lock.fileno(), repo=str(worktree))
+            # repo is None -> MUST NOT reap.
+            with patch('softwarefactory.checks.execute', return_value=None):
+                sandbox_check(worktree, ['true'], log, None, lock.fileno(), repo=None)
+            # Failure before execute -> MUST NOT reap.
+            with patch('softwarefactory.checks.command_uses_node', return_value=True), \
+                    patch('softwarefactory.checks.ensure_node_modules', side_effect=FactoryError('install failed')):
+                with self.assertRaises(FactoryError):
+                    sandbox_check(worktree, ['npm', 'test'], log, None, lock.fileno(), repo=str(self.repo))
+
+        self.assertEqual(
+            [
+                (worktree.resolve(), True, True),
+                (worktree.resolve(), True, True),
+            ],
+            observations,
+        )
+
+        # Live detached-descendant cleanup across exit 0 and exit 1 without touching verify-2.
+        if _snapshot_process_table():
+            sibling_proc = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(60)', str(verify_sibling / 'exe' / 'server')],
+                cwd=verify_sibling,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+            def kill_proc(proc):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    pass
+
+            self.addCleanup(kill_proc, sibling_proc)
+
+            def direct_execute(command, cwd, logfile, deadline, lock_fd, env=None):
+                inner = command[command.index('--') + 1:]
+                execute(inner, cwd, logfile, deadline, lock_fd, env=env)
+
+            for exit_code in (0, 1):
+                pid_file = self.root / f'detached-exit-{exit_code}.pid'
+                spawn_script = (
+                    'import pathlib, subprocess, sys\n'
+                    'child = subprocess.Popen('
+                    f'[sys.executable, "-c", "import time; time.sleep(60)", {str(verify / "exe" / "server")!r}], '
+                    'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, '
+                    'start_new_session=True)\n'
+                    f'pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n'
+                    f'sys.exit({exit_code})\n'
+                )
+
+                def cleanup_pid(path=pid_file):
+                    if path.exists():
+                        try:
+                            os.kill(int(path.read_text().strip()), signal.SIGKILL)
+                        except (OSError, ValueError):
+                            pass
+
+                self.addCleanup(cleanup_pid)
+                run_log = self.root / f'detached-exit-{exit_code}.log'
+                with (self.root / 'live.lock').open('a') as lock, \
+                        patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                        patch('softwarefactory.checks.execute', side_effect=direct_execute):
+                    if exit_code == 0:
+                        sandbox_check(verify, [sys.executable, '-c', spawn_script], run_log, None, lock.fileno(), repo=str(self.repo))
+                    else:
+                        with self.assertRaises(FactoryError):
+                            sandbox_check(verify, [sys.executable, '-c', spawn_script], run_log, None, lock.fileno(), repo=str(self.repo))
+                child_pid = int(pid_file.read_text().strip())
+                wait_deadline = time.monotonic() + 2.0
+                while time.monotonic() < wait_deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+                self.assertIsNone(sibling_proc.poll(), 'verify-2 process must survive verify cleanup')
+
+    def test_reap_inactive_repo_processes_reaps_sibling_orphans_and_respects_locks_and_fast_path(self):
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        worktree = self.root / 'marcelina-wt'
+        git(self.repo, 'worktree', 'add', '--detach', worktree, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', worktree))
+
+        other_repo = self.root / 'formable'
+        other_repo.mkdir()
+        git(other_repo, 'init', '-b', 'dev')
+        git(other_repo, 'config', 'user.name', 'Test')
+        git(other_repo, 'config', 'user.email', 'test@example.invalid')
+        git(other_repo, 'commit', '--allow-empty', '-m', 'base')
+
+        # Missing runs/ or factory.sqlite3 returns empty set cleanly.
+        empty_home = self.root / 'empty-state'
+        empty_home.mkdir()
+        self.assertEqual(set(), reap_inactive_repo_processes(empty_home, self.repo))
+
+        store = Store(self.root / 'state')
+        self.assertEqual(set(), reap_inactive_repo_processes(store.home, self.repo))
+
+        orphan_id = 'd2b58b17034e4187aae7ff1c20252310'
+        wt_job_1 = 'wtjob111111111111111111111111111'
+        wt_job_2 = 'wtjob222222222222222222222222222'
+        active_id = 'active33333333333333333333333333'
+        current_id = 'a89923a0045b469aa66105450b2c39b6'
+        other_id = 'other444444444444444444444444444'
+        missing_dir_id = 'missing5555555555555555555555555'
+
+        with store.connection() as db:
+            for jid, proj, repo_path in (
+                (orphan_id, 'marcelina', str(self.repo)),
+                (wt_job_1, 'marcelina-wt', str(worktree)),
+                (wt_job_2, 'marcelina-wt', str(worktree)),
+                (active_id, 'marcelina', str(self.repo)),
+                (current_id, 'marcelina', str(self.repo)),
+                (other_id, 'formable', str(other_repo)),
+                (missing_dir_id, 'marcelina', str(self.repo)),
+            ):
+                db.execute(
+                    'INSERT INTO jobs(id, project, source, request, profile, base, state) VALUES (?,?,?,?,?,?,?)',
+                    (jid, proj, f'src-{jid}', 'req', json.dumps({'repo': repo_path}), 'deadbeef', 'failed'),
+                )
+        for jid in (orphan_id, wt_job_1, wt_job_2, active_id, current_id, other_id):
+            (store.home / 'runs' / jid).mkdir(parents=True, exist_ok=True)
+
+        # Fast path: when no process references runs/, neither SQLite nor flock is touched.
+        idle_rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (500, 1, 500, 'sf worker'),
+            (900, 1, 900, 'postgres -D /var/db'),
+        ]
+        with patch('softwarefactory.process._snapshot_process_table', return_value=idle_rows), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value={900: '/var/db'}), \
+                patch('softwarefactory.process.sqlite3.connect', side_effect=AssertionError('sqlite opened on fast path')), \
+                patch('softwarefactory.process.fcntl.flock', side_effect=AssertionError('flock called on fast path')):
+            self.assertEqual(set(), reap_inactive_repo_processes(store.home, self.repo))
+
+        runs = store.home / 'runs'
+        excluded_checkout = runs / orphan_id / 'attempt-9-999' / 'verify'
+        rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (400, 1, 400, 'python3 -m unittest'),
+            (500, 400, 500, 'sf worker'),
+            # Leaked marcelina orphan server from attempt-3 of d2b58b17...
+            (2000, 1, 2000, 'sh -c go run ./cmd/server'),
+            (2001, 2000, 2000, 'go run ./cmd/server'),
+            (2002, 2001, 2000, f'{runs}/{orphan_id}/attempt-3-1796332879369346000/verify/.sfactory-sandbox-1/go-tmp/b001/exe/server --port 8096'),
+            # Leaked pr-* verification server caught via lsof cwd + child.
+            (2100, 1, 2100, 'node server.js'),
+            (2101, 2100, 2101, 'chromium --headless'),
+            # Excluded checkout under orphan job must stay untouched.
+            (2200, 1, 2200, f'{excluded_checkout}/bin/server'),
+            # Two inactive sibling jobs sharing the same detached worktree path string.
+            (2300, 1, 2300, f'{runs}/{wt_job_1}/attempt-1-100/verify/exe/server'),
+            (2400, 1, 2400, f'{runs}/{wt_job_2}/pr-12-200/verify/exe/server'),
+            # Active sibling holding runs/<active_id>/lock -> MUST NOT be killed.
+            (3000, 1, 3000, f'{runs}/{active_id}/attempt-1-100/verify/exe/server'),
+            # Current job in skip_jobs -> MUST NOT be killed or have lock created.
+            (4000, 1, 4000, f'{runs}/{current_id}/attempt-2-200/verify/exe/server'),
+            # Unrelated repo job -> MUST NOT be killed or have lock created.
+            (5000, 1, 5000, f'{runs}/{other_id}/attempt-1-100/verify/exe/server'),
+            # Job without existing runs/<id> directory -> MUST NOT create directory or lock.
+            (6000, 1, 6000, f'{runs}/{missing_dir_id}/attempt-1-100/verify/exe/server'),
+        ]
+        cwds = {
+            2100: f'{runs}/{orphan_id}/pr-42-999/verify',
+        }
+
+        alive = {2000, 2001, 2002, 2100, 2101, 2300, 2400}
+        signals_sent = []
+        snapshot_count = 0
+        orphan_lock_held_on_rescan = []
+        orig_canonical = canonical_repo_root
+        canonical_calls = []
+
+        def tracked_canonical(path_arg):
+            canonical_calls.append(str(path_arg))
+            return orig_canonical(path_arg)
+
+        def fake_snapshot():
+            nonlocal snapshot_count
+            snapshot_count += 1
+            if snapshot_count >= 2:
+                lock_path = runs / orphan_id / 'lock'
+                if lock_path.exists():
+                    with lock_path.open('r+') as probe:
+                        try:
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            orphan_lock_held_on_rescan.append(True)
+                        else:
+                            fcntl.flock(probe, fcntl.LOCK_UN)
+            return rows
+
+        def fake_killpg(pgid, sig):
+            signals_sent.append(('killpg', pgid, sig))
+            if sig == signal.SIGTERM:
+                for pid, grp in ((2000, 2000), (2001, 2000), (2300, 2300), (2400, 2400)):
+                    if grp == pgid:
+                        alive.discard(pid)
+            elif sig == signal.SIGKILL:
+                for pid, grp in ((2002, 2000), (2100, 2100), (2101, 2101)):
+                    if grp == pgid:
+                        alive.discard(pid)
+
+        def fake_kill(pid, sig):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            signals_sent.append(('kill', pid, sig))
+            if sig == signal.SIGKILL:
+                alive.discard(pid)
+
+        with store.claim(active_id):
+            with patch('softwarefactory.process._snapshot_process_table', side_effect=fake_snapshot), \
+                    patch('softwarefactory.process._snapshot_process_cwds', return_value=cwds), \
+                    patch('softwarefactory.sandbox_env.canonical_repo_root', side_effect=tracked_canonical), \
+                    patch('softwarefactory.process.os.getpid', return_value=500), \
+                    patch('softwarefactory.process.os.getpgrp', return_value=500), \
+                    patch('softwarefactory.process.os.killpg', side_effect=fake_killpg), \
+                    patch('softwarefactory.process.os.kill', side_effect=fake_kill), \
+                    patch('softwarefactory.process._TERMINATE_POLL_INTERVAL', 0.0):
+                reaped = reap_inactive_repo_processes(
+                    store.home,
+                    self.repo,
+                    exclude_dirs=(excluded_checkout,),
+                    skip_jobs=(current_id,),
+                    grace=0.01,
+                )
+
+        self.assertEqual({2000, 2001, 2002, 2100, 2101, 2300, 2400}, reaped)
+        for kind, target, _ in signals_sent:
+            self.assertNotIn(target, {0, 1, 400, 500, 2200, 3000, 4000, 5000, 6000},
+                             f'unexpected {kind} on {target}: {signals_sent}')
+        self.assertTrue(orphan_lock_held_on_rescan, 'rescan should happen while holding sibling job lock')
+        # Sibling lock is released afterwards.
+        with store.claim(orphan_id):
+            pass
+        # Skipped / unrelated / missing-dir jobs never had lock files or dirs created.
+        self.assertFalse((runs / current_id / 'lock').exists())
+        self.assertFalse((runs / other_id / 'lock').exists())
+        self.assertFalse((runs / missing_dir_id).exists())
+        # canonical_repo_root was called at most once per unique raw repo path string.
+        self.assertEqual(len(canonical_calls), len(set(canonical_calls)), canonical_calls)
+        self.assertEqual(1, canonical_calls.count(str(worktree)))
+
+        # Verify sandbox_check wires store_home, exclude_dirs, and skip_jobs into reap_inactive_repo_processes.
+        reap_invocations = []
+
+        def capture_inactive(home_arg, repo_arg, *, exclude_dirs=(), skip_jobs=(), grace=1.0):
+            reap_invocations.append((Path(home_arg), str(repo_arg), tuple(Path(d) for d in exclude_dirs), tuple(skip_jobs)))
+            return set()
+
+        current_checkout = runs / current_id / 'attempt-2' / 'verify'
+        current_checkout.mkdir(parents=True)
+        current_log = runs / current_id / 'attempt-2' / 'check-4.log'
+        merge_log = store.home / 'merge-runs' / 'org_marcelina' / 'pr-5' / '1' / 'check-1.log'
+        merge_log.parent.mkdir(parents=True)
+
+        with (self.root / 'wire.lock').open('a') as lock, \
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                patch('softwarefactory.checks.execute', return_value=None), \
+                patch('softwarefactory.checks.reap_checkout_processes', return_value=set()), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', side_effect=capture_inactive):
+            sandbox_check(current_checkout, ['true'], current_log, None, lock.fileno(), repo=str(self.repo))
+            sandbox_check(worktree, ['true'], merge_log, None, lock.fileno(), repo=str(self.repo))
+
+        self.assertEqual(
+            [
+                (store.home, str(self.repo), (current_checkout,), (current_id,)),
+                (store.home, str(self.repo), (worktree,), ()),
+            ],
+            reap_invocations,
+        )
 
 
 if __name__ == '__main__':

@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,10 +9,17 @@ import shutil
 import sys
 import tempfile
 from tempfile import NamedTemporaryFile
+import threading
 import time
 
-from .process import execute, git
+from .process import (
+    execute,
+    git,
+    reap_checkout_processes,
+    reap_inactive_repo_processes,
+)
 from .sandbox_env import (
+    canonical_repo_root,
     cleanup_node_modules,
     command_uses_node,
     ensure_node_modules,
@@ -19,6 +29,9 @@ from .sandbox_env import (
 from .storage import FactoryError
 
 DEFAULT_CHECK_TIMEOUT = 600
+_STORE_HOME_SUBDIRS = frozenset({'runs', 'merge-runs', 'qa'})
+_CHECK_LOCK_POLL_INTERVAL = 0.2
+_ACTIVE_CHECK_LOCKS = threading.local()
 
 _ZERO_TEST_PATTERNS = (
     re.compile(r'\bRan 0 tests\b'),
@@ -140,40 +153,210 @@ def _effective_check_deadline(deadline, *, timeout=None):
     return cap if deadline is None else min(deadline, cap)
 
 
+def _infer_store_home(*paths):
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        for parent in resolved.parents:
+            if parent.name in _STORE_HOME_SUBDIRS and (parent.parent / 'factory.sqlite3').is_file():
+                return parent.parent
+    return None
+
+
+def _infer_job_id(store_home, *paths):
+    if store_home is None:
+        return None
+    try:
+        runs_root = Path(store_home).expanduser().resolve() / 'runs'
+    except OSError:
+        return None
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            rel = Path(raw).expanduser().resolve().relative_to(runs_root)
+        except (OSError, ValueError):
+            continue
+        if rel.parts:
+            return rel.parts[0]
+    return None
+
+
+def _check_lock_dirs(store_home=None):
+    if store_home is not None:
+        return (Path(store_home).expanduser().resolve() / 'check-locks',)
+    uid = os.getuid()
+    primary = Path('/tmp') / f'sfactory-check-locks-{uid}'
+    fallback = Path(tempfile.gettempdir()) / f'sfactory-check-locks-{uid}'
+    if fallback == primary:
+        return (primary,)
+    return (primary, fallback)
+
+
+def _thread_check_lock_depths():
+    depths = getattr(_ACTIVE_CHECK_LOCKS, 'depths', None)
+    if depths is None:
+        depths = {}
+        _ACTIVE_CHECK_LOCKS.depths = depths
+    return depths
+
+
+def _find_held_lock_key(digest, depths, store_home=None):
+    for folder in _check_lock_dirs(store_home=store_home):
+        try:
+            candidate_key = str((folder / f'{digest}.lock').resolve())
+        except OSError:
+            continue
+        if depths.get(candidate_key, 0) > 0:
+            return candidate_key
+    return None
+
+
+def _open_check_lock(digest, store_home=None):
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_CLOEXEC', 0)
+    last_error = None
+    for folder in _check_lock_dirs(store_home=store_home):
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock_path = folder / f'{digest}.lock'
+            lock_key = str(lock_path.resolve())
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                os.close(fd)
+                raise
+            return lock_key, fd
+        except OSError as exc:
+            last_error = exc
+    raise last_error
+
+
+@contextmanager
+def _repo_check_lock(repo, deadline, *, store_home=None):
+    if not repo:
+        yield False
+        return
+    canonical = canonical_repo_root(repo)
+    digest = hashlib.sha256(str(canonical).encode('utf-8', errors='surrogateescape')).hexdigest()[:32]
+    depths = _thread_check_lock_depths()
+    held_key = _find_held_lock_key(digest, depths, store_home=store_home)
+    if held_key is not None:
+        depths[held_key] += 1
+        try:
+            yield False
+        finally:
+            remaining_depth = depths.get(held_key, 1) - 1
+            if remaining_depth > 0:
+                depths[held_key] = remaining_depth
+            else:
+                depths.pop(held_key, None)
+        return
+
+    lock_key, fd = _open_check_lock(digest, store_home=store_home)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError as exc:
+                if deadline is None:
+                    time.sleep(_CHECK_LOCK_POLL_INTERVAL)
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FactoryError('temps maximal atteint') from exc
+                time.sleep(min(_CHECK_LOCK_POLL_INTERVAL, remaining))
+        depths[lock_key] = 1
+        try:
+            yield True
+        finally:
+            depths.pop(lock_key, None)
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _is_isolated_checkout(checkout, repo):
+    if not checkout or not repo:
+        return False
+    try:
+        checkout_root = Path(checkout).expanduser().resolve()
+        repo_root = Path(repo).expanduser().resolve()
+    except OSError:
+        return False
+    if checkout_root == repo_root:
+        return False
+    return checkout_root != canonical_repo_root(repo)
+
+
 def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_timeout=None):
     normalized = normalize_command(check, checkout=checkout)
-    effective_deadline = _effective_check_deadline(deadline, timeout=check_timeout)
-    with prepared_sandbox(checkout, repo=repo) as env:
-        extra_modules = []
-        try:
-            if command_uses_node(normalized):
-                extra_modules = ensure_node_modules(
-                    checkout,
-                    repo=repo,
-                    command=normalized,
-                    deadline=effective_deadline,
-                    lock_fd=lock_fd,
-                )
-            sandbox_exec = _sandbox_exec_path()
-            if sandbox_exec:
-                command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
-                execute(command, checkout, log, effective_deadline, lock_fd, env=env)
-                return
-            if shutil.which('codex'):
-                command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
-                execute(command, checkout, log, effective_deadline, lock_fd, env=env)
-                return
-            if not shutil.which('srt'):
-                raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
-            policy = dict(network=dict(allowedDomains=[], deniedDomains=[], allowLocalBinding=True),
-                          filesystem=dict(denyRead=[], allowWrite=[str(Path(checkout).resolve())], denyWrite=['.git']))
-            with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
-                json.dump(policy, settings)
-                settings.flush()
-                execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, effective_deadline, lock_fd, env=env)
-        finally:
-            for dest in extra_modules:
-                cleanup_node_modules(dest)
+    store_home = _infer_store_home(log, checkout)
+    with _repo_check_lock(repo, deadline, store_home=store_home) as acquired_outer:
+        if acquired_outer and store_home is not None and repo:
+            current_jobs = tuple(dict.fromkeys(
+                job_id
+                for path in (log, checkout)
+                if (job_id := _infer_job_id(store_home, path))
+            ))
+            reap_inactive_repo_processes(
+                store_home,
+                repo,
+                exclude_dirs=(checkout,),
+                skip_jobs=current_jobs,
+            )
+        effective_deadline = _effective_check_deadline(deadline, timeout=check_timeout)
+        with prepared_sandbox(checkout, repo=repo) as env:
+            extra_modules = []
+            ran_execute = False
+            try:
+                if command_uses_node(normalized):
+                    extra_modules = ensure_node_modules(
+                        checkout,
+                        repo=repo,
+                        command=normalized,
+                        deadline=effective_deadline,
+                        lock_fd=lock_fd,
+                    )
+                sandbox_exec = _sandbox_exec_path()
+                if sandbox_exec:
+                    command = [sandbox_exec, '-p', _seatbelt_profile(checkout, env), '--', *normalized]
+                    ran_execute = True
+                    execute(command, checkout, log, effective_deadline, lock_fd, env=env)
+                    return
+                if shutil.which('codex'):
+                    command = ['codex', 'sandbox', '-P', ':workspace', '-C', str(checkout), '--', *normalized]
+                    ran_execute = True
+                    execute(command, checkout, log, effective_deadline, lock_fd, env=env)
+                    return
+                if not shutil.which('srt'):
+                    raise FactoryError('Installer le sandbox local @anthropic-ai/sandbox-runtime (srt) ou Codex CLI pour les tests.')
+                policy = dict(network=dict(allowedDomains=[], deniedDomains=[], allowLocalBinding=True),
+                              filesystem=dict(denyRead=[], allowWrite=[str(Path(checkout).resolve())], denyWrite=['.git']))
+                with NamedTemporaryFile(mode='w', dir=log.parent, suffix='.json') as settings:
+                    json.dump(policy, settings)
+                    settings.flush()
+                    ran_execute = True
+                    execute(['srt', '--settings', settings.name, '--', *normalized], checkout, log, effective_deadline, lock_fd, env=env)
+            finally:
+                if ran_execute and repo and _is_isolated_checkout(checkout, repo):
+                    reap_checkout_processes(checkout)
+                for dest in extra_modules:
+                    cleanup_node_modules(dest)
 
 
 def _command_summary(check, limit=160):

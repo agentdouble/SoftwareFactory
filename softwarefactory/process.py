@@ -1,9 +1,12 @@
 from bisect import bisect_left
+import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -687,21 +690,29 @@ def _is_cmd_suffix_boundary(command, end):
     return nxt.isspace() or nxt in _CMD_SUFFIX_BOUNDARIES or nxt == os.sep
 
 
-def _command_match_state(command, prefixes, excluded):
+def _command_match_state(command, prefixes, excluded, *, exact_dirs=()):
     if not command:
         return False, False
+    matchers = [(prefix, False) for prefix in prefixes]
+    matchers.extend((directory, True) for directory in exact_dirs)
+    if not matchers:
+        return False, False
+    if prefixes and exact_dirs:
+        matchers.sort(key=lambda item: len(item[0]), reverse=True)
     has_stale = False
     has_excluded = False
     covered_spans = []
-    for prefix in prefixes:
+    for pattern, require_suffix in matchers:
         start = 0
         while True:
-            idx = command.find(prefix, start)
+            idx = command.find(pattern, start)
             if idx < 0:
                 break
-            end = idx + len(prefix)
+            end = idx + len(pattern)
             start = idx + 1
             if not _is_cmd_prefix_boundary(command, idx):
+                continue
+            if require_suffix and not _is_cmd_suffix_boundary(command, end):
                 continue
             if any(span_start <= idx and end <= span_end for span_start, span_end in covered_spans):
                 continue
@@ -716,12 +727,16 @@ def _command_match_state(command, prefixes, excluded):
     return has_stale, has_excluded
 
 
-def _path_match_state(path_text, prefixes, excluded):
+def _path_match_state(path_text, prefixes, excluded, *, exact_dirs=()):
     if not path_text:
         return False, False
     cleaned = path_text.removesuffix(' (deleted)')
     norm = os.path.normpath(cleaned).rstrip(os.sep)
-    if not any(norm.startswith(prefix) for prefix in prefixes):
+    matched = any(norm.startswith(prefix) for prefix in prefixes) or any(
+        norm == directory or norm.startswith(directory + os.sep)
+        for directory in exact_dirs
+    )
+    if not matched:
         return False, False
     if any(norm == ex or norm.startswith(ex + os.sep) for ex in excluded):
         return False, True
@@ -777,65 +792,220 @@ def _snapshot_process_cwds():
     return {}
 
 
+def _matching_process_flags(rows, cwds, *, prefixes=(), exact_dirs=(), excluded=()):
+    stale_flags = {}
+    for pid, _, _, command in rows:
+        if pid <= 1:
+            continue
+        has_stale, has_excluded = _command_match_state(command, prefixes, excluded, exact_dirs=exact_dirs)
+        if has_stale or has_excluded:
+            prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
+            stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
+
+    for pid, cwd_path in cwds.items():
+        if pid <= 1:
+            continue
+        has_stale, has_excluded = _path_match_state(cwd_path, prefixes, excluded, exact_dirs=exact_dirs)
+        if has_stale or has_excluded:
+            prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
+            stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
+    return stale_flags
+
+
+def _reap_matching_processes(
+    *,
+    prefixes=(),
+    exact_dirs=(),
+    exclude_dirs=(),
+    grace=_TERMINATE_GRACE_SECONDS,
+    rows=None,
+    cwds=None,
+):
+    if not prefixes and not exact_dirs:
+        return set()
+    excluded = _normalized_roots(exclude_dirs)
+    if rows is None:
+        rows = _snapshot_process_table()
+    if cwds is None:
+        cwds = _snapshot_process_cwds()
+
+    stale_flags = _matching_process_flags(
+        rows, cwds, prefixes=prefixes, exact_dirs=exact_dirs, excluded=excluded
+    )
+    stale_seeds = {pid for pid, (has_stale, _) in stale_flags.items() if has_stale}
+    if not stale_seeds:
+        return set()
+    excluded_pids = {
+        pid for pid, (has_stale, has_excluded) in stale_flags.items() if has_excluded and not has_stale
+    }
+
+    pgid_by_pid = {pid: pgid for pid, _, pgid, _ in rows}
+    protected_pids, protected_pgids = _protected_pids_and_pgids(rows)
+    protected_pids |= excluded_pids
+    for pid in excluded_pids:
+        pgid = pgid_by_pid.get(pid)
+        if pgid is not None and pgid > 0:
+            protected_pgids.add(pgid)
+
+    target_pids, safe_pgids = _expand_process_tree(
+        stale_seeds,
+        rows,
+        protected_pids=protected_pids,
+        protected_pgids=protected_pgids,
+    )
+    if not target_pids and not safe_pgids:
+        return set()
+
+    reaped = _signal_tree(target_pids, safe_pgids, pgid_by_pid, signal.SIGTERM)
+    _wait_for_exit(target_pids, grace)
+    survivors = {pid for pid in target_pids if _pid_alive(pid)}
+    if survivors:
+        survivor_pgids = {
+            pgid_by_pid[pid] for pid in survivors if pgid_by_pid.get(pid) in safe_pgids
+        }
+        reaped |= _signal_tree(survivors, survivor_pgids, pgid_by_pid, signal.SIGKILL, kill_all_pids=True)
+    return reaped
+
+
 def reap_stale_job_processes(run_root, *, exclude_dirs=(), grace=_TERMINATE_GRACE_SECONDS):
     try:
         roots = _normalized_roots((run_root,))
         if not roots:
             return set()
         prefixes = tuple(f'{root}{os.sep}attempt-' for root in roots)
-        excluded = _normalized_roots(exclude_dirs)
+        return _reap_matching_processes(prefixes=prefixes, exclude_dirs=exclude_dirs, grace=grace)
+    except Exception:
+        return set()
+
+
+def reap_checkout_processes(checkout, *, grace=_TERMINATE_GRACE_SECONDS):
+    try:
+        exact_dirs = _normalized_roots((checkout,))
+        if not exact_dirs:
+            return set()
+        return _reap_matching_processes(exact_dirs=exact_dirs, grace=grace)
+    except Exception:
+        return set()
+
+
+def _read_job_repo_rows(db_path):
+    db = sqlite3.connect(f'{db_path.as_uri()}?mode=ro', uri=True, timeout=2.0)
+    try:
+        return db.execute('SELECT id, profile FROM jobs ORDER BY id').fetchall()
+    finally:
+        db.close()
+
+
+def _job_run_prefixes(raw_runs_dir, runs_dir, job_id):
+    roots = _normalized_roots((raw_runs_dir / job_id, runs_dir / job_id))
+    return tuple(
+        f'{root}{os.sep}{kind}-'
+        for root in roots
+        for kind in ('attempt', 'pr')
+    )
+
+
+def _has_unprotected_stale_match(flags, protected_pids):
+    return any(has_stale and pid not in protected_pids for pid, (has_stale, _) in flags.items())
+
+
+def reap_inactive_repo_processes(
+    store_home,
+    repo,
+    *,
+    exclude_dirs=(),
+    skip_jobs=(),
+    grace=_TERMINATE_GRACE_SECONDS,
+):
+    try:
+        if not store_home or not repo:
+            return set()
+        raw_home = Path(store_home).expanduser()
+        home_path = raw_home.resolve()
+        raw_runs_dir = raw_home / 'runs'
+        runs_dir = home_path / 'runs'
+        db_path = home_path / 'factory.sqlite3'
+        if not runs_dir.is_dir() or not db_path.is_file():
+            return set()
+
         rows = _snapshot_process_table()
         cwds = _snapshot_process_cwds()
-
-        stale_flags = {}
-        for pid, _, _, command in rows:
-            if pid <= 1:
-                continue
-            has_stale, has_excluded = _command_match_state(command, prefixes, excluded)
-            if has_stale or has_excluded:
-                prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
-                stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
-
-        for pid, cwd_path in cwds.items():
-            if pid <= 1:
-                continue
-            has_stale, has_excluded = _path_match_state(cwd_path, prefixes, excluded)
-            if has_stale or has_excluded:
-                prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
-                stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
-
-        stale_seeds = {pid for pid, (has_stale, _) in stale_flags.items() if has_stale}
-        if not stale_seeds:
-            return set()
-        excluded_pids = {
-            pid for pid, (has_stale, has_excluded) in stale_flags.items() if has_excluded and not has_stale
-        }
-
-        pgid_by_pid = {pid: pgid for pid, _, pgid, _ in rows}
-        protected_pids, protected_pgids = _protected_pids_and_pgids(rows)
-        protected_pids |= excluded_pids
-        for pid in excluded_pids:
-            pgid = pgid_by_pid.get(pid)
-            if pgid is not None and pgid > 0:
-                protected_pgids.add(pgid)
-
-        target_pids, safe_pgids = _expand_process_tree(
-            stale_seeds,
-            rows,
-            protected_pids=protected_pids,
-            protected_pgids=protected_pgids,
-        )
-        if not target_pids and not safe_pgids:
+        if not rows and not cwds:
             return set()
 
-        reaped = _signal_tree(target_pids, safe_pgids, pgid_by_pid, signal.SIGTERM)
-        _wait_for_exit(target_pids, grace)
-        survivors = {pid for pid in target_pids if _pid_alive(pid)}
-        if survivors:
-            survivor_pgids = {
-                pgid_by_pid[pid] for pid in survivors if pgid_by_pid.get(pid) in safe_pgids
-            }
-            reaped |= _signal_tree(survivors, survivor_pgids, pgid_by_pid, signal.SIGKILL, kill_all_pids=True)
+        runs_roots = _normalized_roots((raw_runs_dir, runs_dir))
+        if not runs_roots:
+            return set()
+        runs_prefixes = tuple(f'{root}{os.sep}' for root in runs_roots)
+        excluded = _normalized_roots(exclude_dirs)
+        initial_protected_pids, _ = _protected_pids_and_pgids(rows)
+        initial_flags = _matching_process_flags(rows, cwds, prefixes=runs_prefixes, excluded=excluded)
+        if not _has_unprotected_stale_match(initial_flags, initial_protected_pids):
+            return set()
+
+        job_rows = _read_job_repo_rows(db_path)
+        if not job_rows:
+            return set()
+
+        from .sandbox_env import canonical_repo_root
+
+        skip_set = {str(job_id) for job_id in skip_jobs if job_id}
+        target_repo = None
+        repo_cache = {}
+        reaped = set()
+
+        for job_id, raw_profile in job_rows:
+            if not isinstance(job_id, str) or not job_id or job_id in skip_set:
+                continue
+            if job_id in ('.', '..') or os.sep in job_id or (os.altsep and os.altsep in job_id):
+                continue
+            job_dir = runs_dir / job_id
+            if job_dir.parent != runs_dir or not job_dir.is_dir():
+                continue
+            job_prefixes = _job_run_prefixes(raw_runs_dir, runs_dir, job_id)
+            if not job_prefixes:
+                continue
+            matched_flags = _matching_process_flags(rows, cwds, prefixes=job_prefixes, excluded=excluded)
+            if not _has_unprotected_stale_match(matched_flags, initial_protected_pids):
+                continue
+            try:
+                profile = json.loads(raw_profile)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(profile, dict):
+                continue
+            raw_repo = profile.get('repo')
+            if not raw_repo:
+                continue
+            if target_repo is None:
+                target_repo = canonical_repo_root(repo)
+                repo_cache[str(repo)] = target_repo
+            raw_repo_key = str(raw_repo)
+            if raw_repo_key not in repo_cache:
+                repo_cache[raw_repo_key] = canonical_repo_root(raw_repo_key)
+            if repo_cache[raw_repo_key] != target_repo:
+                continue
+
+            lock_path = job_dir / 'lock'
+            try:
+                with lock_path.open('a') as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    try:
+                        reaped |= _reap_matching_processes(
+                            prefixes=job_prefixes,
+                            exclude_dirs=exclude_dirs,
+                            grace=grace,
+                        )
+                    finally:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            except OSError:
+                continue
         return reaped
     except Exception:
         return set()
