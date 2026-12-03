@@ -31,6 +31,9 @@ _GO_FAIL_MARKER = re.compile(r'^\s*--- FAIL:\s+(\S+)')
 _GO_PRE_HEADER = re.compile(r'^\s*=== (?:RUN|CONT|NAME|PAUSE)\s+(\S+)')
 _GO_PRE_STOP = re.compile(r'^\s*(?:--- PASS:|--- SKIP:|PASS\s*$|FAIL\s*$|FAIL\t|ok\s+\S)')
 _GO_PRE_CONTEXT_LINES = 25
+_GH_ERROR_MARKER = re.compile(r'^\s*##\[error\]')
+_GH_ERROR_PRE_STOP = re.compile(r'^\s*##\[group\]')
+_GH_ERROR_PRE_CONTEXT_LINES = 15
 
 
 def git(cwd, *args, env=None, input_text=None):
@@ -74,6 +77,18 @@ def _go_fail_pre_context_start(lines, index, min_start, test_name):
     return start
 
 
+def _gh_error_pre_context_start(lines, index, min_start):
+    start = index
+    for back in range(index - 1, min_start - 1, -1):
+        clean_back = _ANSI_ESCAPE.sub('', lines[back])
+        if _FAILURE_MARKER.search(clean_back) or _CONTEXT_STOP.search(clean_back):
+            break
+        start = back
+        if _GH_ERROR_PRE_STOP.search(clean_back):
+            break
+    return start
+
+
 def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_excerpt):
     raw_lines = text.splitlines(keepends=True)
     lines = []
@@ -98,6 +113,10 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
             prev_end = ranges[-1][1] if ranges else 0
             min_start = max(prev_end, index - _GO_PRE_CONTEXT_LINES)
             start = _go_fail_pre_context_start(lines, index, min_start, go_fail.group(1))
+        elif _GH_ERROR_MARKER.match(start_clean):
+            prev_end = ranges[-1][1] if ranges else 0
+            min_start = max(prev_end, index - _GH_ERROR_PRE_CONTEXT_LINES)
+            start = _gh_error_pre_context_start(lines, index, min_start)
         start_indent = _leading_indent(start_clean)
         in_traceback = 'Traceback (most recent call last):' in start_clean
         end = min(total_lines, index + 1 + _FAILURE_CONTEXT_LINES)
@@ -124,17 +143,25 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
     if first_tail_idx < total_lines:
         prev_end = ranges[-1][1] if ranges else 0
         if prev_end < first_tail_idx:
-            tail_scan_end = min(total_lines, first_tail_idx + _GO_PRE_CONTEXT_LINES)
+            max_pre_context = max(_GO_PRE_CONTEXT_LINES, _GH_ERROR_PRE_CONTEXT_LINES)
+            tail_scan_end = min(total_lines, first_tail_idx + max_pre_context)
             for idx in range(first_tail_idx, tail_scan_end):
                 clean_tail = _ANSI_ESCAPE.sub('', lines[idx])
                 go_fail = _GO_FAIL_MARKER.match(clean_tail)
-                if not go_fail:
-                    continue
-                min_start = max(prev_end, idx - _GO_PRE_CONTEXT_LINES)
-                pre_start = _go_fail_pre_context_start(lines, idx, min_start, go_fail.group(1))
-                if pre_start < first_tail_idx:
-                    ranges.append((pre_start, first_tail_idx))
-                    break
+                if go_fail:
+                    min_start = max(prev_end, idx - _GO_PRE_CONTEXT_LINES)
+                    if min_start < first_tail_idx:
+                        pre_start = _go_fail_pre_context_start(lines, idx, min_start, go_fail.group(1))
+                        if pre_start < first_tail_idx:
+                            ranges.append((pre_start, first_tail_idx))
+                            break
+                elif _GH_ERROR_MARKER.match(clean_tail):
+                    min_start = max(prev_end, idx - _GH_ERROR_PRE_CONTEXT_LINES)
+                    if min_start < first_tail_idx:
+                        pre_start = _gh_error_pre_context_start(lines, idx, min_start)
+                        if pre_start < first_tail_idx:
+                            ranges.append((pre_start, first_tail_idx))
+                            break
 
     if not ranges:
         return tail

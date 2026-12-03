@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,9 @@ _GH_CHECK_LOG_MAX_JOBS = 2
 _GH_CHECK_LOG_TIMEOUT = 30
 _GH_CHECK_FALLBACK_LIMIT = 4000
 _GH_LOG_FETCH_ERROR_LIMIT = 300
+_GH_IN_PROGRESS_LOG_WAIT = 120.0
+_GH_IN_PROGRESS_LOG_POLL = 5.0
+_GH_RUN_IN_PROGRESS_RE = re.compile(r'\bis still in progress\b', re.IGNORECASE)
 
 
 def _utc_now():
@@ -946,30 +950,181 @@ def _format_github_log_error(raw_error, *, limit=_GH_LOG_FETCH_ERROR_LIMIT):
     return f'Log fetch error: {_clip_text(cleaned, limit)}'
 
 
+def _is_run_in_progress_error(text):
+    return bool(text and _GH_RUN_IN_PROGRESS_RE.search(str(text)))
+
+
+def _try_github_log_cmd(args, *, cwd=None):
+    stdout, stderr, returncode = _run_gh(args, cwd=cwd)
+    if returncode == 0 and stdout and stdout.strip():
+        cleaned = _strip_github_log_timestamps(stdout)
+        excerpt = failure_excerpt_text(cleaned, tail_limit=1500, max_excerpt=2500)
+        if excerpt:
+            return excerpt, '', '', returncode
+        return '', '', '', returncode
+    if returncode is None:
+        return '', '', (stderr or '').strip(), None
+    if returncode != 0:
+        err_text = (stderr or '').strip() or (stdout or '').strip()
+        return '', err_text, '', returncode
+    return '', '', '', returncode
+
+
 def _fetch_github_job_log(slug, job_id, *, cwd=None):
-    attempts = (
-        ['run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
-        ['run', 'view', '--repo', slug, '--job', job_id, '--log'],
-        ['api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
-    )
-    first_api_error = ''
+    log_failed_cmd = ['run', 'view', '--repo', slug, '--job', job_id, '--log-failed']
+    log_full_cmd = ['run', 'view', '--repo', slug, '--job', job_id, '--log']
+    api_logs_cmd = ['api', f'repos/{slug}/actions/jobs/{job_id}/logs']
+
+    run_view_error = ''
+    api_errors = []
+    seen_errors = set()
     first_proc_error = ''
-    for args in attempts:
-        stdout, stderr, returncode = _run_gh(args, cwd=cwd)
-        if returncode == 0 and stdout and stdout.strip():
-            cleaned = _strip_github_log_timestamps(stdout)
-            excerpt = failure_excerpt_text(cleaned, tail_limit=1500, max_excerpt=2500)
+
+    def _record_view_error(err_text):
+        nonlocal run_view_error
+        cleaned = ' '.join(str(err_text or '').split())
+        if cleaned and not run_view_error:
+            run_view_error = cleaned
+            seen_errors.add(cleaned)
+
+    def _record_api_error(err_text):
+        cleaned = ' '.join(str(err_text or '').split())
+        if cleaned and cleaned not in seen_errors:
+            seen_errors.add(cleaned)
+            api_errors.append(cleaned)
+
+    def _record_proc_error(err_text):
+        nonlocal first_proc_error
+        cleaned = str(err_text or '').strip()
+        if cleaned and not first_proc_error:
+            first_proc_error = cleaned
+
+    def _combined_api_error():
+        parts = [run_view_error] if run_view_error else []
+        parts.extend(api_errors)
+        return ' | '.join(parts)
+
+    def _run_completed_fallbacks():
+        for cmd, is_api in ((log_full_cmd, False), (api_logs_cmd, True)):
+            ex, a_err, p_err, ret = _try_github_log_cmd(cmd, cwd=cwd)
+            if ex:
+                return ex
+            if ret is None:
+                _record_proc_error(p_err)
+            elif ret != 0:
+                if is_api:
+                    _record_api_error(a_err)
+                else:
+                    _record_view_error(a_err)
+        return ''
+
+    excerpt, api_err, proc_err, rc = _try_github_log_cmd(log_failed_cmd, cwd=cwd)
+    if excerpt:
+        return excerpt, '', ''
+    if rc is None:
+        _record_proc_error(proc_err)
+    elif rc != 0:
+        _record_view_error(api_err)
+
+    if not _is_run_in_progress_error(api_err):
+        fallback_excerpt = _run_completed_fallbacks()
+        if fallback_excerpt:
+            return fallback_excerpt, '', ''
+        return '', _combined_api_error(), first_proc_error
+
+    # Parent workflow run is still in progress: skip the redundant --log call and
+    # try the per-job logs endpoint immediately, then poll until completion or timeout.
+    excerpt, api_err, proc_err, rc = _try_github_log_cmd(api_logs_cmd, cwd=cwd)
+    if excerpt:
+        return excerpt, '', ''
+    if rc is None:
+        _record_proc_error(proc_err)
+        return '', _combined_api_error(), first_proc_error
+    if rc != 0:
+        _record_api_error(api_err)
+
+    wait_seconds = max(0.0, float(_GH_IN_PROGRESS_LOG_WAIT))
+    poll_seconds = max(0.0, float(_GH_IN_PROGRESS_LOG_POLL))
+    if wait_seconds > 0:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_for = min(poll_seconds, remaining)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            excerpt, api_err, proc_err, rc = _try_github_log_cmd(log_failed_cmd, cwd=cwd)
             if excerpt:
                 return excerpt, '', ''
-        elif returncode is None:
-            err_text = (stderr or '').strip()
-            if not first_proc_error and err_text:
-                first_proc_error = err_text
-        elif returncode != 0:
-            err_text = (stderr or '').strip() or (stdout or '').strip()
-            if not first_api_error and err_text:
-                first_api_error = err_text
-    return '', first_api_error, first_proc_error
+            if rc is None:
+                _record_proc_error(proc_err)
+                break
+            if rc != 0:
+                _record_view_error(api_err)
+            if _is_run_in_progress_error(api_err):
+                excerpt, api_err, proc_err, rc = _try_github_log_cmd(api_logs_cmd, cwd=cwd)
+                if excerpt:
+                    return excerpt, '', ''
+                if rc is None:
+                    _record_proc_error(proc_err)
+                    break
+                if rc != 0:
+                    _record_api_error(api_err)
+                continue
+            fallback_excerpt = _run_completed_fallbacks()
+            if fallback_excerpt:
+                return fallback_excerpt, '', ''
+            break
+
+    return '', _combined_api_error(), first_proc_error
+
+
+def _format_github_job_summary(job_raw):
+    if not job_raw or not job_raw.strip():
+        return ''
+    try:
+        payload = json.loads(job_raw)
+    except ValueError:
+        return ''
+    if not isinstance(payload, dict):
+        return ''
+    job_name = str(payload.get('name') or '').strip()
+    job_conclusion = str(payload.get('conclusion') or '').strip()
+    job_status = str(payload.get('status') or '').strip()
+    job_state = job_conclusion or job_status
+
+    step_lines = []
+    raw_steps = payload.get('steps')
+    if isinstance(raw_steps, list):
+        for step in raw_steps:
+            if not isinstance(step, dict):
+                continue
+            step_name = str(step.get('name') or '').strip()
+            step_conclusion = str(step.get('conclusion') or '').strip()
+            step_status = str(step.get('status') or '').strip()
+            conclusion_norm = step_conclusion.lower()
+            status_norm = step_status.lower()
+            is_failing_conclusion = conclusion_norm not in ('success', 'skipped', 'neutral', '')
+            is_incomplete_status = bool(status_norm) and status_norm != 'completed'
+            if not (is_failing_conclusion or is_incomplete_status):
+                continue
+            outcome = step_conclusion or step_status
+            number = step.get('number')
+            num_prefix = f'#{number} ' if number is not None and str(number).strip() != '' else ''
+            label = step_name or 'unnamed step'
+            if outcome:
+                step_lines.append(f'- {num_prefix}{label} ({outcome})')
+            else:
+                step_lines.append(f'- {num_prefix}{label}')
+
+    lines = []
+    if job_name:
+        lines.append(f'Job: {job_name} ({job_state})' if job_state else f'Job: {job_name}')
+    if step_lines:
+        lines.append('Steps:')
+        lines.extend(step_lines)
+    return '\n'.join(lines)
 
 
 def _fetch_github_check_run_fallback(slug, job_id, *, cwd=None, max_chars=_GH_CHECK_FALLBACK_LIMIT):
@@ -1015,9 +1170,13 @@ def _fetch_github_check_run_fallback(slug, job_id, *, cwd=None, max_chars=_GH_CH
                 if entry:
                     annotation_lines.append(entry)
 
+    job_block = _format_github_job_summary(_gh_api_get(f'repos/{slug}/actions/jobs/{job_id}', cwd=cwd))
+
     sections = []
     if header_parts:
         sections.append('\n'.join(header_parts))
+    if job_block:
+        sections.append(job_block)
     if text_part:
         sections.append(text_part)
     if annotation_lines:
@@ -1032,6 +1191,13 @@ def _fetch_github_check_run_fallback(slug, job_id, *, cwd=None, max_chars=_GH_CH
     if header_block:
         bounded_sections.append(header_block)
         remaining = max(0, remaining - len(header_block) - 2)
+    bounded_job_block = ''
+    if job_block and remaining > 0:
+        job_limit = min(800, remaining) if (text_part or annotation_lines) else remaining
+        bounded_job_block = _clip_text(job_block, job_limit)
+        if bounded_job_block:
+            bounded_sections.append(bounded_job_block)
+            remaining = max(0, remaining - len(bounded_job_block) - 2)
     ann_block = ''
     if annotation_lines and remaining > 0:
         ann_limit = min(1500, remaining) if text_part else remaining

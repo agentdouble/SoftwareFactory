@@ -1290,6 +1290,111 @@ class SandboxEnvTest(unittest.TestCase):
             failure_excerpt_text(all_in_tail_log, tail_limit=400, max_excerpt=1200),
         )
 
+    def test_failure_excerpt_captures_github_error_pre_context_and_tail_boundary(self):
+        post_job_cleanup = ''.join(
+            f'Post job cleanup step line {i:02d}: removing temporary runner artifact /work/tmp/{i:03d}\n'
+            for i in range(40)
+        ) + 'Complete job\n'
+
+        # 1. Pre-tail scan: post-job cleanup pushes ##[error] before tail; pre-context up to ##[group] is preserved.
+        pre_tail_log = (
+            '##[group]Run actions/checkout\n'
+            'Checking out ref e09603d0b5a0093b61d3ebdb80eac7aa50360936\n'
+            '##[endgroup]\n'
+            '##[group]Run bash ci/trivy-fs-scan.sh\n'
+            'bash ci/trivy-fs-scan.sh\n'
+            'shell: /usr/bin/bash -e {0}\n'
+            '##[endgroup]\n'
+            'backend/internal/api/audit_test.go (secrets)\n'
+            '============================================\n'
+            'HIGH: Anthropic API Key (anthropic-api-key)\n'
+            'Total: 2 (HIGH: 2)\n'
+            '##[error]Process completed with exit code 2.\n'
+            '##[group]Post Run actions/checkout\n'
+            + post_job_cleanup
+        )
+        self.assertNotIn('##[error]', pre_tail_log[-1200:])
+        text_excerpt = failure_excerpt_text(pre_tail_log, tail_limit=1200, max_excerpt=2400)
+        log_file = self.root / 'gh-pre-tail.log'
+        log_file.write_text(pre_tail_log, encoding='utf-8')
+        file_excerpt = _failure_excerpt(log_file, tail_limit=1200, max_excerpt=2400)
+        for excerpt in (text_excerpt, file_excerpt):
+            self.assertIn('##[group]Run bash ci/trivy-fs-scan.sh', excerpt)
+            self.assertIn('backend/internal/api/audit_test.go (secrets)', excerpt)
+            self.assertIn('HIGH: Anthropic API Key (anthropic-api-key)', excerpt)
+            self.assertIn('Total: 2 (HIGH: 2)', excerpt)
+            self.assertIn('##[error]Process completed with exit code 2.', excerpt)
+            self.assertNotIn('##[group]Run actions/checkout', excerpt)
+            self.assertNotIn('Checking out ref e09603d0b5a0093b61d3ebdb80eac7aa50360936', excerpt)
+            self.assertLessEqual(len(excerpt), 3600)
+
+        # 2. Bounded lookback (>15 lines before ##[error]) keeps at most 15 preceding lines.
+        verbose_output = ''.join(f'trivy finding line {i:02d}\n' for i in range(25))
+        bounded_log = (
+            '##[group]Run bash ci/trivy-fs-scan.sh\n'
+            + verbose_output
+            + '##[error]Process completed with exit code 2.\n'
+            + post_job_cleanup
+        )
+        bounded_excerpt = failure_excerpt_text(bounded_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('trivy finding line 24', bounded_excerpt)
+        self.assertIn('trivy finding line 10', bounded_excerpt)
+        self.assertNotIn('trivy finding line 09', bounded_excerpt)
+        self.assertNotIn('##[group]Run bash ci/trivy-fs-scan.sh', bounded_excerpt)
+
+        # 2b. Pre-context stops before a prior _CONTEXT_STOP line (does not bleed into an earlier passing test).
+        stop_log = (
+            '--- PASS: TestEarlierPassing (0.01s)\n'
+            'npm audit found 1 high severity vulnerability\n'
+            '##[error]Process completed with exit code 2.\n'
+            + post_job_cleanup
+        )
+        stop_excerpt = failure_excerpt_text(stop_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('npm audit found 1 high severity vulnerability', stop_excerpt)
+        self.assertIn('##[error]Process completed with exit code 2.', stop_excerpt)
+        self.assertNotIn('TestEarlierPassing', stop_excerpt)
+
+        # 3. Tail-boundary scan: ##[error] lies inside tail while failing command output precedes tail.
+        tail_part = (
+            'Total: 2 (HIGH: 2)\n'
+            '##[error]Process completed with exit code 2.\n'
+            '##[group]Post Run actions/checkout\n'
+            'Cleaning up repository workspace...\n'
+            'Complete job\n'
+        )
+        boundary_log = (
+            ''.join(f'Earlier passing setup output line {i:02d} padding text here\n' for i in range(30))
+            + '##[group]Run bash ci/trivy-fs-scan.sh\n'
+            + 'backend/internal/api/audit_test.go (secrets)\n'
+            + 'HIGH: Anthropic API Key (anthropic-api-key)\n'
+            + tail_part
+        )
+        tail_limit = len(tail_part) + 5
+        self.assertIn('##[error]Process completed with exit code 2.', boundary_log[-tail_limit:])
+        self.assertNotIn('HIGH: Anthropic API Key', boundary_log[-tail_limit:])
+        boundary_text = failure_excerpt_text(boundary_log, tail_limit=tail_limit, max_excerpt=1200)
+        boundary_file = self.root / 'gh-boundary.log'
+        boundary_file.write_text(boundary_log, encoding='utf-8')
+        boundary_file_excerpt = _failure_excerpt(boundary_file, tail_limit=tail_limit, max_excerpt=1200)
+        for excerpt in (boundary_text, boundary_file_excerpt):
+            self.assertIn('##[group]Run bash ci/trivy-fs-scan.sh', excerpt)
+            self.assertIn('backend/internal/api/audit_test.go (secrets)', excerpt)
+            self.assertIn('HIGH: Anthropic API Key (anthropic-api-key)', excerpt)
+            self.assertIn('##[error]Process completed with exit code 2.', excerpt)
+            self.assertNotIn('Earlier passing setup output line 29', excerpt)
+
+        # 4. Bare tail stays unchanged when ##[group] through ##[error] already fit inside tail.
+        all_in_tail = (
+            ''.join(f'Earlier setup line {i:02d} padding text\n' for i in range(30))
+            + '##[group]Run bash ci/audit-npm.sh\n'
+            + 'found 1 high severity vulnerability\n'
+            + '##[error]Process completed with exit code 2.\n'
+        )
+        self.assertEqual(
+            all_in_tail[-400:].strip(),
+            failure_excerpt_text(all_in_tail, tail_limit=400, max_excerpt=1200),
+        )
+
     def test_run_checks_preserves_failure_excerpt_and_includes_command_summary(self):
         (self.repo / 'README.md').write_text('ok\n')
         git(self.repo, 'add', '.')

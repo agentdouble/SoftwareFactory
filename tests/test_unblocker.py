@@ -1077,6 +1077,18 @@ class UnblockerTests(unittest.TestCase):
                 'message': 'Process completed with exit code 1.',
             },
         ])
+        actions_job_json = json.dumps({
+            'name': 'backend',
+            'status': 'completed',
+            'conclusion': 'failure',
+            'steps': [
+                {'number': 1, 'name': 'Checkout', 'status': 'completed', 'conclusion': 'success'},
+                {'number': 2, 'name': 'Run Go integration tests', 'status': 'completed', 'conclusion': 'failure'},
+                {'number': 3, 'name': 'Upload coverage', 'status': 'completed', 'conclusion': 'skipped'},
+                {'number': 4, 'name': 'Neutral summary', 'status': 'completed', 'conclusion': 'neutral'},
+                {'number': 5, 'name': 'Post Checkout', 'status': 'in_progress', 'conclusion': None},
+            ],
+        })
 
         real_run = subprocess.run
         recorded_cmds = []
@@ -1096,6 +1108,8 @@ class UnblockerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout=annotations_json, stderr='')
             if '/check-runs/999888777' in endpoint:
                 return subprocess.CompletedProcess(cmd, 0, stdout=check_run_json, stderr='')
+            if endpoint.endswith('/actions/jobs/999888777'):
+                return subprocess.CompletedProcess(cmd, 0, stdout=actions_job_json, stderr='')
             raise AssertionError(f'unexpected command: {cmd}')
 
         with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
@@ -1110,17 +1124,27 @@ class UnblockerTests(unittest.TestCase):
                 ['gh', 'api', f'repos/{slug}/actions/jobs/999888777/logs'],
                 ['gh', 'api', f'repos/{slug}/check-runs/999888777'],
                 ['gh', 'api', f'repos/{slug}/check-runs/999888777/annotations'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/999888777'],
             ],
             recorded_cmds,
         )
         fallback_text = diag['logs']['github-check:999888777']
         self.assertIn('backend check failed', fallback_text)
         self.assertIn('1 Go integration test failed', fallback_text)
+        self.assertIn('Job: backend (failure)', fallback_text)
+        self.assertIn('- #2 Run Go integration tests (failure)', fallback_text)
+        self.assertIn('- #5 Post Checkout (in_progress)', fallback_text)
+        self.assertNotIn('#1 Checkout', fallback_text)
+        self.assertNotIn('#3 Upload coverage', fallback_text)
+        self.assertNotIn('#4 Neutral summary', fallback_text)
         self.assertIn('--- FAIL: TestStoreMigration (0.05s)', fallback_text)
         self.assertIn('backend/internal/store/store_test.go:292', fallback_text)
         self.assertIn('duplicate key value violates unique constraint', fallback_text)
         self.assertIn('.github/workflows/checks.yml:18', fallback_text)
-        self.assertIn('Log fetch error: failed to fetch log: HTTP 410 Gone extra detail', fallback_text)
+        self.assertIn(
+            'Log fetch error: failed to fetch log: HTTP 410 Gone extra detail | HTTP 410 Gone (api)',
+            fallback_text,
+        )
         self.assertLessEqual(len(fallback_text), unblocker._GH_CHECK_FALLBACK_LIMIT)
 
         # Also falls back when all log commands succeed with empty output (no Log fetch error appended)
@@ -1330,6 +1354,252 @@ class UnblockerTests(unittest.TestCase):
         self.assertIn('##[error]Process completed with exit code 1.', excerpt)
         self.assertNotIn('TestStoreHealth', excerpt)
         self.assertLessEqual(len(excerpt), 4000)
+
+    def test_fetch_github_job_log_polls_while_run_in_progress_and_recovers_mid_run_or_on_completion(self):
+        import json
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_id = '144231817215'
+        detail = (
+            f'Contrôle GitHub en échec · supply-chain (FAILURE) · '
+            f'https://github.com/{slug}/actions/runs/47100252571/job/{job_id}'
+        )
+        in_progress_err = 'run 47100252571 is still in progress; logs will be available when it is complete'
+
+        post_cleanup = ''.join(
+            f'2026-12-03T11:55:{20 + (i % 35):02d}.1234567Z Cleaning up orphan file /runner/work/formable/tmp-{i:03d} padding\n'
+            for i in range(45)
+        )
+        mid_run_api_log = (
+            '\ufeff2026-12-03T11:54:50.0000001Z ##[group]Run actions/checkout\n'
+            '2026-12-03T11:54:51.0000001Z Syncing repository...\n'
+            '2026-12-03T11:54:52.0000001Z ##[endgroup]\n'
+            '2026-12-03T11:55:00.0000001Z ##[group]Run bash ci/trivy-fs-scan.sh\n'
+            '2026-12-03T11:55:01.0000001Z bash ci/trivy-fs-scan.sh\n'
+            '2026-12-03T11:55:02.0000001Z ##[endgroup]\n'
+            '2026-12-03T11:55:05.0000001Z backend/internal/api/audit_test.go (secrets)\n'
+            '2026-12-03T11:55:05.1000001Z HIGH: Anthropic API Key (anthropic-api-key)\n'
+            '2026-12-03T11:55:05.2000001Z Total: 2 (HIGH: 2)\n'
+            '2026-12-03T11:55:06.0000001Z ##[error]Process completed with exit code 2.\n'
+            '2026-12-03T11:55:07.0000001Z ##[group]Post Run actions/checkout\n'
+            + post_cleanup
+            + '2026-12-03T11:55:59.0000001Z Complete job\n'
+        )
+
+        # 1) Mid-run recovery: --log-failed reports in-progress, immediate api/logs gets 404,
+        #    then after one poll interval api/logs publishes full job logs (and --log is never called).
+        clock = [100.0]
+        sleeps = []
+        cmds = []
+        api_calls = [0]
+
+        def _fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        def _mid_run_gh(cmd, **kwargs):
+            cmds.append(cmd)
+            if '--log' in cmd:
+                raise AssertionError(f'should skip redundant --log while run is in progress: {cmd}')
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+            if cmd[:2] == ['gh', 'api'] and cmd[2].endswith('/logs'):
+                api_calls[0] += 1
+                if api_calls[0] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='gh: Not Found (HTTP 404)')
+                return subprocess.CompletedProcess(cmd, 0, stdout=mid_run_api_log, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 15.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(unblocker.time, 'sleep', side_effect=_fake_sleep), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_mid_run_gh):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertEqual([5.0], sleeps)
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+            ],
+            cmds,
+        )
+        self.assertIn('##[group]Run bash ci/trivy-fs-scan.sh', excerpt)
+        self.assertIn('HIGH: Anthropic API Key (anthropic-api-key)', excerpt)
+        self.assertIn('##[error]Process completed with exit code 2.', excerpt)
+        self.assertNotIn('##[group]Run actions/checkout', excerpt)
+        self.assertNotIn('Syncing repository...', excerpt)
+
+        # 2) Completion recovery: workflow finishes during polling and --log-failed succeeds.
+        clock = [200.0]
+        sleeps = []
+        cmds = []
+        view_calls = [0]
+        completed_log = (
+            'supply-chain\tRun Trivy\t2026-12-03T11:55:05.0000001Z HIGH: Private Key detected in audit_test.go\n'
+            'supply-chain\tRun Trivy\t2026-12-03T11:55:06.0000001Z ##[error]Process completed with exit code 2.\n'
+        )
+
+        def _complete_on_poll_gh(cmd, **kwargs):
+            cmds.append(cmd)
+            if '--log-failed' in cmd:
+                view_calls[0] += 1
+                if view_calls[0] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+                return subprocess.CompletedProcess(cmd, 0, stdout=completed_log, stderr='')
+            if cmd[:2] == ['gh', 'api'] and cmd[2].endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='gh: Not Found (HTTP 404)')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 15.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(unblocker.time, 'sleep', side_effect=_fake_sleep), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_complete_on_poll_gh):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertEqual([5.0], sleeps)
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+            ],
+            cmds,
+        )
+        self.assertIn('HIGH: Private Key detected in audit_test.go', excerpt)
+        self.assertIn('##[error]Process completed with exit code 2.', excerpt)
+
+        # 3) Run completes during polling, --log-failed stops reporting in-progress (returns empty/other error) ->
+        #    completed-run fallback (--log) runs and polling stops immediately.
+        clock = [300.0]
+        sleeps = []
+        cmds = []
+        view_calls = [0]
+
+        def _complete_then_fallback_gh(cmd, **kwargs):
+            cmds.append(cmd)
+            if '--log-failed' in cmd:
+                view_calls[0] += 1
+                if view_calls[0] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='no failed steps found')
+            if '--log' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=completed_log, stderr='')
+            if cmd[:2] == ['gh', 'api'] and cmd[2].endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='gh: Not Found (HTTP 404)')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 20.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(unblocker.time, 'sleep', side_effect=_fake_sleep), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_complete_then_fallback_gh):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertEqual([5.0], sleeps)
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log'],
+            ],
+            cmds,
+        )
+        self.assertIn('HIGH: Private Key detected in audit_test.go', excerpt)
+
+        # 4) Timeout fallback: returns job steps + annotations + combined deduplicated errors.
+        clock = [400.0]
+        sleeps = []
+        cmds = []
+        annotations_json = json.dumps([
+            {
+                'path': '.github',
+                'start_line': 51,
+                'annotation_level': 'failure',
+                'message': 'Process completed with exit code 2.',
+            }
+        ])
+        job_json = json.dumps({
+            'name': 'supply-chain',
+            'status': 'completed',
+            'conclusion': 'failure',
+            'steps': [
+                {'number': 1, 'name': 'Set up job', 'status': 'completed', 'conclusion': 'success'},
+                {'number': 2, 'name': 'Checkout', 'status': 'completed', 'conclusion': 'success'},
+                {'number': 5, 'name': 'Run Trivy filesystem scan', 'status': 'completed', 'conclusion': 'failure'},
+                {'number': 6, 'name': 'Upload SBOM', 'status': 'completed', 'conclusion': 'skipped'},
+            ],
+        })
+
+        def _timeout_fallback_gh(cmd, **kwargs):
+            cmds.append(cmd)
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+            endpoint = cmd[2]
+            if endpoint.endswith('/logs'):
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='gh: Not Found (HTTP 404)')
+            if endpoint.endswith('/annotations'):
+                return subprocess.CompletedProcess(cmd, 0, stdout=annotations_json, stderr='')
+            if endpoint.endswith(f'/check-runs/{job_id}'):
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"output": {}}', stderr='')
+            if endpoint.endswith(f'/actions/jobs/{job_id}'):
+                return subprocess.CompletedProcess(cmd, 0, stdout=job_json, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 12.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(unblocker.time, 'sleep', side_effect=_fake_sleep), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_timeout_fallback_gh):
+            collected = unblocker._collect_github_check_logs({'repo': str(self.repo)}, detail)
+
+        self.assertEqual([5.0, 5.0, 2.0], sleeps)
+        text = collected[f'github-check:{job_id}']
+        self.assertIn('Job: supply-chain (failure)', text)
+        self.assertIn('Steps:\n- #5 Run Trivy filesystem scan (failure)', text)
+        self.assertNotIn('Set up job', text)
+        self.assertNotIn('Upload SBOM', text)
+        self.assertIn('[failure] .github:51: Process completed with exit code 2.', text)
+        self.assertIn(
+            f'Log fetch error: {in_progress_err} | gh: Not Found (HTTP 404)',
+            text,
+        )
+        self.assertEqual(1, text.count('gh: Not Found (HTTP 404)'))
+
+        # 5) Stops polling immediately if _run_gh fails with OSError / missing gh (returncode is None).
+        clock = [500.0]
+        sleeps = []
+        poll_attempts = [0]
+
+        def _oserror_mid_poll(cmd, **kwargs):
+            poll_attempts[0] += 1
+            if poll_attempts[0] == 1:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+            raise FileNotFoundError('gh disappeared')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 30.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(unblocker.time, 'sleep', side_effect=_fake_sleep), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_oserror_mid_poll):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', excerpt)
+        self.assertEqual(in_progress_err, api_err)
+        self.assertIn('gh disappeared', proc_err)
+        self.assertEqual([], sleeps)
 
 
 if __name__ == '__main__':
