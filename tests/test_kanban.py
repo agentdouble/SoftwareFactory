@@ -490,9 +490,16 @@ class KanbanBridgeTest(unittest.TestCase):
         )
         self._write_tickets([idea_card, rejected_card])
 
-        # While still in 'ideas', replies do NOT launch anything
-        res0 = kanban.sync_board(self.factory, launcher=lambda _: None, ideas_launcher=lambda _: None)
+        # While still in 'ideas', replies do NOT submit a dev job (they only queue refinement)
+        refined = []
+        res0 = kanban.sync_board(
+            self.factory,
+            launcher=lambda _: None,
+            ideas_launcher=lambda _: None,
+            refine_idea_launcher=refined.append,
+        )
         self.assertEqual([], res0['submitted'])
+        self.assertEqual([idea_card['id']], refined)
 
         # Ideator receives user_replies from rejected and existing ideas
         captured_prompts = []
@@ -514,7 +521,12 @@ class KanbanBridgeTest(unittest.TestCase):
         self._write_tickets(tickets)
 
         launched = []
-        res = kanban.sync_board(self.factory, launcher=launched.append, ideas_launcher=lambda _: None)
+        res = kanban.sync_board(
+            self.factory,
+            launcher=launched.append,
+            ideas_launcher=lambda _: None,
+            refine_idea_launcher=refined.append,
+        )
         self.assertEqual(1, len(res['submitted']))
         job_id = res['submitted'][0]['job_id']
         job = self.factory.store.job(job_id)

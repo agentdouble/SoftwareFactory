@@ -1,3 +1,4 @@
+from bisect import bisect_left
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,10 @@ _FAILURE_MARKER = re.compile(
 )
 _CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b|ok \d+\b)')
 _FAILURE_CONTEXT_LINES = 10
+_GO_FAIL_MARKER = re.compile(r'^\s*--- FAIL:\s+(\S+)')
+_GO_PRE_HEADER = re.compile(r'^\s*=== (?:RUN|CONT|NAME|PAUSE)\s+(\S+)')
+_GO_PRE_STOP = re.compile(r'^\s*(?:--- PASS:|--- SKIP:|PASS\s*$|FAIL\s*$|FAIL\t|ok\s+\S)')
+_GO_PRE_CONTEXT_LINES = 25
 
 
 def git(cwd, *args, env=None, input_text=None):
@@ -49,6 +54,26 @@ def _leading_indent(line):
     return len(line) - len(line.lstrip(' \t'))
 
 
+def _go_fail_pre_context_start(lines, index, min_start, test_name):
+    start = index
+    subtest_prefix = f'{test_name}/'
+    for back in range(index - 1, min_start - 1, -1):
+        clean_back = _ANSI_ESCAPE.sub('', lines[back])
+        if _FAILURE_MARKER.search(clean_back) or _GO_PRE_STOP.search(clean_back):
+            break
+        hdr = _GO_PRE_HEADER.match(clean_back)
+        if hdr:
+            hdr_name = hdr.group(1)
+            if hdr_name != test_name and not hdr_name.startswith(subtest_prefix):
+                break
+            start = back
+            if hdr_name == test_name and clean_back.lstrip().startswith('=== RUN'):
+                break
+            continue
+        start = back
+    return start
+
+
 def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_excerpt):
     raw_lines = text.splitlines(keepends=True)
     lines = []
@@ -68,10 +93,15 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
             index += 1
             continue
         start = index
+        go_fail = _GO_FAIL_MARKER.match(start_clean)
+        if go_fail:
+            prev_end = ranges[-1][1] if ranges else 0
+            min_start = max(prev_end, index - _GO_PRE_CONTEXT_LINES)
+            start = _go_fail_pre_context_start(lines, index, min_start, go_fail.group(1))
         start_indent = _leading_indent(start_clean)
         in_traceback = 'Traceback (most recent call last):' in start_clean
-        end = min(total_lines, start + 1 + _FAILURE_CONTEXT_LINES)
-        cursor = start + 1
+        end = min(total_lines, index + 1 + _FAILURE_CONTEXT_LINES)
+        cursor = index + 1
         while cursor < end:
             clean = _ANSI_ESCAPE.sub('', lines[cursor])
             if _CONTEXT_STOP.search(clean):
@@ -89,6 +119,22 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
             cursor += 1
         ranges.append((start, end))
         index = end
+
+    first_tail_idx = bisect_left(line_starts, tail_char_start)
+    if first_tail_idx < total_lines:
+        prev_end = ranges[-1][1] if ranges else 0
+        if prev_end < first_tail_idx:
+            tail_scan_end = min(total_lines, first_tail_idx + _GO_PRE_CONTEXT_LINES)
+            for idx in range(first_tail_idx, tail_scan_end):
+                clean_tail = _ANSI_ESCAPE.sub('', lines[idx])
+                go_fail = _GO_FAIL_MARKER.match(clean_tail)
+                if not go_fail:
+                    continue
+                min_start = max(prev_end, idx - _GO_PRE_CONTEXT_LINES)
+                pre_start = _go_fail_pre_context_start(lines, idx, min_start, go_fail.group(1))
+                if pre_start < first_tail_idx:
+                    ranges.append((pre_start, first_tail_idx))
+                    break
 
     if not ranges:
         return tail

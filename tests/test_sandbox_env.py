@@ -1134,6 +1134,162 @@ class SandboxEnvTest(unittest.TestCase):
         benign_log = 'not okay is not a TAP marker\n' + spec_noise + 'final summary line\n'
         self.assertEqual(benign_log[-400:].strip(), failure_excerpt_text(benign_log, tail_limit=400, max_excerpt=800))
 
+    def test_failure_excerpt_captures_go_test_v_pre_context_subtests_parallel_and_tail_boundary(self):
+        trailing_noise = ''.join(
+            f'2026/12/03 09:33:28 INFO http_request request_id=req-{i:03d} method=GET path=/api/conversations/conv-pg/messages status=200\n'
+            for i in range(40)
+        ) + (
+            '--- PASS: TestPostgresConversationMessagesPaginationAPI (1.70s)\n'
+            'PASS\n'
+            'ok  \tformable/backend/internal/api\t12.502s\n'
+            'FAIL\n'
+            '##[error]Process completed with exit code 1.\n'
+        )
+
+        # 1. Realistic 'go test -v' ordering: assertions printed BEFORE '--- FAIL:'
+        go_v_log = (
+            '=== RUN   TestPassedBefore\n'
+            '--- PASS: TestPassedBefore (0.00s)\n'
+            '=== RUN   TestPostgresClientDomainsAndBrandReassignIntegration\n'
+            '    tenant_safety_test.go:1475: client_domains = map[acme.dev:c1], want map[acme.dev:c1 vinci.fr:c1]\n'
+            '    tenant_safety_test.go:1476: unexpected backfill row count\n'
+            '--- FAIL: TestPostgresClientDomainsAndBrandReassignIntegration (0.35s)\n'
+            'FAIL\n'
+            'FAIL\tformable/backend/internal/store\t9.507s\n'
+            + trailing_noise
+        )
+        self.assertNotIn('--- FAIL:', go_v_log[-1200:])
+        text_excerpt = failure_excerpt_text(go_v_log, tail_limit=1200, max_excerpt=2400)
+        go_v_file = self.root / 'go-v-fail.log'
+        go_v_file.write_text(go_v_log, encoding='utf-8')
+        file_excerpt = _failure_excerpt(go_v_file, tail_limit=1200, max_excerpt=2400)
+        for excerpt in (text_excerpt, file_excerpt):
+            self.assertIn('=== RUN   TestPostgresClientDomainsAndBrandReassignIntegration', excerpt)
+            self.assertIn('tenant_safety_test.go:1475: client_domains = map[acme.dev:c1], want map[acme.dev:c1 vinci.fr:c1]', excerpt)
+            self.assertIn('tenant_safety_test.go:1476: unexpected backfill row count', excerpt)
+            self.assertIn('--- FAIL: TestPostgresClientDomainsAndBrandReassignIntegration (0.35s)', excerpt)
+            self.assertIn('FAIL\tformable/backend/internal/store\t9.507s', excerpt)
+            self.assertNotIn('TestPassedBefore', excerpt)
+            self.assertLessEqual(len(excerpt), 3600)
+
+        # 2. Failing subtests with parent '=== RUN', subtest '=== RUN', and '=== NAME'
+        subtest_log = (
+            '=== RUN   TestUnrelated\n'
+            '--- PASS: TestUnrelated (0.00s)\n'
+            '=== RUN   TestParent\n'
+            '=== RUN   TestParent/sub\n'
+            '    sub_test.go:42: expected status 409, got 200\n'
+            '=== NAME  TestParent\n'
+            '    parent_test.go:88: cleanup saw orphan row\n'
+            '--- FAIL: TestParent (0.04s)\n'
+            '    --- FAIL: TestParent/sub (0.02s)\n'
+            'FAIL\n'
+            'FAIL\texample/pkg\t0.050s\n'
+            + trailing_noise
+        )
+        subtest_excerpt = failure_excerpt_text(subtest_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('=== RUN   TestParent', subtest_excerpt)
+        self.assertIn('=== RUN   TestParent/sub', subtest_excerpt)
+        self.assertIn('sub_test.go:42: expected status 409, got 200', subtest_excerpt)
+        self.assertIn('=== NAME  TestParent', subtest_excerpt)
+        self.assertIn('parent_test.go:88: cleanup saw orphan row', subtest_excerpt)
+        self.assertIn('--- FAIL: TestParent (0.04s)', subtest_excerpt)
+        self.assertIn('    --- FAIL: TestParent/sub (0.02s)', subtest_excerpt)
+        self.assertNotIn('TestUnrelated', subtest_excerpt)
+
+        # 3. Parallel '=== CONT' excludes unrelated '=== RUN OtherTest' and '--- PASS:' lines
+        parallel_after_pass = (
+            '=== RUN   TestParallelFail\n'
+            '=== PAUSE TestParallelFail\n'
+            '=== RUN   OtherTest\n'
+            '    other_test.go:11: unrelated log line\n'
+            '--- PASS: OtherTest (0.01s)\n'
+            '=== CONT  TestParallelFail\n'
+            '    parallel_test.go:77: parallel assertion failed\n'
+            '--- FAIL: TestParallelFail (0.12s)\n'
+            'FAIL\n'
+            'FAIL\texample/parallel\t0.200s\n'
+            + trailing_noise
+        )
+        par_excerpt = failure_excerpt_text(parallel_after_pass, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('=== CONT  TestParallelFail', par_excerpt)
+        self.assertIn('parallel_test.go:77: parallel assertion failed', par_excerpt)
+        self.assertIn('--- FAIL: TestParallelFail (0.12s)', par_excerpt)
+        self.assertNotIn('OtherTest', par_excerpt)
+        self.assertNotIn('other_test.go:11', par_excerpt)
+        self.assertNotIn('=== PAUSE TestParallelFail', par_excerpt)
+
+        parallel_after_run = (
+            '=== RUN   OtherRunningTest\n'
+            '=== CONT  TestParallelB\n'
+            '    parallel_b_test.go:91: race mismatch\n'
+            '--- FAIL: TestParallelB (0.08s)\n'
+            'FAIL\n'
+            + trailing_noise
+        )
+        par_run_excerpt = failure_excerpt_text(parallel_after_run, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('=== CONT  TestParallelB', par_run_excerpt)
+        self.assertIn('parallel_b_test.go:91: race mismatch', par_run_excerpt)
+        self.assertIn('--- FAIL: TestParallelB (0.08s)', par_run_excerpt)
+        self.assertNotIn('OtherRunningTest', par_run_excerpt)
+
+        # 4. Bounded lookback (>25 lines before '--- FAIL:') keeps only the 25 preceding lines
+        many_pre_lines = ''.join(f'    verbose_test.go:10: pre-line-{i:02d}\n' for i in range(35))
+        bounded_log = (
+            '=== RUN   TestVerboseLogs\n'
+            + many_pre_lines
+            + '--- FAIL: TestVerboseLogs (0.20s)\n'
+            + 'FAIL\n'
+            + trailing_noise
+        )
+        bounded_excerpt = failure_excerpt_text(bounded_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('pre-line-34', bounded_excerpt)
+        self.assertIn('pre-line-10', bounded_excerpt)
+        self.assertNotIn('pre-line-09', bounded_excerpt)
+        self.assertNotIn('pre-line-00', bounded_excerpt)
+        self.assertNotIn('=== RUN   TestVerboseLogs', bounded_excerpt)
+
+        # 5. Tail-boundary preservation when '--- FAIL:' lies inside tail but assertions precede tail
+        tail_section = (
+            '--- FAIL: TestBoundary (0.05s)\n'
+            'FAIL\n'
+            'FAIL\texample/boundary\t0.500s\n'
+            '##[error]Process completed with exit code 1.\n'
+        )
+        boundary_log = (
+            ''.join(f'--- PASS: TestEarly{i:03d} (0.00s)\n' for i in range(40))
+            + '=== RUN   TestBoundary\n'
+            + '    boundary_test.go:101: pre-tail assertion that would be lost at tail cut\n'
+            + '    boundary_test.go:102: second pre-tail detail line\n'
+            + tail_section
+        )
+        tail_limit = len(tail_section) + 10
+        self.assertIn('--- FAIL: TestBoundary (0.05s)', boundary_log[-tail_limit:])
+        self.assertNotIn('boundary_test.go:101', boundary_log[-tail_limit:])
+
+        boundary_text_excerpt = failure_excerpt_text(boundary_log, tail_limit=tail_limit, max_excerpt=1200)
+        boundary_file = self.root / 'go-boundary.log'
+        boundary_file.write_text(boundary_log, encoding='utf-8')
+        boundary_file_excerpt = _failure_excerpt(boundary_file, tail_limit=tail_limit, max_excerpt=1200)
+        for excerpt in (boundary_text_excerpt, boundary_file_excerpt):
+            self.assertIn('=== RUN   TestBoundary', excerpt)
+            self.assertIn('boundary_test.go:101: pre-tail assertion that would be lost at tail cut', excerpt)
+            self.assertIn('boundary_test.go:102: second pre-tail detail line', excerpt)
+            self.assertIn('--- FAIL: TestBoundary (0.05s)', excerpt)
+            self.assertNotIn('TestEarly039', excerpt)
+
+        # Bare tail stays unchanged when the entire failing test (=== RUN + assertion + --- FAIL:) is already inside tail
+        all_in_tail_log = (
+            ''.join(f'--- PASS: TestEarly{i:03d} (0.00s)\n' for i in range(40))
+            + '=== RUN   TestInTail\n'
+            + '    intail_test.go:12: failure inside tail\n'
+            + '--- FAIL: TestInTail (0.01s)\n'
+        )
+        self.assertEqual(
+            all_in_tail_log[-400:].strip(),
+            failure_excerpt_text(all_in_tail_log, tail_limit=400, max_excerpt=1200),
+        )
+
     def test_run_checks_preserves_failure_excerpt_and_includes_command_summary(self):
         (self.repo / 'README.md').write_text('ok\n')
         git(self.repo, 'add', '.')

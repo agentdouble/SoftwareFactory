@@ -1275,6 +1275,62 @@ class UnblockerTests(unittest.TestCase):
         self.assertIn('ℹ fail 1', spec_excerpt)
         self.assertLessEqual(len(spec_excerpt), 4000)
 
+    def test_collect_diagnostics_preserves_go_test_v_assertions_before_fail_marker(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_url = f'https://github.com/{slug}/actions/runs/47076999134/job/144150722692'
+        detail = f'Contrôle GitHub en échec · backend (FAILURE) · {job_url}'
+        self._create_merge_blocked_card(
+            'Étanchéité multi-tenant CI', 85, detail, slug=slug, source_id='GH-GO-V-1'
+        )
+
+        prefix = 'backend\tRun backend tests\t2026-12-03T09:33:10.1234567Z '
+        trailing_api_logs = ''.join(
+            f'backend\tRun backend tests\t2026-12-03T09:33:{15 + (i % 40):02d}.1234567Z '
+            f'2026/12/03 09:33:28 INFO http_request request_id=req-{i:03d} method=GET path=/api/conversations/conv-pg/messages status=200 bytes=244 duration_ms=3\n'
+            for i in range(60)
+        )
+        raw_go_v_log = (
+            f'\ufeff{prefix}=== RUN   TestStoreHealth\n'
+            f'{prefix}--- PASS: TestStoreHealth (0.01s)\n'
+            f'{prefix}=== RUN   TestPostgresClientDomainsAndBrandReassignIntegration\n'
+            f'{prefix}    tenant_safety_test.go:1475: client_domains rows = [acme.dev], want [acme.dev vinci.fr]\n'
+            f'{prefix}--- FAIL: TestPostgresClientDomainsAndBrandReassignIntegration (0.35s)\n'
+            f'{prefix}FAIL\n'
+            f'{prefix}FAIL\tformable/backend/internal/store\t9.507s\n'
+            f'{prefix}=== RUN   TestPostgresConversationMessagesPaginationAPI\n'
+            + trailing_api_logs
+            + f'{prefix}--- PASS: TestPostgresConversationMessagesPaginationAPI (1.70s)\n'
+            + f'{prefix}PASS\n'
+            + f'{prefix}ok  \tformable/backend/internal/api\t12.502s\n'
+            + f'{prefix}FAIL\n'
+            + f'{prefix}##[error]Process completed with exit code 1.\n'
+        )
+
+        real_run = subprocess.run
+
+        def _fake_go_v_run(cmd, **kwargs):
+            if not cmd or cmd[0] != 'gh':
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_go_v_log, stderr='')
+
+        with patch('softwarefactory.unblocker.github_origin', return_value=(str(self.repo), slug)), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_fake_go_v_run):
+            cands = unblocker.blocked_candidates(self.store, kanban.read_board(self.board)['tickets'])
+            diag = unblocker._collect_diagnostics(self.store, cands[0], cands, self.sf_repo)
+
+        excerpt = diag['logs']['github-check:144150722692']
+        self.assertNotIn('2026-12-03T09:33:', excerpt)
+        self.assertNotIn('\ufeff', excerpt)
+        self.assertIn('=== RUN   TestPostgresClientDomainsAndBrandReassignIntegration', excerpt)
+        self.assertIn('tenant_safety_test.go:1475: client_domains rows = [acme.dev], want [acme.dev vinci.fr]', excerpt)
+        self.assertIn('--- FAIL: TestPostgresClientDomainsAndBrandReassignIntegration (0.35s)', excerpt)
+        self.assertIn('FAIL\tformable/backend/internal/store\t9.507s', excerpt)
+        self.assertIn('##[error]Process completed with exit code 1.', excerpt)
+        self.assertNotIn('TestStoreHealth', excerpt)
+        self.assertLessEqual(len(excerpt), 4000)
+
 
 if __name__ == '__main__':
     unittest.main()
