@@ -25,7 +25,7 @@ from .checks import run_checks, validate_checks
 from .design import gate as design_gate
 from .design.policy import settings as design_settings
 from .pr_verification import verify_pull_requests
-from .process import git
+from .process import git, reap_stale_job_processes
 from .project_memory import catalog, freeze_regressions, inspect_base
 from .proofs import MAX_PROOF_COMMAND_CHARS, ProofFailure, retry_owners, run_proofs, validate_proofs
 from .repair import RepairNeeded, apply_file_expansions, request_repair, route_revision
@@ -394,6 +394,7 @@ class Factory:
                 self.store.record(job, 'timeout_resumed', str(attempt))
                 resume = False
             self.store.record(job, 'running', str(attempt), state='running', attempt=attempt)
+            reap_stale_job_processes(root)
             attempt_dir = root / f'attempt-{attempt}-{time.time_ns()}'
             try:
                 attempt_dir.mkdir()

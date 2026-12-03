@@ -2,8 +2,10 @@ from bisect import bisect_left
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
+import sys
 import time
 
 from .storage import FactoryError
@@ -21,7 +23,7 @@ _FAILURE_MARKER = re.compile(
     r'|\bAssertionError\b'
     r'|Test Case .* failed'
     r'|error\[E'
-    r'|^\s*[×✕✖] '
+    r'|^\s*[×✕✖✘] '
     r'|^\s*not ok\b'
     r'|^\s*##\[error\]'
     r')'
@@ -396,11 +398,447 @@ def _failure_excerpt(logfile, tail_limit=1200, max_excerpt=2400, max_scan=524288
     )
 
 
-def _kill_process_group(pid):
+_TERMINATE_GRACE_SECONDS = 1.0
+_TERMINATE_POLL_INTERVAL = 0.05
+_PROCESS_INSPECT_TIMEOUT = 5
+_CMD_PREFIX_BOUNDARIES = set('"\':;,([{=/')
+_CMD_SUFFIX_BOUNDARIES = set('"\':;,)]}/')
+
+
+def _snapshot_process_table():
     try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+        proc = subprocess.run(
+            ['ps', '-axww', '-o', 'pid=,ppid=,pgid=,command='],
+            capture_output=True,
+            text=True,
+            errors='replace',
+            timeout=_PROCESS_INSPECT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    rows = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        command = parts[3] if len(parts) > 3 else ''
+        rows.append((pid, ppid, pgid, command))
+    return rows
+
+
+def _protected_pids_and_pgids(rows):
+    parent_by_pid = {}
+    pgid_by_pid = {}
+    for pid, ppid, pgid, _ in rows:
+        parent_by_pid[pid] = ppid
+        pgid_by_pid[pid] = pgid
+    protected_pids = {0, 1}
+    protected_pgids = {0, 1}
+    self_pid = os.getpid()
+    protected_pids.add(self_pid)
+    try:
+        protected_pgids.add(os.getpgrp())
+    except OSError:
         pass
+    if self_pid not in parent_by_pid:
+        try:
+            parent_pid = os.getppid()
+            if parent_pid > 0:
+                protected_pids.add(parent_pid)
+        except OSError:
+            pass
+    stack = list(protected_pids)
+    while stack:
+        current = stack.pop()
+        pgid = pgid_by_pid.get(current)
+        if pgid is not None and pgid > 0:
+            protected_pgids.add(pgid)
+        ppid = parent_by_pid.get(current)
+        if ppid is not None and ppid > 1 and ppid not in protected_pids:
+            protected_pids.add(ppid)
+            stack.append(ppid)
+    return protected_pids, protected_pgids
+
+
+def _expand_process_tree(seed_pids, rows, *, seed_pgids=(), protected_pids=None, protected_pgids=None):
+    if protected_pids is None or protected_pgids is None:
+        base_pids, base_pgids = _protected_pids_and_pgids(rows)
+        protected_pids = base_pids if protected_pids is None else (base_pids | set(protected_pids))
+        protected_pgids = base_pgids if protected_pgids is None else (base_pgids | set(protected_pgids))
+
+    children_by_ppid = {}
+    pids_by_pgid = {}
+    pgid_by_pid = {}
+    for pid, ppid, pgid, _ in rows:
+        if pid <= 1:
+            continue
+        children_by_ppid.setdefault(ppid, []).append(pid)
+        pgid_by_pid[pid] = pgid
+        if pgid > 1:
+            pids_by_pgid.setdefault(pgid, []).append(pid)
+
+    collected_pids = set()
+    safe_pgids = set()
+    queue = []
+
+    def enqueue(pid):
+        if pid > 1 and pid not in protected_pids and pid not in collected_pids:
+            collected_pids.add(pid)
+            queue.append(pid)
+
+    for pid in seed_pids:
+        enqueue(pid)
+    for pgid in seed_pgids:
+        if pgid > 1 and pgid not in protected_pgids:
+            for member in pids_by_pgid.get(pgid, ()):
+                enqueue(member)
+
+    while queue:
+        current = queue.pop()
+        pgid = pgid_by_pid.get(current)
+        if pgid is not None and pgid > 1 and pgid not in protected_pgids and pgid not in safe_pgids:
+            safe_pgids.add(pgid)
+            for member in pids_by_pgid.get(pgid, ()):
+                enqueue(member)
+        for child in children_by_ppid.get(current, ()):
+            enqueue(child)
+
+    return collected_pids, safe_pgids
+
+
+def _collect_descendants(root_pid, rows):
+    if root_pid <= 1:
+        return set(), set()
+    protected_pids, protected_pgids = _protected_pids_and_pgids(rows)
+    if root_pid in protected_pids:
+        return set(), set()
+    collected_pids, _ = _expand_process_tree(
+        (root_pid,),
+        rows,
+        seed_pgids=(root_pid,),
+        protected_pids=protected_pids,
+        protected_pgids=protected_pgids,
+    )
+    collected_pids.discard(root_pid)
+    pgid_by_pid = {pid: pgid for pid, _, pgid, _ in rows}
+    safe_pgids = {
+        pgid_by_pid[pid]
+        for pid in collected_pids
+        if pgid_by_pid.get(pid, 0) > 1 and pgid_by_pid[pid] not in protected_pgids
+    }
+    return collected_pids, safe_pgids
+
+
+def _signal_process_group(pgid, sig):
+    if pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _signal_pid(pid, sig):
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _pid_alive(pid):
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _signal_tree(target_pids, safe_pgids, pgid_by_pid, sig, *, kill_all_pids=False):
+    signaled_pgids = set()
+    signaled_pids = set()
+    for pgid in sorted(safe_pgids):
+        if _signal_process_group(pgid, sig):
+            signaled_pgids.add(pgid)
+    for pid in sorted(target_pids):
+        pgid = pgid_by_pid.get(pid)
+        in_signaled_pgid = pgid in signaled_pgids
+        if in_signaled_pgid and not kill_all_pids:
+            signaled_pids.add(pid)
+            continue
+        if _signal_pid(pid, sig) or in_signaled_pgid:
+            signaled_pids.add(pid)
+    return signaled_pids
+
+
+def _wait_for_exit(pids, grace, *, process=None):
+    if grace <= 0:
+        return
+    deadline = time.monotonic() + grace
+    while True:
+        root_alive = process is not None and process.poll() is None
+        if not root_alive and not any(_pid_alive(pid) for pid in pids):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(_TERMINATE_POLL_INTERVAL, remaining))
+
+
+def _kill_process_group(pid, sig=signal.SIGKILL):
+    _signal_process_group(pid, sig)
+
+
+def _terminate_process_tree(process, tracked, *, grace=None):
+    if grace is None:
+        grace = _TERMINATE_GRACE_SECONDS
+    rows = _snapshot_process_table()
+    snap_prot_pids, snap_prot_pgids = _protected_pids_and_pgids(rows)
+    tracked['protected_pids'] |= snap_prot_pids
+    tracked['protected_pgids'] |= snap_prot_pgids
+    tracked['pgid_by_pid'].update({pid: pgid for pid, _, pgid, _ in rows})
+    desc_pids, safe_pgids = _collect_descendants(process.pid, rows)
+    tracked['pids'] |= desc_pids
+    tracked['pgids'] |= safe_pgids
+    if process.pid > 1 and process.pid not in tracked['protected_pgids']:
+        tracked['pgids'].add(process.pid)
+        tracked['pgid_by_pid'].setdefault(process.pid, process.pid)
+
+    term_pids = tracked['pids'] - tracked['protected_pids']
+    term_pgids = tracked['pgids'] - tracked['protected_pgids']
+    _signal_tree(term_pids, term_pgids, tracked['pgid_by_pid'], signal.SIGTERM)
+    if process.pid > 1 and process.pid not in tracked['protected_pids'] and process.pid in tracked['protected_pgids']:
+        _signal_pid(process.pid, signal.SIGTERM)
+
+    _wait_for_exit(term_pids, grace, process=process)
+
+    rows_after = _snapshot_process_table()
+    if rows_after:
+        after_prot_pids, after_prot_pgids = _protected_pids_and_pgids(rows_after)
+        tracked['protected_pids'] |= after_prot_pids
+        tracked['protected_pgids'] |= after_prot_pgids
+        tracked['pgid_by_pid'].update({pid: pgid for pid, _, pgid, _ in rows_after})
+        after_pids, after_pgids = _expand_process_tree(
+            {process.pid} | tracked['pids'],
+            rows_after,
+            seed_pgids={process.pid} | tracked['pgids'],
+            protected_pids=tracked['protected_pids'],
+            protected_pgids=tracked['protected_pgids'],
+        )
+        after_pids.discard(process.pid)
+        tracked['pids'] |= after_pids
+        tracked['pgids'] |= after_pgids
+
+    kill_pgids = tracked['pgids'] - tracked['protected_pgids']
+    remaining_pids = {pid for pid in (tracked['pids'] - tracked['protected_pids']) if _pid_alive(pid)}
+    _signal_tree(remaining_pids, kill_pgids, tracked['pgid_by_pid'], signal.SIGKILL, kill_all_pids=True)
+    if process.pid > 1 and process.pid not in tracked['protected_pids'] and process.pid in tracked['protected_pgids']:
+        _signal_pid(process.pid, signal.SIGKILL)
+    tracked['sigkill_sent'] = True
+
+
+def _normalized_roots(paths):
+    seen = set()
+    roots = []
+    for raw in paths:
+        if not raw:
+            continue
+        text = str(raw)
+        candidates = [text.rstrip(os.sep), os.path.normpath(text).rstrip(os.sep)]
+        try:
+            candidates.append(str(Path(text).resolve()).rstrip(os.sep))
+        except OSError:
+            pass
+        for item in candidates:
+            if item and item not in seen:
+                seen.add(item)
+                roots.append(item)
+    return tuple(sorted(roots, key=len, reverse=True))
+
+
+def _is_cmd_prefix_boundary(command, index):
+    if index <= 0:
+        return True
+    prev = command[index - 1]
+    return prev.isspace() or prev in _CMD_PREFIX_BOUNDARIES or prev == os.sep
+
+
+def _is_cmd_suffix_boundary(command, end):
+    if end >= len(command):
+        return True
+    nxt = command[end]
+    return nxt.isspace() or nxt in _CMD_SUFFIX_BOUNDARIES or nxt == os.sep
+
+
+def _command_match_state(command, prefixes, excluded):
+    if not command:
+        return False, False
+    has_stale = False
+    has_excluded = False
+    covered_spans = []
+    for prefix in prefixes:
+        start = 0
+        while True:
+            idx = command.find(prefix, start)
+            if idx < 0:
+                break
+            end = idx + len(prefix)
+            start = idx + 1
+            if not _is_cmd_prefix_boundary(command, idx):
+                continue
+            if any(span_start <= idx and end <= span_end for span_start, span_end in covered_spans):
+                continue
+            covered_spans.append((idx, end))
+            if any(
+                command.startswith(ex, idx) and _is_cmd_suffix_boundary(command, idx + len(ex))
+                for ex in excluded
+            ):
+                has_excluded = True
+            else:
+                has_stale = True
+    return has_stale, has_excluded
+
+
+def _path_match_state(path_text, prefixes, excluded):
+    if not path_text:
+        return False, False
+    cleaned = path_text.removesuffix(' (deleted)')
+    norm = os.path.normpath(cleaned).rstrip(os.sep)
+    if not any(norm.startswith(prefix) for prefix in prefixes):
+        return False, False
+    if any(norm == ex or norm.startswith(ex + os.sep) for ex in excluded):
+        return False, True
+    return True, False
+
+
+def _snapshot_process_cwds():
+    cwds = {}
+    if sys.platform.startswith('linux'):
+        try:
+            with os.scandir('/proc') as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    pid = int(entry.name)
+                    if pid <= 1:
+                        continue
+                    try:
+                        cwds[pid] = os.readlink(os.path.join(entry.path, 'cwd'))
+                    except OSError:
+                        continue
+        except OSError:
+            return {}
+        return cwds
+    if sys.platform == 'darwin':
+        lsof_bin = shutil.which('lsof')
+        if not lsof_bin:
+            return {}
+        try:
+            proc = subprocess.run(
+                [lsof_bin, '-a', '-u', str(os.getuid()), '-d', 'cwd', '-F', 'pn'],
+                capture_output=True,
+                text=True,
+                errors='replace',
+                timeout=_PROCESS_INSPECT_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if proc.returncode not in (0, 1) or not proc.stdout:
+            return {}
+        current_pid = None
+        for line in proc.stdout.splitlines():
+            if line.startswith('p'):
+                try:
+                    pid = int(line[1:])
+                except ValueError:
+                    current_pid = None
+                else:
+                    current_pid = pid if pid > 1 else None
+            elif line.startswith('n') and current_pid is not None:
+                cwds[current_pid] = line[1:]
+        return cwds
+    return {}
+
+
+def reap_stale_job_processes(run_root, *, exclude_dirs=(), grace=_TERMINATE_GRACE_SECONDS):
+    try:
+        roots = _normalized_roots((run_root,))
+        if not roots:
+            return set()
+        prefixes = tuple(f'{root}{os.sep}attempt-' for root in roots)
+        excluded = _normalized_roots(exclude_dirs)
+        rows = _snapshot_process_table()
+        cwds = _snapshot_process_cwds()
+
+        stale_flags = {}
+        for pid, _, _, command in rows:
+            if pid <= 1:
+                continue
+            has_stale, has_excluded = _command_match_state(command, prefixes, excluded)
+            if has_stale or has_excluded:
+                prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
+                stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
+
+        for pid, cwd_path in cwds.items():
+            if pid <= 1:
+                continue
+            has_stale, has_excluded = _path_match_state(cwd_path, prefixes, excluded)
+            if has_stale or has_excluded:
+                prev_stale, prev_excluded = stale_flags.get(pid, (False, False))
+                stale_flags[pid] = (prev_stale or has_stale, prev_excluded or has_excluded)
+
+        stale_seeds = {pid for pid, (has_stale, _) in stale_flags.items() if has_stale}
+        if not stale_seeds:
+            return set()
+        excluded_pids = {
+            pid for pid, (has_stale, has_excluded) in stale_flags.items() if has_excluded and not has_stale
+        }
+
+        pgid_by_pid = {pid: pgid for pid, _, pgid, _ in rows}
+        protected_pids, protected_pgids = _protected_pids_and_pgids(rows)
+        protected_pids |= excluded_pids
+        for pid in excluded_pids:
+            pgid = pgid_by_pid.get(pid)
+            if pgid is not None and pgid > 0:
+                protected_pgids.add(pgid)
+
+        target_pids, safe_pgids = _expand_process_tree(
+            stale_seeds,
+            rows,
+            protected_pids=protected_pids,
+            protected_pgids=protected_pgids,
+        )
+        if not target_pids and not safe_pgids:
+            return set()
+
+        reaped = _signal_tree(target_pids, safe_pgids, pgid_by_pid, signal.SIGTERM)
+        _wait_for_exit(target_pids, grace)
+        survivors = {pid for pid in target_pids if _pid_alive(pid)}
+        if survivors:
+            survivor_pgids = {
+                pgid_by_pid[pid] for pid in survivors if pgid_by_pid.get(pid) in safe_pgids
+            }
+            reaped |= _signal_tree(survivors, survivor_pgids, pgid_by_pid, signal.SIGKILL, kill_all_pids=True)
+        return reaped
+    except Exception:
+        return set()
 
 
 def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, on_spawn=None):
@@ -411,21 +849,39 @@ def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, 
         process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True,
                                    pass_fds=(lock_fd,), env=env)
+        tracked = {
+            'pids': set(),
+            'pgids': set(),
+            'protected_pids': {0, 1, os.getpid()},
+            'protected_pgids': {0, 1},
+            'pgid_by_pid': {},
+            'sigkill_sent': False,
+        }
         try:
             if on_spawn:
                 on_spawn(process.pid)
             process.communicate(prompt.encode() if prompt else None, timeout=timeout)
         except BaseException as exc:
-            _kill_process_group(process.pid)
+            _terminate_process_tree(process, tracked)
             process.wait()
             if isinstance(exc, subprocess.TimeoutExpired):
                 log.flush()
-                tail = _log_tail(logfile, limit=600)
-                detail = f'temps maximal atteint ({logfile.name}): {tail}' if tail else f'temps maximal atteint ({logfile.name})'
+                excerpt = _failure_excerpt(logfile, tail_limit=600, max_excerpt=1200)
+                detail = f'temps maximal atteint ({logfile.name}): {excerpt}' if excerpt else f'temps maximal atteint ({logfile.name})'
                 raise FactoryError(detail) from exc
             raise
         finally:
-            _kill_process_group(process.pid)
+            if process.pid not in tracked['protected_pgids']:
+                _kill_process_group(process.pid)
+            if tracked['pids'] or tracked['pgids']:
+                kill_pids = tracked['pids'] - tracked['protected_pids']
+                kill_pgids = (tracked['pgids'] - tracked['protected_pgids']) - {process.pid}
+                if not tracked['sigkill_sent']:
+                    _signal_tree(kill_pids, kill_pgids, tracked['pgid_by_pid'], signal.SIGKILL, kill_all_pids=True)
+                else:
+                    survivors = {pid for pid in kill_pids if _pid_alive(pid)}
+                    if survivors:
+                        _signal_tree(survivors, kill_pgids, tracked['pgid_by_pid'], signal.SIGKILL, kill_all_pids=True)
     if process.returncode:
         excerpt = _failure_excerpt(logfile, tail_limit=1200)
         raise FactoryError(f'{command[0]} a quitté avec le code {process.returncode}: {excerpt}')

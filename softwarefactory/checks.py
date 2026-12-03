@@ -99,6 +99,12 @@ def _seatbelt_profile(checkout, env=None):
         '(allow system-socket (socket-domain AF_UNIX))',
         '(allow network-bind (local ip "*:*"))',
         '(allow network-inbound (local ip "localhost:*"))',
+        # Order matters in SBPL (last-match-wins) and avoids a libsandbox subsumption bug:
+        # allow local loopback for addressless sendfile(2) (mac_socket_check_send(..., NULL)),
+        # then deny any explicit remote IP so unbound sockets (0.0.0.0:0) cannot connect out,
+        # then re-allow explicit loopback remotes.
+        '(allow network-outbound (local ip "localhost:*"))',
+        '(deny network-outbound (remote ip))',
         '(allow network-outbound (remote ip "localhost:*"))',
         '(allow network-bind (local unix-socket))',
         '(allow network-inbound (local unix-socket))',

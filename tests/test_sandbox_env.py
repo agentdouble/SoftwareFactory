@@ -1,9 +1,11 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +20,17 @@ from softwarefactory.checks import (
     run_checks,
     sandbox_check,
 )
-from softwarefactory.process import _failure_excerpt, _log_tail, execute, failure_excerpt_text, git
+from softwarefactory.process import (
+    _collect_descendants,
+    _failure_excerpt,
+    _log_tail,
+    _protected_pids_and_pgids,
+    _snapshot_process_table,
+    execute,
+    failure_excerpt_text,
+    git,
+    reap_stale_job_processes,
+)
 from softwarefactory.storage import FactoryError
 from softwarefactory.sandbox_env import (
     base_env,
@@ -671,6 +683,8 @@ class SandboxEnvTest(unittest.TestCase):
             '(allow system-socket (socket-domain AF_UNIX))',
             '(allow network-bind (local ip "*:*"))',
             '(allow network-inbound (local ip "localhost:*"))',
+            '(allow network-outbound (local ip "localhost:*"))',
+            '(deny network-outbound (remote ip))',
             '(allow network-outbound (remote ip "localhost:*"))',
             '(allow network-bind (local unix-socket))',
             '(allow network-inbound (local unix-socket))',
@@ -678,6 +692,14 @@ class SandboxEnvTest(unittest.TestCase):
         ):
             self.assertIn(rule, profile)
             self.assertGreater(profile.index(rule), deny_net_idx)
+        self.assertLess(
+            profile.index('(allow network-outbound (local ip "localhost:*"))'),
+            profile.index('(deny network-outbound (remote ip))'),
+        )
+        self.assertLess(
+            profile.index('(deny network-outbound (remote ip))'),
+            profile.index('(allow network-outbound (remote ip "localhost:*"))'),
+        )
 
     def test_seatbelt_profile_allows_pty_allocation_on_macos(self):
         sandbox_exec = _sandbox_exec_path()
@@ -2020,6 +2042,540 @@ class SandboxEnvTest(unittest.TestCase):
             os.environ.pop('TEST_DATABASE_URL', None)
             with prepared_sandbox(checkout, repo=self.repo) as sandbox_env:
                 self.assertNotIn('TEST_DATABASE_URL', sandbox_env)
+
+    def test_execute_terminate_tree_signals_detached_descendants_and_protects_ancestors(self):
+        # Verify _snapshot_process_table passes -axww and degrades cleanly on EPERM.
+        ps_calls = []
+
+        def fake_ps_ok(cmd, **kwargs):
+            ps_calls.append(list(cmd))
+            long_cmd = '/runs/job/attempt-3/' + ('x' * 140) + '/exe/server --port 8096'
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f'  1234   1200   1234 {long_cmd}\n  bad line\n  1235 1234 1235\n',
+                stderr='',
+            )
+
+        with patch('softwarefactory.process.subprocess.run', side_effect=fake_ps_ok):
+            parsed = _snapshot_process_table()
+        self.assertEqual(['ps', '-axww', '-o', 'pid=,ppid=,pgid=,command='], ps_calls[0])
+        self.assertEqual(2, len(parsed))
+        self.assertGreater(len(parsed[0][3]), 140)
+        self.assertEqual((1235, 1234, 1235, ''), parsed[1])
+
+        with patch('softwarefactory.process.subprocess.run', side_effect=PermissionError('EPERM')):
+            self.assertEqual([], _snapshot_process_table())
+
+        # Deterministic tree: self=500 -> parent=400 -> grandparent=300 (protected), sibling=501, unrelated=900.
+        # Root=1000 spawns child=1001, reparented pgid member=1002, detached grandchild=2000 -> 2001,
+        # and a child 1005 that shares ancestor pgid=300 (must only be signaled by pid, never killpg 300).
+        initial_rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (300, 1, 300, 'zsh'),
+            (400, 300, 300, 'python3 -m unittest'),
+            (500, 400, 500, 'sf worker'),
+            (501, 400, 500, 'sf sibling'),
+            (900, 1, 900, 'postgres'),
+            (1000, 500, 1000, 'sandbox-exec npm test'),
+            (1001, 1000, 1000, 'node playwright'),
+            (1002, 1, 1000, 'reparented-same-pgid'),
+            (1005, 1001, 300, 'child-in-protected-pgid'),
+            (2000, 1001, 2000, 'sh -c go run ./cmd/server'),
+            (2001, 2000, 2000, 'server'),
+        ]
+        # During SIGTERM grace, 1001 exits, 2000 gets reparented to PID 1 and spawns detached helper 2002.
+        after_rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (300, 1, 300, 'zsh'),
+            (400, 300, 300, 'python3 -m unittest'),
+            (500, 400, 500, 'sf worker'),
+            (501, 400, 500, 'sf sibling'),
+            (900, 1, 900, 'postgres'),
+            (1002, 1, 1000, 'reparented-same-pgid'),
+            (1005, 1, 300, 'child-in-protected-pgid'),
+            (2000, 1, 2000, 'sh -c go run ./cmd/server'),
+            (2001, 2000, 2000, 'server'),
+            (2002, 2000, 2002, 'teardown-helper'),
+        ]
+
+        with patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500):
+            prot_pids, prot_pgids = _protected_pids_and_pgids(initial_rows)
+            self.assertEqual({0, 1, 300, 400, 500}, prot_pids)
+            self.assertEqual({0, 1, 300, 500}, prot_pgids)
+            desc_pids, safe_pgids = _collect_descendants(1000, initial_rows)
+            self.assertEqual({1001, 1002, 1005, 2000, 2001}, desc_pids)
+            self.assertEqual({1000, 2000}, safe_pgids)
+
+            # Cycle safety in ancestor walk.
+            cycle_rows = [(500, 400, 500, 'a'), (400, 500, 400, 'b')]
+            c_pids, c_pgids = _protected_pids_and_pgids(cycle_rows)
+            self.assertEqual({0, 1, 400, 500}, c_pids)
+            self.assertEqual({0, 1, 400, 500}, c_pgids)
+
+        events = []
+        alive = {1000, 1001, 1002, 1005, 2000, 2001, 2002}
+
+        def fake_killpg(pgid, sig):
+            events.append(('killpg', pgid, sig))
+            if pgid == 1000 and sig == signal.SIGTERM:
+                alive.discard(1000)
+                alive.discard(1001)
+            elif sig == signal.SIGKILL:
+                for pid, group in ((1000, 1000), (1002, 1000), (2000, 2000), (2001, 2000), (2002, 2002)):
+                    if group == pgid:
+                        alive.discard(pid)
+
+        def fake_kill(pid, sig):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            events.append(('kill', pid, sig))
+            if sig == signal.SIGKILL:
+                alive.discard(pid)
+
+        class FakeProcess:
+            pid = 1000
+            returncode = -signal.SIGKILL
+
+            def communicate(self, input=None, timeout=None):
+                raise subprocess.TimeoutExpired(['fake'], timeout or 1)
+
+            def poll(self):
+                return None if 1000 in alive else -signal.SIGTERM
+
+            def wait(self, timeout=None):
+                alive.discard(1000)
+                return self.returncode
+
+        log = self.root / 'mock-timeout.log'
+        with (self.root / 'lock').open('a') as lock, \
+                patch('softwarefactory.process.subprocess.Popen', return_value=FakeProcess()), \
+                patch('softwarefactory.process._snapshot_process_table', side_effect=[initial_rows, after_rows]), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500), \
+                patch('softwarefactory.process.os.killpg', side_effect=fake_killpg), \
+                patch('softwarefactory.process.os.kill', side_effect=fake_kill), \
+                patch('softwarefactory.process._TERMINATE_GRACE_SECONDS', 0.01), \
+                patch('softwarefactory.process._TERMINATE_POLL_INTERVAL', 0.0):
+            with self.assertRaises(FactoryError) as ctx:
+                execute(['fake'], self.repo, log, time.monotonic() + 5, lock.fileno())
+
+        self.assertIn('temps maximal atteint (mock-timeout.log)', str(ctx.exception))
+        # Protected and unrelated PIDs/PGIDs must never receive any signal.
+        forbidden = {0, 1, 300, 400, 500, 501, 900}
+        for kind, target, _ in events:
+            self.assertNotIn(target, forbidden, f'unexpected {kind} on protected/unrelated target {target}: {events}')
+
+        # SIGTERM precedes SIGKILL for detached and root PGIDs, and child 1005 is signaled by PID only.
+        term_pg1000 = events.index(('killpg', 1000, signal.SIGTERM))
+        term_pg2000 = events.index(('killpg', 2000, signal.SIGTERM))
+        term_1005 = events.index(('kill', 1005, signal.SIGTERM))
+        kill_pg1000 = events.index(('killpg', 1000, signal.SIGKILL))
+        kill_pg2000 = events.index(('killpg', 2000, signal.SIGKILL))
+        kill_pg2002 = events.index(('killpg', 2002, signal.SIGKILL))
+        kill_1005 = events.index(('kill', 1005, signal.SIGKILL))
+        self.assertLess(term_pg1000, kill_pg1000)
+        self.assertLess(term_pg2000, kill_pg2000)
+        self.assertLess(term_1005, kill_1005)
+        self.assertLess(term_pg2000, kill_pg2002)
+        self.assertIn(('kill', 2000, signal.SIGKILL), events)
+        self.assertIn(('kill', 2001, signal.SIGKILL), events)
+        self.assertIn(('kill', 2002, signal.SIGKILL), events)
+        self.assertNotIn(('kill', 1001, signal.SIGKILL), events)
+
+    def test_execute_cleans_up_detached_descendant_on_timeout(self):
+        if not _snapshot_process_table():
+            self.skipTest('ps indisponible dans cet environnement sandboxé')
+
+        pid_file = self.root / 'detached-grandchild.pid'
+        log = self.root / 'detached-timeout.log'
+        script = (
+            'import pathlib, signal, subprocess, sys, time\n'
+            'child_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"\n'
+            'child = subprocess.Popen([sys.executable, "-c", child_code], start_new_session=True)\n'
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n'
+            'print("DETACHED_READY", flush=True)\n'
+            'time.sleep(60)\n'
+        )
+
+        def cleanup_grandchild():
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
+
+        self.addCleanup(cleanup_grandchild)
+        with (self.root / 'lock').open('a') as lock:
+            with self.assertRaises(FactoryError) as ctx:
+                execute([sys.executable, '-c', script], self.repo, log, time.monotonic() + 0.8, lock.fileno())
+        self.assertIn('temps maximal atteint (detached-timeout.log)', str(ctx.exception))
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+    def test_reap_stale_job_processes_matches_long_command_and_cwd_without_touching_protected(self):
+        run_root = self.root / 'runs' / 'd2b58b17034e4187aae7ff1c20252310'
+        excluded_dir = run_root / 'attempt-5-1'
+        long_server_cmd = (
+            f'{run_root}/attempt-3-1796332879369346000/verify/'
+            '.sfactory-sandbox-9a8b7c6d/go-tmp/go-build12345678901234567890/b001/exe/server '
+            '--addr 127.0.0.1:8096'
+        )
+        self.assertGreater(len(long_server_cmd), 120)
+
+        rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (300, 1, 300, f'tail -f {run_root}/attempt-3-1796332879369346000/check-4.log'),
+            (400, 300, 300, 'python3 -m softwarefactory'),
+            (500, 400, 500, f'sf run {run_root}/attempt-3-1796332879369346000'),
+            (501, 400, 500, 'sf sibling in own pgid'),
+            # Detached Playwright webServer chain: only exe/server carries long GOTMPDIR argv[0].
+            (2000, 1, 2000, 'sh -c go run ./cmd/server'),
+            (2001, 2000, 2000, 'go run ./cmd/server'),
+            (2002, 2001, 2000, long_server_cmd),
+            # Relative command caught purely via lsof cwd.
+            (3000, 1, 3000, 'node server.js'),
+            (3001, 3000, 3001, 'chromium --headless'),
+            # Excluded active attempt (must NOT be killed).
+            (4000, 1, 4000, f'{excluded_dir}/verify/bin/server'),
+            (4001, 1, 4001, 'node active.js'),
+            # Prefix collision: attempt-5-10 must NOT be excluded by attempt-5-1.
+            (5000, 1, 5000, f'{run_root}/attempt-5-10/verify/bin/server'),
+            # Different root sharing a suffix must NOT be matched.
+            (6000, 1, 6000, f'/backup{run_root}/attempt-3-999/verify/bin/server'),
+        ]
+        lsof_output = (
+            f'p3000\nfcwd\nn{run_root}/attempt-2-111/verify\n'
+            f'p4001\nfcwd\nn{excluded_dir}/verify\n'
+            f'p500\nfcwd\nn{run_root}/attempt-3-1796332879369346000/verify\n'
+            'p6000\nfcwd\nn/tmp\n'
+        )
+        lsof_calls = []
+
+        def fake_lsof(cmd, **kwargs):
+            lsof_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=lsof_output, stderr='')
+
+        # 2000/2001 exit on SIGTERM; 2002, 3000, 3001, 5000 ignore SIGTERM and require SIGKILL.
+        alive = {2000, 2001, 2002, 3000, 3001, 5000}
+        signals_sent = []
+
+        def fake_killpg(pgid, sig):
+            signals_sent.append(('killpg', pgid, sig))
+            if pgid == 2000 and sig == signal.SIGTERM:
+                alive.discard(2000)
+                alive.discard(2001)
+            elif sig == signal.SIGKILL:
+                for pid, group in ((2002, 2000), (3000, 3000), (3001, 3001), (5000, 5000)):
+                    if group == pgid:
+                        alive.discard(pid)
+
+        def fake_kill(pid, sig):
+            if sig == 0:
+                if pid not in alive:
+                    raise ProcessLookupError(pid)
+                return
+            signals_sent.append(('kill', pid, sig))
+            if sig == signal.SIGKILL:
+                alive.discard(pid)
+
+        with patch('softwarefactory.process._snapshot_process_table', return_value=rows), \
+                patch('softwarefactory.process.sys.platform', 'darwin'), \
+                patch('softwarefactory.process.shutil.which', return_value='/usr/sbin/lsof'), \
+                patch('softwarefactory.process.subprocess.run', side_effect=fake_lsof), \
+                patch('softwarefactory.process.os.getuid', return_value=501), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500), \
+                patch('softwarefactory.process.os.killpg', side_effect=fake_killpg), \
+                patch('softwarefactory.process.os.kill', side_effect=fake_kill), \
+                patch('softwarefactory.process._TERMINATE_POLL_INTERVAL', 0.0):
+            reaped = reap_stale_job_processes(run_root, exclude_dirs=(excluded_dir,), grace=0.01)
+
+        self.assertEqual(['/usr/sbin/lsof', '-a', '-u', '501', '-d', 'cwd', '-F', 'pn'], lsof_calls[0])
+        self.assertEqual({2000, 2001, 2002, 3000, 3001, 5000}, reaped)
+        for kind, target, _ in signals_sent:
+            self.assertNotIn(target, {0, 1, 300, 400, 500, 501, 4000, 4001, 6000},
+                             f'unexpected {kind} on protected/excluded target {target}: {signals_sent}')
+        for pgid in (2000, 3000, 3001, 5000):
+            self.assertLess(
+                signals_sent.index(('killpg', pgid, signal.SIGTERM)),
+                signals_sent.index(('killpg', pgid, signal.SIGKILL)),
+            )
+        self.assertNotIn(('kill', 2000, signal.SIGKILL), signals_sent)
+        self.assertNotIn(('kill', 2001, signal.SIGKILL), signals_sent)
+        self.assertIn(('kill', 2002, signal.SIGKILL), signals_sent)
+
+        # Best-effort: never raises when process inspection fails.
+        with patch('softwarefactory.process.subprocess.run', side_effect=PermissionError('denied')):
+            self.assertEqual(set(), reap_stale_job_processes(run_root))
+
+        # Verify engine._run_claimed reaps stale processes for the claimed job root before attempt_dir.mkdir().
+        (self.repo / 'app.txt').write_text('ok\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'base')
+
+        class StopTeam:
+            def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
+                return dict(question='Besoin de précision', criteria=[], tasks=[], proofs=[], recreated_journeys=[], checks=[])
+
+        reap_calls = []
+        factory = Factory(self.root / 'engine-state', StopTeam())
+        factory.register('demo', self.repo, attempts=1)
+        job_id = factory.submit('demo', 'Test reap hook', 'reap-1')
+        expected_root = factory.store.directory(job_id)
+
+        def record_reap(root_arg, **kwargs):
+            reap_calls.append((Path(root_arg), list(Path(root_arg).glob('attempt-*'))))
+            return set()
+
+        with patch('softwarefactory.engine.reap_stale_job_processes', side_effect=record_reap):
+            factory.run(job_id)
+        self.assertEqual([(expected_root, [])], reap_calls)
+
+        # Live detached orphan cleanup when ps is available outside nested sandboxes.
+        if _snapshot_process_table():
+            live_root = self.root / 'live-runs' / 'job-orphan'
+            stale_dir = live_root / 'attempt-3-123' / 'verify'
+            active_dir = live_root / 'attempt-5-456' / 'verify'
+            stale_dir.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+            stale_proc = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(60)', str(stale_dir / 'exe' / 'server')],
+                cwd=stale_dir,
+                start_new_session=True,
+            )
+            active_proc = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(60)', str(active_dir / 'exe' / 'server')],
+                cwd=active_dir,
+                start_new_session=True,
+            )
+
+            def cleanup_live(proc):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    pass
+
+            self.addCleanup(cleanup_live, stale_proc)
+            self.addCleanup(cleanup_live, active_proc)
+            live_reaped = reap_stale_job_processes(live_root, exclude_dirs=(live_root / 'attempt-5-456',), grace=0.2)
+            self.assertIn(stale_proc.pid, live_reaped)
+            self.assertNotIn(active_proc.pid, live_reaped)
+            stale_proc.wait(timeout=2)
+            self.assertIsNone(active_proc.poll())
+
+    def test_seatbelt_profile_allows_loopback_sendfile_and_blocks_external_on_macos(self):
+        sandbox_exec = _sandbox_exec_path()
+        if sys.platform != 'darwin' or not sandbox_exec:
+            self.skipTest('macOS sandbox-exec requis')
+
+        payload_file = self.repo / 'sendfile-payload.bin'
+        payload_file.write_bytes(b'0123456789abcdef' * 256)
+        profile = _seatbelt_profile(self.repo)
+        script = (
+            'import errno, os, pathlib, select, socket, threading\n'
+            f'path = pathlib.Path({str(payload_file)!r})\n'
+            'expected = path.read_bytes()\n'
+            'assert len(expected) == 4096\n'
+            'listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+            'listener.bind(("127.0.0.1", 0))\n'
+            'listener.listen(1)\n'
+            'port = listener.getsockname()[1]\n'
+            'server_err = []\n'
+            'sent_total = [0]\n'
+            'def serve():\n'
+            '    conn, _ = listener.accept()\n'
+            '    try:\n'
+            '        conn.setblocking(True)\n'
+            '        with path.open("rb") as src:\n'
+            '            offset = 0\n'
+            '            total = len(expected)\n'
+            '            while offset < total:\n'
+            '                try:\n'
+            '                    n = os.sendfile(conn.fileno(), src.fileno(), offset, total - offset)\n'
+            '                except BlockingIOError:\n'
+            '                    select.select([], [conn], [], 5.0)\n'
+            '                    continue\n'
+            '                except OSError as exc:\n'
+            '                    server_err.append((exc.errno, exc.strerror))\n'
+            '                    break\n'
+            '                if n == 0:\n'
+            '                    break\n'
+            '                offset += n\n'
+            '            sent_total[0] = offset\n'
+            '    finally:\n'
+            '        conn.close()\n'
+            '        listener.close()\n'
+            'thread = threading.Thread(target=serve, daemon=True)\n'
+            'thread.start()\n'
+            'client = socket.create_connection(("127.0.0.1", port), timeout=5.0)\n'
+            'chunks = []\n'
+            'try:\n'
+            '    while True:\n'
+            '        chunk = client.recv(4096)\n'
+            '        if not chunk:\n'
+            '            break\n'
+            '        chunks.append(chunk)\n'
+            'finally:\n'
+            '    client.close()\n'
+            'thread.join(timeout=5.0)\n'
+            'received = b"".join(chunks)\n'
+            'if server_err or received != expected:\n'
+            '    raise AssertionError(\n'
+            '        f"os.sendfile failed: err={server_err!r} sent={sent_total[0]} received={len(received)}/{len(expected)}"\n'
+            '    )\n'
+            'tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+            'tcp_sock.settimeout(2.0)\n'
+            'try:\n'
+            '    tcp_sock.connect(("1.1.1.1", 80))\n'
+            'except PermissionError as exc:\n'
+            '    assert exc.errno == errno.EPERM, f"expected EPERM on external TCP, got {exc.errno} ({exc})"\n'
+            'else:\n'
+            '    raise AssertionError("external TCP connect unexpectedly succeeded")\n'
+            'finally:\n'
+            '    tcp_sock.close()\n'
+            'udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n'
+            'udp_sock.settimeout(2.0)\n'
+            'try:\n'
+            '    udp_sock.sendto(b"x", ("1.1.1.1", 53))\n'
+            'except PermissionError as exc:\n'
+            '    assert exc.errno == errno.EPERM, f"expected EPERM on external UDP, got {exc.errno} ({exc})"\n'
+            'else:\n'
+            '    raise AssertionError("external UDP sendto unexpectedly succeeded")\n'
+            'finally:\n'
+            '    udp_sock.close()\n'
+            'print("SENDFILE_AND_DENY_OK")\n'
+        )
+        result = subprocess.run(
+            [sandbox_exec, '-p', profile, '--', sys.executable, '-c', script],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode != 0 and 'sandbox_apply: Operation not permitted' in result.stderr:
+            self.skipTest('sandbox-exec imbriqué interdit dans cet environnement')
+        self.assertEqual(0, result.returncode, result.stderr or result.stdout)
+        self.assertIn('SENDFILE_AND_DENY_OK', result.stdout)
+
+        if shutil.which('go'):
+            go_dir = self.repo / 'sendfile-go-probe'
+            go_dir.mkdir()
+            (go_dir / 'go.mod').write_text('module example.com/sendfileprobe\n\ngo 1.21\n')
+            (go_dir / 'asset.html').write_bytes(b'0123456789abcdef' * 256)
+            (go_dir / 'main.go').write_text(
+                'package main\n\n'
+                'import (\n'
+                '\t"bytes"\n'
+                '\t"fmt"\n'
+                '\t"io"\n'
+                '\t"net"\n'
+                '\t"net/http"\n'
+                '\t"os"\n'
+                ')\n\n'
+                'func main() {\n'
+                '\texpected, err := os.ReadFile("asset.html")\n'
+                '\tif err != nil {\n'
+                '\t\tfmt.Fprintf(os.Stderr, "read fixture: %v\\n", err)\n'
+                '\t\tos.Exit(1)\n'
+                '\t}\n'
+                '\tln, err := net.Listen("tcp", "127.0.0.1:0")\n'
+                '\tif err != nil {\n'
+                '\t\tfmt.Fprintf(os.Stderr, "listen: %v\\n", err)\n'
+                '\t\tos.Exit(1)\n'
+                '\t}\n'
+                '\tdefer ln.Close()\n'
+                '\tsrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n'
+                '\t\thttp.ServeFile(w, r, "asset.html")\n'
+                '\t})}\n'
+                '\tgo srv.Serve(ln)\n'
+                '\tdefer srv.Close()\n'
+                '\tclient := &http.Client{Transport: &http.Transport{DisableCompression: true}}\n'
+                '\tresp, err := client.Get("http://" + ln.Addr().String() + "/asset.html")\n'
+                '\tif err != nil {\n'
+                '\t\tfmt.Fprintf(os.Stderr, "http get: %v\\n", err)\n'
+                '\t\tos.Exit(1)\n'
+                '\t}\n'
+                '\tbody, readErr := io.ReadAll(resp.Body)\n'
+                '\tresp.Body.Close()\n'
+                '\tif readErr != nil || resp.StatusCode != 200 || !bytes.Equal(body, expected) {\n'
+                '\t\tfmt.Fprintf(os.Stderr, "ServeFile failed: status=%d err=%v received=%d/%d\\n", '
+                'resp.StatusCode, readErr, len(body), len(expected))\n'
+                '\t\tos.Exit(1)\n'
+                '\t}\n'
+                '\tfmt.Println("GO_SERVEFILE_OK")\n'
+                '}\n'
+            )
+            with prepared_sandbox(self.repo) as env:
+                go_result = subprocess.run(
+                    [sandbox_exec, '-p', _seatbelt_profile(self.repo, env), '--', 'go', 'run', '.'],
+                    cwd=go_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            self.assertEqual(0, go_result.returncode, go_result.stderr or go_result.stdout)
+            self.assertIn('GO_SERVEFILE_OK', go_result.stdout)
+
+    def test_failure_excerpt_matches_playwright_ballot_x_and_timeout_preserves_first_failure(self):
+        later_lines = ''.join(
+            f'  \x1b[32m✓\x1b[39m  {i:2d} [desktop] › tests/storefront.spec.js:{i * 10}:3 › padding test output line {i:02d} (1.2s)\n'
+            for i in range(2, 22)
+        )
+        pw_log = (
+            'Running 22 tests using 1 worker\n'
+            '  \x1b[31m✘\x1b[39m   1 [desktop] › tests/storefront.spec.js:42:3 › loads storefront homepage (30.0s)\n'
+            '    Error: page.goto: net::ERR_CONTENT_LENGTH_MISMATCH at http://localhost:8096/\n'
+            + later_lines
+            + '  ✘  22 [mobile] › tests/storefront.spec.js:900:3 › TAIL_TEST_22_MARKER (30.0s)\n'
+        )
+        self.assertNotIn('loads storefront homepage', pw_log[-600:])
+        excerpt = failure_excerpt_text(pw_log, tail_limit=600, max_excerpt=1200)
+        self.assertIn('1 [desktop] › tests/storefront.spec.js:42:3 › loads storefront homepage (30.0s)', excerpt)
+        self.assertIn('net::ERR_CONTENT_LENGTH_MISMATCH', excerpt)
+        self.assertIn('TAIL_TEST_22_MARKER', excerpt)
+        self.assertLessEqual(len(excerpt), 1800)
+
+        log = self.root / 'pw-timeout.log'
+        script = (
+            'import sys, time\n'
+            'print("Running 19 tests using 1 worker", flush=True)\n'
+            'print("  \\u2718   1 [desktop] › tests/storefront.spec.js:42:3 › FIRST_PW_FAILURE (30.0s)", flush=True)\n'
+            'print("    Error: net::ERR_CONTENT_LENGTH_MISMATCH", flush=True)\n'
+            'for i in range(2, 20):\n'
+            '    print(f"  -  {i:2d} [desktop] › tests/storefront.spec.js:{i*10}:3 › filler output line for tail truncation", flush=True)\n'
+            'print("  \\u2718  19 [mobile] › tests/storefront.spec.js:999:3 › TAIL_PW_FAILURE (30.0s)", flush=True)\n'
+            'time.sleep(60)\n'
+        )
+        with (self.root / 'lock').open('a') as lock:
+            with self.assertRaises(FactoryError) as ctx:
+                execute([sys.executable, '-c', script], self.repo, log, time.monotonic() + 0.5, lock.fileno())
+        message = str(ctx.exception)
+        prefix = 'temps maximal atteint (pw-timeout.log): '
+        self.assertTrue(message.startswith(prefix), message)
+        body = message[len(prefix):]
+        self.assertIn('FIRST_PW_FAILURE', body)
+        self.assertIn('net::ERR_CONTENT_LENGTH_MISMATCH', body)
+        self.assertIn('TAIL_PW_FAILURE', body)
+        self.assertNotIn('FIRST_PW_FAILURE', _log_tail(log, limit=600))
+        self.assertLessEqual(len(body), 1800)
 
 
 if __name__ == '__main__':

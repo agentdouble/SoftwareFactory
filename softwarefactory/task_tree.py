@@ -51,7 +51,19 @@ def restore_worker(previous, checkout, bare):
             git(checkout, 'read-tree', '--reset', '-u', snapshot)
         else:
             changes = git(bare, 'commit-tree', snapshot, '-p', original, '-m', 'Reprise du worker')
-            merged = git(bare, 'merge-tree', '--write-tree', '--merge-base=' + original, target, changes)
-            git(checkout, 'read-tree', '--reset', '-u', merged)
+            try:
+                merged = git(bare, 'merge-tree', '--write-tree', '--merge-base=' + original, target, changes)
+            except FactoryError as exc:
+                msg = str(exc).lower()
+                if 'merge-base' not in msg or (
+                    'unknown option' not in msg and 'git merge-tree [--write-tree]' not in msg
+                ):
+                    raise
+                # Git < 2.40 (e.g. Apple Git 2.39.5) lacks merge-tree --merge-base=.
+                base_commit = git(bare, 'commit-tree', original + '^{tree}', '-m', 'Base de reprise')
+                target_commit = git(bare, 'commit-tree', target + '^{tree}', '-p', base_commit, '-m', 'Cible de reprise')
+                changes_commit = git(bare, 'commit-tree', snapshot, '-p', base_commit, '-m', 'Reprise du worker')
+                merged = git(bare, 'merge-tree', '--write-tree', target_commit, changes_commit)
+            git(checkout, 'read-tree', '--reset', '-u', merged.splitlines()[0].strip())
     except FactoryError as exc:
         raise RecoveryError(f'Reprise impossible depuis {previous} : {exc}') from exc
