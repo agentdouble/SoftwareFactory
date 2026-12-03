@@ -55,6 +55,19 @@ def merged_path(current_path=None):
     return ':'.join(ordered)
 
 
+def _existing_env_vars(target_plist):
+    if not target_plist or not Path(target_plist).is_file():
+        return {}
+    try:
+        data = plistlib.loads(Path(target_plist).read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+    env = data.get('EnvironmentVariables')
+    if not isinstance(env, dict):
+        return {}
+    return {str(k): str(v) for k, v in env.items() if k and v is not None}
+
+
 def build_plist(
     store_home,
     kanban_file,
@@ -64,6 +77,7 @@ def build_plist(
     throttle_interval=2,
     start_interval=30,
     path_env=None,
+    extra_env=None,
 ):
     executable = resolve_executable(sf_bin)
     logs = Path(log_dir) if log_dir is not None else DEFAULT_LOG_DIR
@@ -78,6 +92,16 @@ def build_plist(
         if candidate not in watch_paths:
             watch_paths.append(candidate)
 
+    env_vars = {}
+    if isinstance(extra_env, dict):
+        for key, value in extra_env.items():
+            if key and value is not None:
+                env_vars[str(key)] = str(value)
+    if os.environ.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE'):
+        env_vars['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] = str(os.environ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'])
+    env_vars['HOME'] = str(Path.home())
+    env_vars['PATH'] = merged_path(path_env)
+
     return {
         'Label': LABEL,
         'ProgramArguments': program,
@@ -87,10 +111,7 @@ def build_plist(
         'RunAtLoad': True,
         'AbandonProcessGroup': True,
         'ProcessType': 'Standard',
-        'EnvironmentVariables': {
-            'HOME': str(Path.home()),
-            'PATH': merged_path(path_env),
-        },
+        'EnvironmentVariables': env_vars,
         'StandardOutPath': str(logs / 'softwarefactory-kanban.log'),
         'StandardErrorPath': str(logs / 'softwarefactory-kanban-error.log'),
     }
@@ -141,11 +162,13 @@ def install(
     target_plist = plist_path(plist_dir)
     target_plist.parent.mkdir(parents=True, exist_ok=True)
 
+    preserved_env = _existing_env_vars(target_plist)
     payload = build_plist(
         store.home,
         target_board,
         sf_bin=sf_bin,
         log_dir=logs,
+        extra_env=preserved_env,
     )
     tmp = target_plist.with_suffix('.plist.tmp')
     tmp.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
@@ -185,6 +208,23 @@ def uninstall(store, *, plist_dir=None, unload=True, keep_sync=False):
         'removed': removed,
         'loaded': is_loaded() if unload else False,
     }
+
+
+def restart(store, *, plist_dir=None, kill=False):
+    if sys.platform != 'darwin':
+        raise FactoryError('launchd est disponible uniquement sur macOS ; utiliser sf kanban watch')
+    target_plist = plist_path(plist_dir)
+    domain = _launchctl_domain()
+    service = f'{domain}/{LABEL}'
+    if is_loaded():
+        args = ['kickstart', '-k', service] if kill else ['kickstart', service]
+        _launchctl(*args, check=True)
+    elif target_plist.is_file():
+        _launchctl('bootstrap', domain, str(target_plist), check=True)
+        _launchctl('kickstart', service)
+    else:
+        raise FactoryError("Le LaunchAgent SoftwareFactory n'est pas installé ; lancer sf kanban install.")
+    return service_status(store, plist_dir=plist_dir)
 
 
 def service_status(store, *, plist_dir=None):

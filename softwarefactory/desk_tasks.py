@@ -177,8 +177,26 @@ def main(home, action, *args):
         from . import qa
 
         try:
-            if not pause.is_paused(factory.store, args[0]):
-                qa.run_audit(factory, args[0], create_jobs=False)
+            project = args[0]
+            opts = {}
+            if len(args) > 1 and args[1]:
+                try:
+                    parsed = json.loads(args[1])
+                    if isinstance(parsed, dict):
+                        opts = parsed
+                except ValueError:
+                    opts = {}
+            if not pause.is_paused(factory.store, project):
+                qa.run_audit(
+                    factory,
+                    project,
+                    rev=opts.get('rev'),
+                    static_only=bool(opts.get('static_only', False)),
+                    explore=bool(opts.get('explore', True)),
+                    create_jobs=bool(opts.get('create_jobs', False)),
+                    create_kanban=bool(opts.get('create_kanban', False)),
+                    create_issues=bool(opts.get('create_issues', False)),
+                )
         except KeyboardInterrupt:
             pass
     elif action == 'publish_pr':
@@ -208,7 +226,15 @@ def main(home, action, *args):
         from .storage import Busy
 
         try:
-            target_job = args[0] if args else None
+            target_job = args[0] if args and args[0] else None
+            opts = {}
+            if len(args) > 1 and args[1]:
+                try:
+                    parsed = json.loads(args[1])
+                    if isinstance(parsed, dict):
+                        opts = parsed
+                except ValueError:
+                    opts = {}
             if target_job:
                 try:
                     job = factory.store.job(target_job)
@@ -223,7 +249,13 @@ def main(home, action, *args):
                     return
             elif pause.is_all_paused(factory.store):
                 return
-            unblocker.run(factory, job_id=target_job, dispatch=False)
+            unblocker.run(
+                factory,
+                job_id=target_job,
+                force=bool(opts.get('force', False)),
+                auto_fix_sf=False if opts.get('no_auto_fix_sf') else None,
+                dispatch=False,
+            )
         except (Busy, FactoryError):
             pass
         except KeyboardInterrupt:

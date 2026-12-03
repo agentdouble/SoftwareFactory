@@ -17,6 +17,7 @@ from . import (
     pause_cli,
     providers,
     qa_cli,
+    rpc,
     unblock_cli,
 )
 from .branches import DEV
@@ -45,6 +46,7 @@ def parser():
     allocation_cli.commands(commands)
     bug_cli.commands(commands)
     qa_cli.commands(commands)
+    rpc.commands(commands)
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -152,6 +154,8 @@ def dispatch(factory, args):
         return bug_cli.dispatch(factory, args)
     if args.command == 'qa':
         return qa_cli.dispatch(factory, args)
+    if args.command == 'rpc':
+        return rpc.dispatch(factory, args)
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
                          args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model,
