@@ -16,7 +16,7 @@ from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
 from .storage import FactoryError
-from .task_prs import task_branch
+from .task_prs import same_commit_tree, task_branch
 from .time_budget import can_resume_timeout
 
 DEFAULT_KANBAN_FILE = Path.home() / '.local/state/mimpli/kanban.json'
@@ -541,7 +541,20 @@ def _job_pr_publication_pending(store, job_data, *, live=None, jp=None):
     if jp is None:
         jp = store.job_pr(job_id)
     candidate = job_data.get('candidate')
-    return bool(jp and candidate and jp.get('head') != candidate)
+    if not jp or not candidate:
+        return False
+    head = jp.get('head')
+    if head == candidate:
+        return False
+    if jp.get('state') == 'opened':
+        if jp.get('candidate') == candidate:
+            return False
+        bare = store.directory(job_id) / 'objects.git'
+        if head and same_commit_tree(bare, head, candidate):
+            return False
+        if head and bare.exists() and pull_inbox._is_sf_conflict_resolution(bare, None, None, candidate, head):
+            return False
+    return True
 
 
 def job_projection(store, job_data, *, running_count=0, ticket_paused=False):

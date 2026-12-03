@@ -415,6 +415,63 @@ class AutoMergeTests(unittest.TestCase):
         final_card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
         self.assertEqual('merge', final_card['status'])
 
+    def test_auto_merge_accepts_synthetic_job_pr_head_matching_candidate_tree(self):
+        auto_merge.enable_project(self.factory, 'alpha', dispatch=False, sync_kanban=False)
+
+        job_id = self.factory.submit('alpha', 'Revised PR synthetic commit', 'manual:synthetic')
+        base_sha = git(self.repo_a, 'rev-parse', 'HEAD')
+        git(self.repo_a, 'switch', '-c', 'attempt-1', base_sha)
+        (self.repo_a / 'README.md').write_text('v1\n', encoding='utf-8')
+        git(self.repo_a, 'add', 'README.md')
+        git(self.repo_a, 'commit', '-m', 'Attempt 1')
+        old_head = git(self.repo_a, 'rev-parse', 'HEAD')
+
+        git(self.repo_a, 'switch', '-c', 'attempt-2', base_sha)
+        (self.repo_a / 'README.md').write_text('v2\n', encoding='utf-8')
+        git(self.repo_a, 'add', 'README.md')
+        git(self.repo_a, 'commit', '-m', 'Attempt 2')
+        new_candidate = git(self.repo_a, 'rev-parse', 'HEAD')
+        git(self.repo_a, 'switch', 'dev')
+
+        bare = self.store.directory(job_id) / 'objects.git'
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git(bare.parent, 'clone', '--bare', str(self.repo_a), str(bare))
+
+        # Synthetic fast-forward commit created by _resolve_job_pr_head: new_candidate tree, parent = old_head
+        new_tree = git(bare, 'rev-parse', f'{new_candidate}^{{tree}}')
+        synthetic_head = git(bare, 'commit-tree', new_tree, '-p', old_head, '-m', 'Mise à jour SoftwareFactory')
+        self.assertNotEqual(new_candidate, synthetic_head)
+
+        self.store.record(job_id, 'verified', new_candidate, state='verified', candidate=new_candidate, feedback='')
+        pr_url = 'https://github.com/acme/alpha/pull/50'
+        # Legacy row with empty candidate column (as in existing SQLite DBs prior to migration)
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO job_prs(job,branch,base_sha,base_ref,slug,head,candidate,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (job_id, f'factory/{job_id}', base_sha, 'dev', 'acme/alpha', synthetic_head, '', 'opened', pr_url, ''),
+            )
+
+        self.assertFalse(kanban._job_pr_publication_pending(self.store, self.store.job(job_id)))
+        proj = kanban.job_projection(self.store, self.store.job(job_id))
+        self.assertEqual('merge', proj['status'])
+        kanban.sync_job(self.store, job_id, create_if_missing=True)
+
+        open_prs = [{'number': 50, 'title': 'Revised PR synthetic commit', 'head': synthetic_head, 'base': 'dev', 'draft': True}]
+        merges_launched = []
+        with patch('softwarefactory.pull_inbox.list_open', return_value=open_prs):
+            res = kanban.sync_board(
+                self.factory,
+                launch=True,
+                launcher=lambda _: None,
+                merge_launcher=lambda repo, slug: merges_launched.append((repo, slug)),
+            )
+        self.assertEqual([(str(self.repo_a), 'acme/alpha')], merges_launched)
+        self.assertEqual([50], [item['pr'] for item in res['merged_queued']])
+        card = next(t for t in kanban.read_board(self.board)['tickets'] if t['job_id'] == job_id)
+        self.assertEqual('merge', card['status'])
+        self.assertEqual('Fusion en file · PR #50', card['progress'])
+
 
 if __name__ == '__main__':
     unittest.main()

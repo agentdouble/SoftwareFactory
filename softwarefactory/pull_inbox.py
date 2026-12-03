@@ -13,6 +13,7 @@ from .github import gh, origin
 from .github_evidence import api
 from .pr_verification import has_verifiable_plan, verify_one
 from .process import git
+from .task_prs import same_commit_tree
 from .time_budget import deadline_for
 from .storage import Busy, FactoryError
 
@@ -148,7 +149,7 @@ def _walk_sf_conflict_resolution(git_dir, remote, pr_number, expected, head, *, 
         ):
             return False
         first_parent = parents[0]
-        if first_parent == expected:
+        if first_parent == expected or same_commit_tree(git_dir, first_parent, expected):
             return True
         current = first_parent
     return False
@@ -918,7 +919,19 @@ def merge(store, repo, item, lock_fd):
                 candidate_conflict_ok = False
                 if candidate and candidate != item['head']:
                     bare = store.directory(job['id']) / 'objects.git'
-                    if _is_sf_conflict_resolution(bare, remote, item['number'], candidate, item['head']):
+                    jp = store.job_pr(job['id'])
+                    published_for_candidate = (
+                        same_commit_tree(bare, item['head'], candidate)
+                        or bool(
+                            jp
+                            and jp.get('state') == 'opened'
+                            and jp.get('head') == item['head']
+                            and jp.get('candidate') == candidate
+                        )
+                    )
+                    if published_for_candidate:
+                        pass
+                    elif _is_sf_conflict_resolution(bare, remote, item['number'], candidate, item['head']):
                         candidate_conflict_ok = True
                         force_verify = True
                     else:

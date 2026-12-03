@@ -1,5 +1,6 @@
 import json
 import subprocess
+from pathlib import Path
 
 from .github import gh, origin
 from .process import git
@@ -62,6 +63,21 @@ def _is_ancestor(bare, ancestor, descendant):
     )
 
 
+def same_commit_tree(bare, first, second):
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    if not bare or not Path(bare).exists():
+        return False
+    if not (_has_commit(bare, first) and _has_commit(bare, second)):
+        return False
+    try:
+        return git(bare, 'rev-parse', first + '^{tree}') == git(bare, 'rev-parse', second + '^{tree}')
+    except (FactoryError, OSError):
+        return False
+
+
 def _resolve_job_pr_head(bare, url, candidate, remote_head):
     if not remote_head:
         return candidate
@@ -75,7 +91,20 @@ def _resolve_job_pr_head(bare, url, candidate, remote_head):
     return git(bare, 'commit-tree', tree, '-p', remote_head, '-m', 'Mise à jour SoftwareFactory')
 
 
-def _job_pr_outcome(store, job_id, branch, base_sha, base_ref, *, slug='', head='', state, url='', error=''):
+def _job_pr_outcome(
+    store,
+    job_id,
+    branch,
+    base_sha,
+    base_ref,
+    *,
+    slug='',
+    head='',
+    candidate='',
+    state,
+    url='',
+    error='',
+):
     existing = store.job_pr(job_id)
     changed = (
         existing is None
@@ -83,18 +112,19 @@ def _job_pr_outcome(store, job_id, branch, base_sha, base_ref, *, slug='', head=
     )
     with store.connection() as db:
         db.execute(
-            """INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,state,url,error)
-               VALUES (?,?,?,?,?,?,?,?,?)
+            """INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,candidate,state,url,error)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(job) DO UPDATE SET
                    branch=excluded.branch,
                    base_sha=excluded.base_sha,
                    base_ref=excluded.base_ref,
                    slug=excluded.slug,
                    head=excluded.head,
+                   candidate=excluded.candidate,
                    state=excluded.state,
                    url=excluded.url,
                    error=excluded.error""",
-            (job_id, branch, base_sha, base_ref, slug, head, state, url, error),
+            (job_id, branch, base_sha, base_ref, slug, head, candidate, state, url, error),
         )
         if changed:
             detail = json.dumps(dict(branch=branch, state=state, head=head, url=url, error=error))
@@ -126,6 +156,7 @@ def publish_job_pr(store, job_id):
                 base_sha,
                 target,
                 head=existing['head'] if existing else '',
+                candidate=existing.get('candidate', '') if existing else '',
                 state='local',
                 url=existing['url'] if existing else '',
                 error='origin GitHub requis',
@@ -161,6 +192,7 @@ def publish_job_pr(store, job_id):
                     target,
                     slug=slug,
                     head=head,
+                    candidate=candidate,
                     state='opened',
                     url=pr['url'],
                 )
@@ -215,6 +247,7 @@ def publish_job_pr(store, job_id):
             target,
             slug=slug,
             head=head,
+            candidate=candidate,
             state='opened',
             url=link,
         )
@@ -229,6 +262,7 @@ def publish_job_pr(store, job_id):
             target,
             slug=existing['slug'] if existing else '',
             head=existing['head'] if existing else '',
+            candidate=existing.get('candidate', '') if existing else '',
             state='error',
             url=existing['url'] if existing else '',
             error=str(exc)[:1200],

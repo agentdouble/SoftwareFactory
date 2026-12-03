@@ -558,6 +558,88 @@ class MergeInboxTest(unittest.TestCase):
             row['detail'],
         )
 
+    def test_merge_accepts_synthetic_job_pr_head_matching_verified_candidate_tree(self):
+        self.factory.register('shop', self.repo, [['true']])
+        job_id = self.factory.submit('shop', 'Synthetic job_pr head', 'synthetic-head')
+        old_head = self.pulls[1]['head']['sha']
+        new_candidate = self.pulls[2]['head']['sha']
+        new_tree = git(self.repo, 'rev-parse', f'{new_candidate}^{{tree}}')
+        synthetic_head = git(self.repo, 'commit-tree', new_tree, '-p', old_head, '-m', 'Mise à jour SoftwareFactory')
+        self.assertNotEqual(new_candidate, synthetic_head)
+        git(self.repo, 'update-ref', 'refs/pull/1/head', synthetic_head)
+        self.pulls[1]['head']['sha'] = synthetic_head
+
+        bare = self.store.directory(job_id) / 'objects.git'
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git(bare.parent, 'clone', '--bare', str(self.repo), str(bare))
+        git(bare, 'fetch', '--no-tags', '--no-write-fetch-head', str(self.repo), synthetic_head)
+        git(bare, 'update-ref', f'refs/sfactory/job_pr/{job_id}', synthetic_head)
+
+        plan = {'question': '', 'criteria': ['ok'], 'tasks': [], 'proofs': [], 'checks': [['true']]}
+        self.store.record(
+            job_id,
+            'verified',
+            new_candidate,
+            state='verified',
+            candidate=new_candidate,
+            plan=json.dumps(plan),
+        )
+        with self.store.connection() as db:
+            db.execute(
+                """INSERT INTO job_prs(job,branch,base_sha,base_ref,slug,head,candidate,state,url,error)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id,
+                    f'factory/{job_id}',
+                    self.base,
+                    'dev',
+                    self.slug,
+                    synthetic_head,
+                    '',
+                    'opened',
+                    self.pulls[1]['html_url'],
+                    '',
+                ),
+            )
+
+        self.queue(1)
+        with patch('softwarefactory.pull_inbox.verify_one', return_value={'state': 'passed', 'detail': ''}):
+            self.drain()
+
+        self.assertEqual([(1, self.base)], self.merges)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('merged', row['state'])
+
+    def test_conflict_resolution_walk_accepts_synthetic_ancestor_matching_candidate_tree(self):
+        bare = self.repo.parent / 'walk-objects.git'
+        git(self.repo.parent, 'clone', '--bare', str(self.repo), str(bare))
+        old_head = self.pulls[1]['head']['sha']
+        new_candidate = self.pulls[2]['head']['sha']
+        new_tree = git(bare, 'rev-parse', f'{new_candidate}^{{tree}}')
+        synthetic_head = git(bare, 'commit-tree', new_tree, '-p', old_head, '-m', 'Mise à jour SoftwareFactory')
+        conflict_env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME='SoftwareFactory',
+            GIT_AUTHOR_EMAIL=pull_inbox.SF_CONFLICT_EMAIL,
+            GIT_COMMITTER_NAME='SoftwareFactory',
+            GIT_COMMITTER_EMAIL=pull_inbox.SF_CONFLICT_EMAIL,
+        )
+        resolved_head = git(
+            bare,
+            'commit-tree',
+            new_tree,
+            '-p',
+            synthetic_head,
+            '-p',
+            self.base,
+            '-m',
+            f'Merge dev {pull_inbox.SF_CONFLICT_MARKER}',
+            env=conflict_env,
+        )
+        self.assertTrue(
+            pull_inbox._is_sf_conflict_resolution(bare, None, 1, new_candidate, resolved_head)
+        )
+
     def test_agent_review_prompt_includes_already_checked_and_argv_guidance(self):
         self.factory.register('shop', self.repo)
         pr = copy.deepcopy(self.pulls[1])

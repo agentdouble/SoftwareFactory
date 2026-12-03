@@ -67,6 +67,7 @@ class Store:
                     base_ref TEXT NOT NULL,
                     slug TEXT NOT NULL DEFAULT '',
                     head TEXT NOT NULL DEFAULT '',
+                    candidate TEXT NOT NULL DEFAULT '',
                     state TEXT NOT NULL DEFAULT 'pending',
                     url TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT ''
@@ -178,6 +179,9 @@ class Store:
             unblock_columns = {row['name'] for row in db.execute('PRAGMA table_info(unblock_runs)')}
             if 'kind' not in unblock_columns:
                 db.execute("ALTER TABLE unblock_runs ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            job_prs_columns = {row['name'] for row in db.execute('PRAGMA table_info(job_prs)')}
+            if 'candidate' not in job_prs_columns:
+                db.execute("ALTER TABLE job_prs ADD COLUMN candidate TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def connection(self):
