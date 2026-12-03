@@ -51,6 +51,8 @@ _GH_LOG_FETCH_ERROR_LIMIT = 300
 _GH_IN_PROGRESS_LOG_WAIT = 120.0
 _GH_IN_PROGRESS_LOG_POLL = 5.0
 _GH_RUN_IN_PROGRESS_RE = re.compile(r'\bis still in progress\b', re.IGNORECASE)
+_GH_ALLOW_ESCAPE_SEQUENCES_RE = re.compile(r'--allow-escape-sequences', re.IGNORECASE)
+_GH_ANSI_ESCAPE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])')
 
 
 def _utc_now():
@@ -911,15 +913,22 @@ def _extract_github_action_jobs(merge_info, detail, *, limit=_GH_CHECK_LOG_MAX_J
 
 
 def _strip_github_log_timestamps(raw_log):
-    cleaned_lines = [
-        _GH_ACTIONS_TIMESTAMP.sub('', line).lstrip('\ufeff')
-        for line in raw_log.lstrip('\ufeff').splitlines()
-    ]
+    cleaned_lines = []
+    for line in raw_log.splitlines():
+        no_ansi = _GH_ANSI_ESCAPE.sub('', line).lstrip('\ufeff')
+        cleaned_lines.append(_GH_ACTIONS_TIMESTAMP.sub('', no_ansi).lstrip('\ufeff'))
     return '\n'.join(cleaned_lines)
 
 
-def _run_gh(args, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
-    env = dict(os.environ, GH_PROMPT_DISABLED='1')
+def _needs_allow_escape_sequences(args, stdout, stderr, returncode):
+    if not args or args[0] != 'api' or '--allow-escape-sequences' in args:
+        return False
+    if returncode in (0, None):
+        return False
+    return bool(_GH_ALLOW_ESCAPE_SEQUENCES_RE.search(f'{stderr or ""}\n{stdout or ""}'))
+
+
+def _exec_gh(args, *, cwd, env, timeout):
     try:
         proc = subprocess.run(
             ['gh', *args],
@@ -934,6 +943,15 @@ def _run_gh(args, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc), None
     return proc.stdout or '', proc.stderr or '', proc.returncode
+
+
+def _run_gh(args, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):
+    arg_list = list(args)
+    env = dict(os.environ, GH_PROMPT_DISABLED='1')
+    stdout, stderr, returncode = _exec_gh(arg_list, cwd=cwd, env=env, timeout=timeout)
+    if _needs_allow_escape_sequences(arg_list, stdout, stderr, returncode):
+        return _exec_gh([*arg_list, '--allow-escape-sequences'], cwd=cwd, env=env, timeout=timeout)
+    return stdout, stderr, returncode
 
 
 def _gh_api_get(endpoint, *, cwd=None, timeout=_GH_CHECK_LOG_TIMEOUT):

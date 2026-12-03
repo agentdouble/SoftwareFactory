@@ -1601,6 +1601,220 @@ class UnblockerTests(unittest.TestCase):
         self.assertIn('gh disappeared', proc_err)
         self.assertEqual([], sleeps)
 
+    def test_fetch_github_job_log_retries_gh_api_with_allow_escape_sequences_and_strips_ansi(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_id = '144292195182'
+        in_progress_err = 'run 47117467470 is still in progress; logs will be available when it is complete'
+        escape_err = (
+            'the response contains terminal escape sequences; '
+            'pass --allow-escape-sequences to output it anyway'
+        )
+        passing_noise = ''.join(
+            f'2026-12-03T12:00:{10 + (i % 45):02d}.0000000Z \x1b[32m✔ passing sandbox test {i:03d} padding output line\x1b[39m\n'
+            for i in range(60)
+        )
+        ansi_api_log = (
+            '\ufeff\x1b[0m2026-12-03T12:00:01.0000000Z \x1b[36;1mnode --test tests/*.test.mjs\x1b[0m\n'
+            '2026-12-03T12:00:02.0000000Z \x1b]0;sandbox\x1b\\\x1b[31m✖ blocks symlink escape (14.2ms)\x1b[39m\n'
+            '2026-12-03T12:00:02.1000000Z \x1b]8;;https://example.com/trace\x07not ok 1 - blocks symlink escape\x1b]8;;\x07\n'
+            '2026-12-03T12:00:02.2000000Z \x1bM  AssertionError: expected null to match /blocked/\n'
+            + passing_noise
+            + '2026-12-03T12:00:59.0000000Z \x1b[31;1m##[error]Process completed with exit code 1.\x1b[0m\n'
+        )
+
+        # 1) In-progress workflow run: immediate retry with --allow-escape-sequences, no polling sleep, ANSI stripped.
+        sleeps = []
+        calls = []
+
+        def _in_progress_escape_gh(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=in_progress_err)
+            if cmd == ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs']:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            if cmd == ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs', '--allow-escape-sequences']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=ansi_api_log, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch.object(unblocker, '_GH_IN_PROGRESS_LOG_WAIT', 30.0), \
+                patch.object(unblocker, '_GH_IN_PROGRESS_LOG_POLL', 5.0), \
+                patch.object(unblocker.time, 'sleep', side_effect=sleeps.append), \
+                patch('softwarefactory.unblocker.subprocess.run', side_effect=_in_progress_escape_gh):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertEqual([], sleeps)
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs', '--allow-escape-sequences'],
+            ],
+            [cmd for cmd, _ in calls],
+        )
+        retry_kwargs = calls[-1][1]
+        self.assertEqual(str(self.repo), retry_kwargs['cwd'])
+        self.assertEqual('1', retry_kwargs['env']['GH_PROMPT_DISABLED'])
+        self.assertEqual(unblocker._GH_CHECK_LOG_TIMEOUT, retry_kwargs['timeout'])
+        self.assertNotIn('\x1b', excerpt)
+        self.assertNotIn('\ufeff', excerpt)
+        self.assertNotIn('2026-12-03T12:00:', excerpt)
+        self.assertIn('✖ blocks symlink escape (14.2ms)', excerpt)
+        self.assertIn('not ok 1 - blocks symlink escape', excerpt)
+        self.assertIn('AssertionError: expected null to match /blocked/', excerpt)
+        self.assertIn('##[error]Process completed with exit code 1.', excerpt)
+
+        # 2) Completed-run fallback: --log-failed and --log fail -> api logs retries with --allow-escape-sequences.
+        completed_cmds = []
+
+        def _completed_escape_gh(cmd, **kwargs):
+            completed_cmds.append(cmd)
+            if '--log-failed' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='no failed steps found')
+            if '--log' in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 404 Not Found')
+            if cmd == ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs']:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            if cmd == ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs', '--allow-escape-sequences']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=ansi_api_log, stderr='')
+            raise AssertionError(f'unexpected command: {cmd}')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_completed_escape_gh):
+            excerpt, api_err, proc_err = unblocker._fetch_github_job_log(slug, job_id, cwd=str(self.repo))
+
+        self.assertEqual('', api_err)
+        self.assertEqual('', proc_err)
+        self.assertEqual(
+            [
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log-failed'],
+                ['gh', 'run', 'view', '--repo', slug, '--job', job_id, '--log'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs'],
+                ['gh', 'api', f'repos/{slug}/actions/jobs/{job_id}/logs', '--allow-escape-sequences'],
+            ],
+            completed_cmds,
+        )
+        self.assertNotIn('\x1b', excerpt)
+        self.assertIn('✖ blocks symlink escape (14.2ms)', excerpt)
+        self.assertIn('not ok 1 - blocks symlink escape', excerpt)
+
+    def test_gh_api_get_and_run_gh_allow_escape_sequences_retry_and_bounds(self):
+        import subprocess
+
+        slug = 'agentdouble/formable'
+        job_id = '144292195182'
+        endpoint = f'repos/{slug}/check-runs/{job_id}'
+        escape_err = (
+            'the response contains terminal escape sequences; '
+            'pass --allow-escape-sequences to output it anyway'
+        )
+
+        # 1) _gh_api_get retries once with --allow-escape-sequences and returns response payload.
+        api_get_calls = []
+
+        def _api_get_gh(cmd, **kwargs):
+            api_get_calls.append((cmd, kwargs))
+            if '--allow-escape-sequences' not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"output": {"title": "sandbox"}}', stderr='')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_api_get_gh):
+            payload = unblocker._gh_api_get(endpoint, cwd=str(self.repo), timeout=15)
+
+        self.assertEqual('{"output": {"title": "sandbox"}}', payload)
+        self.assertEqual(
+            [
+                ['gh', 'api', endpoint],
+                ['gh', 'api', endpoint, '--allow-escape-sequences'],
+            ],
+            [cmd for cmd, _ in api_get_calls],
+        )
+        self.assertEqual(15, api_get_calls[1][1]['timeout'])
+        self.assertEqual(str(self.repo), api_get_calls[1][1]['cwd'])
+
+        # 2) Non-api gh commands never retry with --allow-escape-sequences.
+        non_api_cmds = []
+
+        def _non_api_gh(cmd, **kwargs):
+            non_api_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_non_api_gh):
+            _out, err, rc = unblocker._run_gh(['run', 'view', '--job', job_id, '--log-failed'])
+
+        self.assertEqual(1, rc)
+        self.assertEqual(escape_err, err)
+        self.assertEqual([['gh', 'run', 'view', '--job', job_id, '--log-failed']], non_api_cmds)
+
+        # 3) No infinite retry if --allow-escape-sequences retry itself fails with non-zero exit.
+        nonzero_cmds = []
+
+        def _retry_nonzero_gh(cmd, **kwargs):
+            nonzero_cmds.append(cmd)
+            if '--allow-escape-sequences' not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='unknown flag: --allow-escape-sequences')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_retry_nonzero_gh):
+            _out, err, rc = unblocker._run_gh(['api', endpoint])
+
+        self.assertEqual(1, rc)
+        self.assertIn('unknown flag: --allow-escape-sequences', err)
+        self.assertEqual(
+            [
+                ['gh', 'api', endpoint],
+                ['gh', 'api', endpoint, '--allow-escape-sequences'],
+            ],
+            nonzero_cmds,
+        )
+
+        # 4) No infinite retry if --allow-escape-sequences retry raises TimeoutExpired or OSError.
+        timeout_cmds = []
+
+        def _retry_timeout_gh(cmd, **kwargs):
+            timeout_cmds.append(cmd)
+            if '--allow-escape-sequences' not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_retry_timeout_gh):
+            out, err, rc = unblocker._run_gh(['api', endpoint])
+
+        self.assertIsNone(out)
+        self.assertIsNone(rc)
+        self.assertIn('timed out', err.lower())
+        self.assertEqual(
+            [
+                ['gh', 'api', endpoint],
+                ['gh', 'api', endpoint, '--allow-escape-sequences'],
+            ],
+            timeout_cmds,
+        )
+
+        oserror_cmds = []
+
+        def _retry_oserror_gh(cmd, **kwargs):
+            oserror_cmds.append(cmd)
+            if '--allow-escape-sequences' not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=escape_err)
+            raise OSError('gh crashed on retry')
+
+        with patch('softwarefactory.unblocker.subprocess.run', side_effect=_retry_oserror_gh):
+            out, err, rc = unblocker._run_gh(['api', endpoint])
+
+        self.assertIsNone(out)
+        self.assertIsNone(rc)
+        self.assertIn('gh crashed on retry', err)
+        self.assertEqual(
+            [
+                ['gh', 'api', endpoint],
+                ['gh', 'api', endpoint, '--allow-escape-sequences'],
+            ],
+            oserror_cmds,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
