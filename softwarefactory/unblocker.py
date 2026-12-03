@@ -13,7 +13,7 @@ from pathlib import Path
 from . import allocation, kanban, merge_queue, pause, providers, pull_inbox, sandbox_env, task_prs, usage
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
-from .process import failure_excerpt_text, git
+from .process import _failure_excerpt, failure_excerpt_text, git
 from .storage import Busy, FactoryError, candidate_ready_for_verify
 from .time_budget import deadline_for
 
@@ -1315,10 +1315,23 @@ def _collect_diagnostics(store, candidate, all_candidates, sf_repo):
             content = _tail_text(path, limit=2500)
             if content:
                 logs[label] = content
-        check_logs = sorted(run_root.glob('attempt-*/checks/*.log'), key=lambda p: p.stat().st_mtime, reverse=True)
-        for path in check_logs[:2]:
-            label = f'check:{path.name}'
-            content = _tail_text(path, limit=2000)
+        seen_check_paths = set()
+        check_candidates = []
+        for pattern in ('attempt-*/check-*.log', 'attempt-*/checks/*.log'):
+            for path in run_root.glob(pattern):
+                try:
+                    resolved = path.resolve()
+                    if resolved in seen_check_paths or not path.is_file():
+                        continue
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                seen_check_paths.add(resolved)
+                check_candidates.append((mtime, path))
+        check_candidates.sort(key=lambda item: (item[0], item[1].as_posix()), reverse=True)
+        for _mtime, path in check_candidates[:2]:
+            label = f'check:{path.relative_to(run_root).as_posix()}'
+            content = _failure_excerpt(path, tail_limit=1200, max_excerpt=2400)
             if content:
                 logs[label] = content
 

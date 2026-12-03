@@ -12,6 +12,7 @@ _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 _FAILURE_MARKER = re.compile(
     r'(?:'
     r'^\s*--- FAIL:'
+    r'|^\s*WARNING: DATA RACE'
     r'|^\s*panic:'
     r'|^\s*FAIL\t'
     r'|^\s*FAILED '
@@ -27,6 +28,9 @@ _FAILURE_MARKER = re.compile(
 )
 _CONTEXT_STOP = re.compile(r'^\s*(?:--- PASS:|=== RUN\b|=== CONT\b|ok \d+\b)')
 _FAILURE_CONTEXT_LINES = 10
+_GO_RACE_MARKER = re.compile(r'^\s*WARNING: DATA RACE')
+_GO_RACE_STOP = re.compile(r'^\s*={6,}\s*$')
+_GO_RACE_CONTEXT_LINES = 25
 _GO_FAIL_MARKER = re.compile(r'^\s*--- FAIL:\s+(\S+)')
 _GO_PRE_HEADER = re.compile(r'^\s*=== (?:RUN|CONT|NAME|PAUSE)\s+(\S+)')
 _GO_PRE_STOP = re.compile(r'^\s*(?:--- PASS:|--- SKIP:|PASS\s*$|FAIL\s*$|FAIL\t|ok\s+\S)')
@@ -89,6 +93,131 @@ def _gh_error_pre_context_start(lines, index, min_start):
     return start
 
 
+def _water_fill_budgets(needs, pool):
+    alloc = [0] * len(needs)
+    remaining_pool = max(0, pool)
+    pending = [idx for idx, need in enumerate(needs) if need > 0]
+    while pending and remaining_pool > 0:
+        share = remaining_pool // len(pending)
+        if share == 0:
+            for idx in pending[:remaining_pool]:
+                alloc[idx] += 1
+            break
+        next_pending = []
+        progressed = False
+        for idx in pending:
+            left = needs[idx] - alloc[idx]
+            if left <= share:
+                alloc[idx] += left
+                remaining_pool -= left
+                progressed = True
+            else:
+                next_pending.append(idx)
+        if not progressed:
+            rem = remaining_pool % len(pending)
+            for pos, idx in enumerate(pending):
+                alloc[idx] += share + (1 if pos < rem else 0)
+            break
+        pending = next_pending
+    return alloc
+
+
+def _trim_pre_context(pre_lines, limit):
+    if not pre_lines:
+        return '', False
+    full = '\n'.join(pre_lines)
+    if len(full) <= limit:
+        return full, False
+    if limit <= 0:
+        return '', True
+    prefix = '…\n'
+    kept = []
+    kept_len = len(prefix)
+    for line in reversed(pre_lines):
+        extra = len(line) + (1 if kept else 0)
+        if kept_len + extra > limit:
+            break
+        kept.append(line)
+        kept_len += extra
+    if kept and any(line.strip() for line in kept):
+        kept.reverse()
+        return prefix + '\n'.join(kept), True
+    if limit > 20:
+        last_line = next((line for line in reversed(pre_lines) if line.strip()), '')
+        tail_slice = last_line[-(limit - 1):].lstrip()
+        if tail_slice:
+            return '…' + tail_slice, True
+    return '', True
+
+
+def _format_excerpt_entries(entries, excerpt_budget, sep):
+    total_full = 0
+    prev_end = None
+    for entry in entries:
+        joiner = '' if prev_end is None else ('\n' if prev_end == entry['start'] else sep)
+        total_full += len(joiner) + len(entry['block'])
+        prev_end = entry['end']
+
+    if total_full <= excerpt_budget:
+        chunks = []
+        prev_end = None
+        for entry in entries:
+            joiner = '' if not chunks else ('\n' if prev_end == entry['start'] else sep)
+            chunks.append(joiner + entry['block'])
+            prev_end = entry['end']
+        return ''.join(chunks).strip()
+
+    core_total = sum(len(entry['core']) for entry in entries) + len(sep) * max(0, len(entries) - 1)
+    pre_pool = max(0, excerpt_budget - core_total)
+    pre_alloc = _water_fill_budgets([entry['pre_need'] for entry in entries], pre_pool)
+
+    chunks = []
+    used = 0
+    prev_end = None
+    for entry, pre_budget in zip(entries, pre_alloc):
+        pre_lines = entry['pre_lines']
+        core = entry['core']
+        adjacent = bool(chunks) and prev_end == entry['start']
+        joiner_untrimmed = '' if not chunks else ('\n' if adjacent else sep)
+        joiner_trimmed = '' if not chunks else sep
+
+        if not pre_lines:
+            joiner = joiner_untrimmed
+            pre_text = ''
+        elif (
+            entry['pre_need'] <= pre_budget
+            and used + len(joiner_untrimmed) + len(entry['block']) <= excerpt_budget
+        ):
+            joiner = joiner_untrimmed
+            pre_text = '\n'.join(pre_lines)
+        else:
+            joiner = joiner_trimmed
+            remaining = excerpt_budget - used - len(joiner)
+            nl_cost = 1 if core else 0
+            pre_limit = min(pre_budget - nl_cost, remaining - len(core) - nl_cost)
+            pre_text, pre_trimmed = _trim_pre_context(pre_lines, pre_limit)
+            if not pre_trimmed:
+                joiner = joiner_untrimmed
+
+        remaining = excerpt_budget - used - len(joiner)
+        fitted = (f'{pre_text}\n{core}' if core else pre_text) if pre_text else core
+        if not fitted:
+            continue
+        if len(fitted) <= remaining:
+            chunks.append(joiner + fitted)
+            used += len(joiner) + len(fitted)
+            prev_end = entry['end']
+            continue
+        if core and (remaining > 20 or not chunks):
+            clipped = (core[:remaining - 1].rstrip() + '…') if remaining > 1 else core[:max(0, remaining)]
+            if clipped:
+                chunks.append(joiner + clipped)
+                used += len(joiner) + len(clipped)
+        break
+
+    return ''.join(chunks).strip()
+
+
 def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_excerpt):
     raw_lines = text.splitlines(keepends=True)
     lines = []
@@ -110,24 +239,26 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
         start = index
         go_fail = _GO_FAIL_MARKER.match(start_clean)
         if go_fail:
-            prev_end = ranges[-1][1] if ranges else 0
+            prev_end = ranges[-1][2] if ranges else 0
             min_start = max(prev_end, index - _GO_PRE_CONTEXT_LINES)
             start = _go_fail_pre_context_start(lines, index, min_start, go_fail.group(1))
         elif _GH_ERROR_MARKER.match(start_clean):
-            prev_end = ranges[-1][1] if ranges else 0
+            prev_end = ranges[-1][2] if ranges else 0
             min_start = max(prev_end, index - _GH_ERROR_PRE_CONTEXT_LINES)
             start = _gh_error_pre_context_start(lines, index, min_start)
         start_indent = _leading_indent(start_clean)
         in_traceback = 'Traceback (most recent call last):' in start_clean
-        end = min(total_lines, index + 1 + _FAILURE_CONTEXT_LINES)
+        in_go_race = bool(_GO_RACE_MARKER.match(start_clean))
+        context_lines = _GO_RACE_CONTEXT_LINES if in_go_race else _FAILURE_CONTEXT_LINES
+        end = min(total_lines, index + 1 + context_lines)
         cursor = index + 1
         while cursor < end:
             clean = _ANSI_ESCAPE.sub('', lines[cursor])
-            if _CONTEXT_STOP.search(clean):
+            if _CONTEXT_STOP.search(clean) or (in_go_race and _GO_RACE_STOP.search(clean)):
                 end = cursor
                 break
             if _FAILURE_MARKER.search(clean):
-                if line_starts[cursor] < tail_char_start and (
+                if not in_go_race and line_starts[cursor] < tail_char_start and (
                     _leading_indent(clean) > start_indent
                     or (in_traceback and 'AssertionError' in clean)
                 ):
@@ -136,12 +267,12 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
                     end = cursor
                     break
             cursor += 1
-        ranges.append((start, end))
+        ranges.append((start, index, end))
         index = end
 
     first_tail_idx = bisect_left(line_starts, tail_char_start)
     if first_tail_idx < total_lines:
-        prev_end = ranges[-1][1] if ranges else 0
+        prev_end = ranges[-1][2] if ranges else 0
         if prev_end < first_tail_idx:
             max_pre_context = max(_GO_PRE_CONTEXT_LINES, _GH_ERROR_PRE_CONTEXT_LINES)
             tail_scan_end = min(total_lines, first_tail_idx + max_pre_context)
@@ -153,14 +284,14 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
                     if min_start < first_tail_idx:
                         pre_start = _go_fail_pre_context_start(lines, idx, min_start, go_fail.group(1))
                         if pre_start < first_tail_idx:
-                            ranges.append((pre_start, first_tail_idx))
+                            ranges.append((pre_start, first_tail_idx, first_tail_idx))
                             break
                 elif _GH_ERROR_MARKER.match(clean_tail):
                     min_start = max(prev_end, idx - _GH_ERROR_PRE_CONTEXT_LINES)
                     if min_start < first_tail_idx:
                         pre_start = _gh_error_pre_context_start(lines, idx, min_start)
                         if pre_start < first_tail_idx:
-                            ranges.append((pre_start, first_tail_idx))
+                            ranges.append((pre_start, first_tail_idx, first_tail_idx))
                             break
 
     if not ranges:
@@ -175,31 +306,37 @@ def _extract_failure_excerpt(text, tail, tail_char_start, *, tail_limit, max_exc
     if excerpt_budget <= 0:
         return tail
 
-    chunks = []
+    entries = []
     seen = set()
-    used = 0
-    prev_end = None
-    for start, end in ranges:
-        block = '\n'.join(lines[start:end]).strip('\r\n')
+    for start, marker, end in ranges:
+        start_idx = start
+        end_idx = end
+        while start_idx < end_idx and lines[start_idx] == '':
+            start_idx += 1
+        while end_idx > start_idx and lines[end_idx - 1] == '':
+            end_idx -= 1
+        if start_idx >= end_idx:
+            continue
+        block = '\n'.join(lines[start_idx:end_idx])
         key = block.strip()
         if not key or key in seen:
             continue
         seen.add(key)
-        joiner = '' if not chunks else ('\n' if prev_end == start else sep)
-        needed = len(joiner) + len(block)
-        if used + needed <= excerpt_budget:
-            chunks.append(joiner + block)
-            used += needed
-            prev_end = end
-            continue
-        remaining = excerpt_budget - used - len(joiner)
-        if remaining > 20 or not chunks:
-            clipped = (block[:remaining - 1].rstrip() + '…') if remaining > 1 else block[:max(0, remaining)]
-            if clipped:
-                chunks.append(joiner + clipped)
-        break
+        marker_idx = min(max(marker, start_idx), end_idx)
+        pre_lines = lines[start_idx:marker_idx]
+        core = '\n'.join(lines[marker_idx:end_idx])
+        entries.append({
+            'start': start,
+            'end': end,
+            'pre_lines': pre_lines,
+            'core': core,
+            'block': block,
+            'pre_need': len(block) - len(core),
+        })
 
-    excerpt = ''.join(chunks).strip()
+    if not entries:
+        return tail
+    excerpt = _format_excerpt_entries(entries, excerpt_budget, sep)
     if not excerpt:
         return tail
     if not tail:

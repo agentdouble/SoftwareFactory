@@ -1613,6 +1613,261 @@ class SandboxEnvTest(unittest.TestCase):
             failure_excerpt_text(all_in_tail, tail_limit=400, max_excerpt=1200),
         )
 
+    def test_failure_excerpt_prioritizes_markers_over_verbose_pre_context_and_captures_data_race(self):
+        trailing_noise = ''.join(
+            f'2026/12/03 23:14:17 INFO http_request event=http_request method=GET path=/api/products/{i:03d} '
+            f'status=200 duration_ms=3 bytes=224 request_id=req-{i:032d}\n'
+            for i in range(30)
+        ) + 'FAIL\nFAIL\tmarcelina/internal/shop\t147.066s\nFAIL\n'
+
+        long_outbox = [
+            f'2026/12/03 23:13:01 outbox delivery retry: outbox_id=cap-msg-{i:02d} attempts={i + 1} '
+            f'permanent=false status=retry next_attempt_at=1796336041 err=dial tcp: connection reset by peer'
+            for i in range(25)
+        ]
+        self.assertGreater(len('\n'.join(long_outbox)), 3500)
+
+        # (a) Non-verbose `go test` with 25 long outbox lines (> max_excerpt) before `--- FAIL:` + assertion.
+        non_verbose_log = (
+            '\n'.join(long_outbox) + '\n'
+            '--- FAIL: TestSaveProductVersionConflict (0.14s)\n'
+            '    concurrency_test.go:184: expected version 3, got 2\n'
+            + trailing_noise
+        )
+        self.assertNotIn('--- FAIL:', non_verbose_log[-1200:])
+        nv_file = self.root / 'go-non-verbose-outbox.log'
+        nv_file.write_text(non_verbose_log, encoding='utf-8')
+        for excerpt in (
+            failure_excerpt_text(non_verbose_log, tail_limit=1200, max_excerpt=2400),
+            _failure_excerpt(nv_file, tail_limit=1200, max_excerpt=2400),
+        ):
+            self.assertIn('--- FAIL: TestSaveProductVersionConflict (0.14s)', excerpt)
+            self.assertIn('concurrency_test.go:184: expected version 3, got 2', excerpt)
+            self.assertIn('outbox_id=cap-msg-24', excerpt)
+            self.assertNotIn('outbox_id=cap-msg-00', excerpt)
+            self.assertTrue(excerpt.startswith('…\n'), excerpt[:40])
+            self.assertLessEqual(len(excerpt), 3600)
+
+        # (b) `go test -v` with long pre-context lines before assertion + `--- FAIL:`.
+        verbose_log = (
+            '=== RUN   TestVerboseProductConflict\n'
+            + '\n'.join(long_outbox[:24]) + '\n'
+            + '    shop_test.go:412: stale PUT returned 200, want 409\n'
+            + '--- FAIL: TestVerboseProductConflict (0.21s)\n'
+            + 'FAIL\n'
+            + trailing_noise
+        )
+        v_excerpt = failure_excerpt_text(verbose_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('shop_test.go:412: stale PUT returned 200, want 409', v_excerpt)
+        self.assertIn('--- FAIL: TestVerboseProductConflict (0.21s)', v_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', v_excerpt)
+        self.assertLessEqual(len(v_excerpt), 3600)
+
+        # Single oversized pre-context line keeps trailing tail with ellipsis when limit > 20;
+        # oversized core keeps the `--- FAIL:` marker clipped from the end.
+        single_long_pre = (
+            '    prefix-' + ('x' * 500) + '-CRITICAL_ASSERTION_TAIL\n'
+            '--- FAIL: TestSingleLongPre (0.01s)\n'
+            '--- PASS: TestAfterSingle (0.00s)\n'
+            + trailing_noise
+        )
+        single_pre_excerpt = failure_excerpt_text(single_long_pre, tail_limit=400, max_excerpt=250)
+        self.assertIn('…', single_pre_excerpt)
+        self.assertIn('CRITICAL_ASSERTION_TAIL', single_pre_excerpt)
+        self.assertIn('--- FAIL: TestSingleLongPre (0.01s)', single_pre_excerpt)
+        self.assertLessEqual(len(single_pre_excerpt), 650)
+
+        huge_core_log = (
+            '\n'.join(long_outbox[:5]) + '\n'
+            '--- FAIL: TestHugeCore (0.02s)\n'
+            '    core_test.go:9: ' + ('Z' * 600) + '\n'
+            + trailing_noise
+        )
+        huge_core_excerpt = failure_excerpt_text(huge_core_log, tail_limit=400, max_excerpt=120)
+        self.assertIn('--- FAIL: TestHugeCore (0.02s)', huge_core_excerpt)
+        self.assertIn('…', huge_core_excerpt)
+        self.assertLessEqual(len(huge_core_excerpt), 520)
+
+        # (c) Two failing Go tests each preceded by long pre-context lines survive without starvation:
+        # both with test delimiters (water-filled pre-context) and without delimiters (non-verbose cores).
+        second_outbox = [line.replace('cap-msg-', 'second-msg-') for line in long_outbox]
+        two_fail_delimited = (
+            '\n'.join(long_outbox) + '\n'
+            '--- FAIL: TestFirstFailure (0.10s)\n'
+            '    first_test.go:11: first assertion boom\n'
+            '--- PASS: TestBetween (0.00s)\n'
+            + '\n'.join(second_outbox) + '\n'
+            '--- FAIL: TestSecondFailure (0.20s)\n'
+            '    second_test.go:22: second assertion boom\n'
+            '--- PASS: TestAfterTwo (0.00s)\n'
+            + trailing_noise
+        )
+        two_excerpt = failure_excerpt_text(two_fail_delimited, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('--- FAIL: TestFirstFailure (0.10s)', two_excerpt)
+        self.assertIn('first_test.go:11: first assertion boom', two_excerpt)
+        self.assertIn('outbox_id=cap-msg-24', two_excerpt)
+        self.assertIn('--- FAIL: TestSecondFailure (0.20s)', two_excerpt)
+        self.assertIn('second_test.go:22: second assertion boom', two_excerpt)
+        self.assertIn('outbox_id=second-msg-24', two_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', two_excerpt)
+        self.assertNotIn('outbox_id=second-msg-00', two_excerpt)
+        self.assertLessEqual(len(two_excerpt), 3600)
+
+        two_fail_non_verbose = (
+            '\n'.join(long_outbox) + '\n'
+            '--- FAIL: TestFirstNV (0.10s)\n'
+            '    first_nv_test.go:11: first nv boom\n'
+            + '\n'.join(second_outbox) + '\n'
+            '--- FAIL: TestSecondNV (0.20s)\n'
+            '    second_nv_test.go:22: second nv boom\n'
+            + trailing_noise
+        )
+        two_nv_excerpt = failure_excerpt_text(two_fail_non_verbose, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('--- FAIL: TestFirstNV (0.10s)', two_nv_excerpt)
+        self.assertIn('first_nv_test.go:11: first nv boom', two_nv_excerpt)
+        self.assertIn('--- FAIL: TestSecondNV (0.20s)', two_nv_excerpt)
+        self.assertIn('second_nv_test.go:22: second nv boom', two_nv_excerpt)
+        self.assertLessEqual(len(two_nv_excerpt), 3600)
+
+        # Short pre-context on second test stays untrimmed and leaves unused quota to the first test.
+        uneven_two = (
+            '\n'.join(long_outbox) + '\n'
+            '--- FAIL: TestLongPre (0.10s)\n'
+            '--- PASS: TestMid (0.00s)\n'
+            '    short_test.go:5: short assertion\n'
+            '--- FAIL: TestShortPre (0.01s)\n'
+            '--- PASS: TestEnd (0.00s)\n'
+            + trailing_noise
+        )
+        uneven_excerpt = failure_excerpt_text(uneven_two, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('    short_test.go:5: short assertion\n--- FAIL: TestShortPre (0.01s)', uneven_excerpt)
+        self.assertIn('outbox_id=cap-msg-15', uneven_excerpt)
+        self.assertIn('outbox_id=cap-msg-24', uneven_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', uneven_excerpt)
+        self.assertLessEqual(len(uneven_excerpt), 3600)
+
+        # Adjacent ranges use '\n...\n' (not '\n') when the second range's pre-context is trimmed.
+        adj_log = (
+            '--- FAIL: TestAdjFirst (0.01s)\n'
+            '    adj_test.go:1: first\n'
+            + ''.join(f'    detail line {i}\n' for i in range(9))
+            + '\n'.join(long_outbox[:10]) + '\n'
+            '--- FAIL: TestAdjSecond (0.02s)\n'
+            '    adj_test.go:2: second\n'
+            '--- PASS: TestAdjAfter (0.00s)\n'
+            + trailing_noise
+        )
+        adj_excerpt = failure_excerpt_text(adj_log, tail_limit=600, max_excerpt=800)
+        self.assertIn('--- FAIL: TestAdjFirst (0.01s)', adj_excerpt)
+        self.assertIn('--- FAIL: TestAdjSecond (0.02s)', adj_excerpt)
+        self.assertIn('    detail line 8\n...\n…\n', adj_excerpt)
+        self.assertIn('outbox_id=cap-msg-09', adj_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', adj_excerpt)
+        self.assertLessEqual(len(adj_excerpt), 1400)
+
+        # (d) `##[error]` pre-context and tail-boundary pre-context keep trailing lines closest to marker/tail.
+        gh_long_lines = [
+            f'trivy scan verbose line {i:02d}: ' + ('p' * 180) + f' marker-gh-{i:02d}'
+            for i in range(15)
+        ]
+        gh_cleanup = ''.join(f'Post job cleanup step {i:02d}: removing tmp/{i:02d}\n' for i in range(40))
+        gh_log = (
+            '\n'.join(gh_long_lines) + '\n'
+            '##[error]Process completed with exit code 2.\n'
+            + gh_cleanup
+        )
+        gh_excerpt = failure_excerpt_text(gh_log, tail_limit=1200, max_excerpt=1600)
+        self.assertIn('marker-gh-14', gh_excerpt)
+        self.assertNotIn('marker-gh-00', gh_excerpt)
+        self.assertIn('##[error]Process completed with exit code 2.', gh_excerpt)
+        self.assertTrue(gh_excerpt.startswith('…\n'), gh_excerpt[:40])
+        self.assertLessEqual(len(gh_excerpt), 2800)
+
+        gh_tail_part = '##[error]Process completed with exit code 2.\nComplete job\n'
+        gh_boundary_log = '\n'.join(gh_long_lines) + '\n' + gh_tail_part
+        gh_tail_limit = len(gh_tail_part) + 2
+        gh_boundary_excerpt = failure_excerpt_text(gh_boundary_log, tail_limit=gh_tail_limit, max_excerpt=800)
+        self.assertIn('marker-gh-14', gh_boundary_excerpt)
+        self.assertNotIn('marker-gh-00', gh_boundary_excerpt)
+        self.assertIn('##[error]Process completed with exit code 2.', gh_boundary_excerpt)
+        self.assertTrue(gh_boundary_excerpt.startswith('…\n'), gh_boundary_excerpt[:40])
+        self.assertLessEqual(len(gh_boundary_excerpt), 800 + gh_tail_limit)
+
+        tail_part = (
+            '--- FAIL: TestTailBoundaryLongPre (0.05s)\n'
+            'FAIL\n'
+            'FAIL\tmarcelina/internal/shop\t1.200s\n'
+        )
+        boundary_long_log = (
+            '\n'.join(long_outbox[:24]) + '\n'
+            '    boundary_test.go:99: closest assertion before tail cut\n'
+            + tail_part
+        )
+        tail_limit = len(tail_part) + 2
+        boundary_excerpt = failure_excerpt_text(boundary_long_log, tail_limit=tail_limit, max_excerpt=800)
+        self.assertIn('boundary_test.go:99: closest assertion before tail cut', boundary_excerpt)
+        self.assertIn('outbox_id=cap-msg-23', boundary_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', boundary_excerpt)
+        self.assertIn('--- FAIL: TestTailBoundaryLongPre (0.05s)', boundary_excerpt)
+        self.assertTrue(boundary_excerpt.startswith('…\n'), boundary_excerpt[:40])
+        self.assertLessEqual(len(boundary_excerpt), 800 + tail_limit)
+
+        # (e) `WARNING: DATA RACE` captures both Write/Read and Previous stack frames (>10 lines) alongside `--- FAIL:`.
+        race_log = (
+            '\n'.join(long_outbox) + '\n'
+            '==================\n'
+            'WARNING: DATA RACE\n'
+            'Write at 0x00c0001a2b30 by goroutine 18:\n'
+            '  marcelina/internal/shop.(*Store).saveProduct()\n'
+            '      /work/internal/shop/store.go:214 +0x1a4\n'
+            '  marcelina/internal/shop.(*Server).handleAdminProductPut()\n'
+            '      /work/internal/shop/catalog.go:91 +0x8c\n'
+            '  net/http.HandlerFunc.ServeHTTP()\n'
+            '      /usr/local/go/src/net/http/server.go:2220 +0x44\n'
+            '  marcelina/internal/shop.TestConcurrentSave.func1()\n'
+            '      /work/internal/shop/concurrency_test.go:45 +0x58\n'
+            '\n'
+            'Previous read at 0x00c0001a2b30 by goroutine 17:\n'
+            '  marcelina/internal/shop.(*Store).products()\n'
+            '      /work/internal/shop/store.go:88 +0x90\n'
+            '  marcelina/internal/shop.TestConcurrentSave()\n'
+            '      /work/internal/shop/concurrency_test.go:52 +0x110\n'
+            '\n'
+            'Goroutine 18 (running) created at:\n'
+            '  marcelina/internal/shop.TestConcurrentSave()\n'
+            '      /work/internal/shop/concurrency_test.go:43 +0xec\n'
+            '==================\n'
+            '    testing.go:1399: race detected during execution of test\n'
+            '--- FAIL: TestConcurrentSave (0.12s)\n'
+            + trailing_noise
+        )
+        race_excerpt = failure_excerpt_text(race_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('WARNING: DATA RACE', race_excerpt)
+        self.assertIn('Write at 0x00c0001a2b30 by goroutine 18:', race_excerpt)
+        self.assertIn('/work/internal/shop/store.go:214 +0x1a4', race_excerpt)
+        self.assertIn('Previous read at 0x00c0001a2b30 by goroutine 17:', race_excerpt)
+        self.assertIn('/work/internal/shop/store.go:88 +0x90', race_excerpt)
+        self.assertIn('--- FAIL: TestConcurrentSave (0.12s)', race_excerpt)
+        self.assertNotIn('outbox_id=cap-msg-00', race_excerpt)
+        self.assertLessEqual(len(race_excerpt), 3600)
+
+        # `WARNING: DATA RACE` stops at '======' delimiter and does not swallow unrelated trailing lines.
+        race_stop_log = (
+            'WARNING: DATA RACE\n'
+            'Read at 0x00c000001 by goroutine 5:\n'
+            '  pkg.Reader()\n'
+            '      /work/r.go:10 +0x10\n'
+            'Previous write at 0x00c000001 by goroutine 4:\n'
+            '  pkg.Writer()\n'
+            '      /work/w.go:20 +0x20\n'
+            '==================\n'
+            'UNRELATED_AFTER_RACE_DELIMITER\n'
+            + trailing_noise
+        )
+        race_stop_excerpt = failure_excerpt_text(race_stop_log, tail_limit=1200, max_excerpt=2400)
+        self.assertIn('Previous write at 0x00c000001 by goroutine 4:', race_stop_excerpt)
+        self.assertNotIn('UNRELATED_AFTER_RACE_DELIMITER', race_stop_excerpt)
+
     def test_run_checks_preserves_failure_excerpt_and_includes_command_summary(self):
         (self.repo / 'README.md').write_text('ok\n')
         git(self.repo, 'add', '.')

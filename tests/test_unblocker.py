@@ -1815,6 +1815,79 @@ class UnblockerTests(unittest.TestCase):
             oserror_cmds,
         )
 
+    def test_collect_diagnostics_reads_attempt_check_logs_without_collision_and_excerpts_mid_log_failure(self):
+        import os
+
+        job_id = self._create_failed_job('Protéger stock', 'check failed', 'CHK-LOG-1')
+        run_root = self.store.home / 'runs' / job_id
+        attempt1 = run_root / 'attempt-1-1000'
+        attempt2 = run_root / 'attempt-2-2000'
+        attempt1.mkdir(parents=True)
+        attempt2.mkdir(parents=True)
+
+        long_outbox = ''.join(
+            f'2026/12/03 23:13:01 outbox delivery retry: outbox_id=cap-msg-{i:02d} attempts={i + 1} '
+            f'permanent=false status=retry next_attempt_at=1796336041 err=dial tcp: connection reset by peer\n'
+            for i in range(25)
+        )
+        trailing_noise = ''.join(
+            f'2026/12/03 23:14:17 INFO http_request method=GET path=/api/items/{i:03d} '
+            f'status=200 duration_ms=1 bytes=128 request_id=req-{i:032d}\n'
+            for i in range(35)
+        ) + 'FAIL\nFAIL\tmarcelina/internal/shop\t147.066s\n'
+        self.assertGreater(len(trailing_noise), 2500)
+
+        log1 = attempt1 / 'check-1.log'
+        log2 = attempt2 / 'check-1.log'
+        log1.write_text(
+            long_outbox
+            + '--- FAIL: TestAttemptOneFailure (0.11s)\n'
+            + '    shop_test.go:51: attempt 1 expected 409, got 200\n'
+            + trailing_noise,
+            encoding='utf-8',
+        )
+        log2.write_text(
+            long_outbox
+            + '--- FAIL: TestAttemptTwoFailure (0.22s)\n'
+            + '    shop_test.go:82: attempt 2 expected version 3, got 2\n'
+            + trailing_noise,
+            encoding='utf-8',
+        )
+        # Symlink in legacy `checks/` pointing to attempt-2's `check-1.log` must be deduplicated.
+        legacy_dir = attempt2 / 'checks'
+        legacy_dir.mkdir()
+        legacy_link = legacy_dir / 'dup.log'
+        legacy_link.symlink_to(log2)
+        os.utime(log1, (1000, 1000))
+        os.utime(log2, (2000, 2000))
+
+        cands = unblocker.blocked_candidates(self.store)
+        target = next(c for c in cands if c['job_id'] == job_id)
+        diag = unblocker._collect_diagnostics(self.store, target, cands, self.sf_repo)
+
+        key1 = 'check:attempt-1-1000/check-1.log'
+        key2 = 'check:attempt-2-2000/check-1.log'
+        check_keys = [k for k in diag['logs'] if k.startswith('check:')]
+        self.assertEqual([key2, key1], check_keys)
+        self.assertIn('--- FAIL: TestAttemptOneFailure (0.11s)', diag['logs'][key1])
+        self.assertIn('shop_test.go:51: attempt 1 expected 409, got 200', diag['logs'][key1])
+        self.assertIn('--- FAIL: TestAttemptTwoFailure (0.22s)', diag['logs'][key2])
+        self.assertIn('shop_test.go:82: attempt 2 expected version 3, got 2', diag['logs'][key2])
+        self.assertLessEqual(len(diag['logs'][key1]), 3600)
+        self.assertLessEqual(len(diag['logs'][key2]), 3600)
+
+        # Distinct legacy `attempt-*/checks/*.log` newer than attempt-1 is included with attempt-scoped label.
+        legacy_real = legacy_dir / 'legacy.log'
+        legacy_real.write_text(
+            '--- FAIL: TestLegacyLayout (0.05s)\n    legacy_test.go:9: boom\n' + trailing_noise,
+            encoding='utf-8',
+        )
+        os.utime(legacy_real, (3000, 3000))
+        diag_legacy = unblocker._collect_diagnostics(self.store, target, cands, self.sf_repo)
+        legacy_key = 'check:attempt-2-2000/checks/legacy.log'
+        self.assertEqual([legacy_key, key2], [k for k in diag_legacy['logs'] if k.startswith('check:')])
+        self.assertIn('--- FAIL: TestLegacyLayout (0.05s)', diag_legacy['logs'][legacy_key])
+
 
 if __name__ == '__main__':
     unittest.main()
