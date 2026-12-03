@@ -32,7 +32,7 @@ def _read_params(args):
     raw = getattr(args, 'params', None)
     if raw:
         data = json.loads(raw)
-    elif getattr(args, 'stdin', False) or not sys.stdin.isatty():
+    elif getattr(args, 'stdin', False):
         text = sys.stdin.read().strip()
         data = json.loads(text) if text else {}
     else:
