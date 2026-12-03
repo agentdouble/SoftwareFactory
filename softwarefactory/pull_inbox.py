@@ -523,7 +523,7 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, 
             status = 'done'
             try:
                 if type(agent) in providers.ADAPTERS.values():
-                    with sandbox_env.worker_cache_env() as extra_env:
+                    with sandbox_env.worker_cache_env(repo=repo) as extra_env:
                         outcome = agent.invoke(
                             'merge-resolver', prompt, tree, output, deadline, lock_fd, model, extra_env=extra_env
                         )

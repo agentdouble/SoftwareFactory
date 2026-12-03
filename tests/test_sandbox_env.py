@@ -1728,6 +1728,44 @@ class SandboxEnvTest(unittest.TestCase):
             with prepared_sandbox(self.repo) as sandbox_env:
                 self.assertNotIn('npm_config_cache', sandbox_env)
 
+    def test_sandbox_and_worker_expose_loopback_test_database_url_only(self):
+        project_url = 'postgresql://marcelina_test:marcelina-test@127.0.0.1:5432/marcelina_test?sslmode=disable'
+        env_url = 'postgres://env_test:pass@localhost:5432/env_test?sslmode=disable'
+        remote_url = 'postgresql://prod:secret@db.example.com:5432/prod?sslmode=require'
+
+        with patch.dict(os.environ, {'TEST_DATABASE_URL': env_url}, clear=False):
+            with prepared_sandbox(self.repo, repo=self.repo) as sandbox_env:
+                self.assertEqual(env_url, sandbox_env.get('TEST_DATABASE_URL'))
+            with worker_cache_env(repo=self.repo) as worker_env:
+                self.assertEqual(env_url, worker_env.get('TEST_DATABASE_URL'))
+
+        # Non-loopback host must never be forwarded from os.environ or repo env files
+        with patch.dict(os.environ, {'TEST_DATABASE_URL': remote_url}, clear=False):
+            with prepared_sandbox(self.repo, repo=self.repo) as sandbox_env:
+                self.assertNotIn('TEST_DATABASE_URL', sandbox_env)
+            with worker_cache_env(repo=self.repo) as worker_env:
+                self.assertNotIn('TEST_DATABASE_URL', worker_env)
+
+        # Repo-local .env.test.local takes precedence over os.environ and works from detached worktrees
+        (self.repo / '.env.test.local').write_text(f'export TEST_DATABASE_URL="{project_url}"\n', encoding='utf-8')
+        checkout = self.root / 'detached-checkout'
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        git(self.repo, 'worktree', 'add', '--detach', checkout, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', checkout))
+
+        with patch.dict(os.environ, {'TEST_DATABASE_URL': env_url}, clear=False):
+            with prepared_sandbox(checkout, repo=checkout) as sandbox_env:
+                self.assertEqual(project_url, sandbox_env.get('TEST_DATABASE_URL'))
+            with worker_cache_env(repo=checkout) as worker_env:
+                self.assertEqual(project_url, worker_env.get('TEST_DATABASE_URL'))
+
+        # Non-loopback value in .env.test.local is rejected
+        (self.repo / '.env.test.local').write_text(f'TEST_DATABASE_URL={remote_url}\n', encoding='utf-8')
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TEST_DATABASE_URL', None)
+            with prepared_sandbox(checkout, repo=self.repo) as sandbox_env:
+                self.assertNotIn('TEST_DATABASE_URL', sandbox_env)
+
 
 if __name__ == '__main__':
     unittest.main()

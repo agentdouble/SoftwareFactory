@@ -1459,7 +1459,7 @@ class Factory:
                             if evidence.get('state') == 'failed':
                                 images = [*images, *(p for p in evidence.get('captures', []) if Path(p).is_file())]
                 if role in WRITE_ROLES:
-                    with sandbox_env.worker_cache_env() as extra_env:
+                    with sandbox_env.worker_cache_env(repo=profile.get('repo')) as extra_env:
                         result = agent.invoke(*args, on_spawn=spawned, images=images, extra_env=extra_env)
                 else:
                     result = agent.invoke(*args, on_spawn=spawned, images=images)

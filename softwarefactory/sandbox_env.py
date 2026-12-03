@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 import time
+from urllib.parse import urlparse
 
 from .process import execute, git
 from .storage import FactoryError
@@ -817,12 +818,86 @@ def normalize_command(command, *, checkout=None):
     return args
 
 
+_LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+_TEST_ENV_FILES = ('.env.test.local', '.env.test', '.env')
+
+
+def _loopback_test_database_url(raw):
+    text = str(raw or '').strip()
+    if not text or any(ch in text for ch in ('\r', '\n', '\0')):
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ('postgres', 'postgresql'):
+        return None
+    host = (parsed.hostname or '').strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        return None
+    return text
+
+
+def _read_env_file_value(path, key):
+    try:
+        raw = Path(path).read_text(encoding='utf-8')
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if stripped.startswith('export '):
+            stripped = stripped[7:].strip()
+        if '=' not in stripped:
+            continue
+        name, val = stripped.split('=', 1)
+        if name.strip() != key:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        return val
+    return None
+
+
+def resolve_test_database_url(repo=None):
+    if repo:
+        candidates = []
+        try:
+            repo_path = Path(repo).expanduser().resolve()
+            candidates.append(repo_path)
+            try:
+                common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
+                common = (repo_path / common).resolve() if not common.is_absolute() else common.resolve()
+                if common.name == '.git' and common.parent not in candidates:
+                    candidates.append(common.parent)
+            except FactoryError:
+                pass
+        except OSError:
+            candidates = []
+        for base in candidates:
+            for filename in _TEST_ENV_FILES:
+                candidate_file = base / filename
+                if not candidate_file.is_file():
+                    continue
+                val = _read_env_file_value(candidate_file, 'TEST_DATABASE_URL')
+                safe = _loopback_test_database_url(val)
+                if safe:
+                    return safe
+    return _loopback_test_database_url(os.environ.get('TEST_DATABASE_URL'))
+
+
 def base_env():
-    return {
+    env = {
         k: os.environ[k]
         for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'GOPATH', 'GOMODCACHE')
         if k in os.environ
     }
+    safe_test_db = _loopback_test_database_url(os.environ.get('TEST_DATABASE_URL'))
+    if safe_test_db:
+        env['TEST_DATABASE_URL'] = safe_test_db
+    return env
 
 
 def _prepare_writable_npm_cache(scratch):
@@ -883,6 +958,9 @@ def prepared_sandbox(checkout, *, repo=None):
     root = Path(checkout).resolve()
     env = base_env()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    test_db_url = resolve_test_database_url(repo)
+    if test_db_url:
+        env['TEST_DATABASE_URL'] = test_db_url
     scratch = None
     linked = []
     try:
@@ -899,13 +977,17 @@ def prepared_sandbox(checkout, *, repo=None):
 
 
 @contextmanager
-def worker_cache_env():
+def worker_cache_env(repo=None):
     """Provide writable isolated build caches in /tmp for write-role agents without polluting the git worktree."""
     scratch = Path(tempfile.mkdtemp(prefix='sfactory-agent-cache-'))
     try:
-        yield {
+        extra = {
             'PYTHONDONTWRITEBYTECODE': '1',
             **_populate_cache_dirs(scratch),
         }
+        test_db_url = resolve_test_database_url(repo)
+        if test_db_url:
+            extra['TEST_DATABASE_URL'] = test_db_url
+        yield extra
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
