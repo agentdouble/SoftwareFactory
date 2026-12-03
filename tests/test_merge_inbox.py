@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -48,6 +49,8 @@ class MergeInboxTest(unittest.TestCase):
                 mergeable=True,
                 base=dict(ref='dev', repo=dict(full_name=self.slug)),
             )
+        self.enterContext(patch.dict(os.environ, {}, clear=False))
+        os.environ.pop('SF_GITHUB_CHECK_TIMEOUT', None)
         self.enterContext(patch('softwarefactory.pull_inbox.origin', return_value=(str(self.repo), self.slug)))
         self.enterContext(patch('softwarefactory.pull_inbox.api', side_effect=self.api))
         self.enterContext(patch('softwarefactory.pull_inbox.gh', side_effect=self.gh))
@@ -345,6 +348,97 @@ class MergeInboxTest(unittest.TestCase):
             'Contrôle GitHub toujours en attente · sandbox (IN_PROGRESS) · https://github.com/test/shop/runs/99',
             row['detail'],
         )
+
+    def test_default_github_check_timeout_allows_ci_past_old_180s_limit(self):
+        self.assertEqual(600.0, pull_inbox.GITHUB_CHECK_POLL_TIMEOUT)
+        clock = [1000.0]
+        sleeps = []
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        def dynamic_checks():
+            if clock[0] - 1000.0 < 210.0:
+                return [
+                    dict(
+                        name='backend',
+                        status='IN_PROGRESS',
+                        detailsUrl='https://github.com/test/shop/runs/210',
+                    )
+                ]
+            return [dict(name='backend', status='COMPLETED', conclusion='SUCCESS')]
+
+        self.checks = dynamic_checks
+        self.queue(1)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch('softwarefactory.pull_inbox.time.monotonic', side_effect=lambda: clock[0]),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=fake_sleep),
+        ):
+            os.environ.pop('SF_GITHUB_CHECK_TIMEOUT', None)
+            self.drain()
+
+        self.assertEqual([1], [n for n, _ in self.merges])
+        self.assertEqual(['merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertEqual([pull_inbox.GITHUB_CHECK_POLL_INTERVAL] * 42, sleeps)
+        self.assertEqual(210.0, sum(sleeps))
+
+    def test_github_check_timeout_env_override_and_fallback(self):
+        with patch.dict(os.environ, {'SF_GITHUB_CHECK_TIMEOUT': '15'}):
+            self.assertEqual(15.0, pull_inbox._github_check_poll_timeout())
+
+        for invalid in ('', '   ', 'abc', '0', '-5', 'nan', 'inf', '-inf'):
+            with self.subTest(invalid=invalid):
+                with patch.dict(os.environ, {'SF_GITHUB_CHECK_TIMEOUT': invalid}):
+                    self.assertEqual(pull_inbox.GITHUB_CHECK_POLL_TIMEOUT, pull_inbox._github_check_poll_timeout())
+
+        self.checks = [
+            dict(
+                name='backend',
+                status='IN_PROGRESS',
+                detailsUrl='https://github.com/test/shop/runs/15',
+            )
+        ]
+        clock = [500.0]
+        sleeps = []
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        self.queue(1)
+        with (
+            patch.dict(os.environ, {'SF_GITHUB_CHECK_TIMEOUT': '15'}),
+            patch('softwarefactory.pull_inbox.time.monotonic', side_effect=lambda: clock[0]),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=fake_sleep),
+        ):
+            self.drain()
+
+        self.assertEqual([], self.merges)
+        self.assertEqual([5.0, 5.0, 5.0], sleeps)
+        row, = merge_queue.entries(self.store, self.slug)
+        self.assertEqual('blocked', row['state'])
+        self.assertEqual(
+            'Contrôle GitHub toujours en attente · backend (IN_PROGRESS) · https://github.com/test/shop/runs/15',
+            row['detail'],
+        )
+
+        clock[0] = 600.0
+        sleeps.clear()
+        self.queue(2)
+        with (
+            patch.dict(os.environ, {'SF_GITHUB_CHECK_TIMEOUT': 'nan'}),
+            patch.object(pull_inbox, 'GITHUB_CHECK_POLL_TIMEOUT', 8.0),
+            patch('softwarefactory.pull_inbox.time.monotonic', side_effect=lambda: clock[0]),
+            patch('softwarefactory.pull_inbox.time.sleep', side_effect=fake_sleep),
+        ):
+            self.drain()
+
+        self.assertEqual([], self.merges)
+        self.assertEqual([5.0, 3.0], sleeps)
+        rows = merge_queue.entries(self.store, self.slug)
+        self.assertEqual(['blocked', 'blocked'], [r['state'] for r in rows])
 
     def test_verify_pr_for_merge_retries_transient_busy_claim_until_unlocked(self):
         from softwarefactory.storage import Busy

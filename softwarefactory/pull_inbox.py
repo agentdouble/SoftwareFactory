@@ -1,6 +1,8 @@
 import json
-import tempfile
+import math
+import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
@@ -64,7 +66,7 @@ def tracked_job(store, url):
 CONFLICT_MARKERS = ('<<<<<<<', '=======', '>>>>>>>')
 SF_CONFLICT_EMAIL = 'agent@softwarefactory.local'
 SF_CONFLICT_MARKER = '(conflits résolus par SoftwareFactory)'
-GITHUB_CHECK_POLL_TIMEOUT = 180.0
+GITHUB_CHECK_POLL_TIMEOUT = 600.0
 GITHUB_CHECK_POLL_INTERVAL = 5.0
 
 
@@ -822,8 +824,20 @@ def _classify_github_check(check):
     return ('failed', name, state, url)
 
 
+def _github_check_poll_timeout():
+    raw = os.environ.get('SF_GITHUB_CHECK_TIMEOUT', '').strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = None
+        if parsed is not None and math.isfinite(parsed) and parsed > 0:
+            return parsed
+    return float(GITHUB_CHECK_POLL_TIMEOUT)
+
+
 def _wait_for_github_checks(repo, slug, item, accepted_bases):
-    deadline = time.monotonic() + GITHUB_CHECK_POLL_TIMEOUT
+    deadline = time.monotonic() + _github_check_poll_timeout()
     while True:
         checks = json.loads(
             gh(
