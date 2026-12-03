@@ -166,6 +166,224 @@ class SandboxEnvTest(unittest.TestCase):
             self.assertIn('pass 2', output)
             self.assertIn('fail 0', output)
 
+    def test_normalize_command_rewrites_npm_and_npx_prefix_exec_and_rebases_paths(self):
+        frontend = self.repo / 'frontend'
+        (frontend / 'src' / 'components' / 'formations').mkdir(parents=True)
+        (frontend / 'scripts').mkdir(parents=True)
+        (frontend / 'src' / 'App.test.tsx').write_text('// test\n')
+        (frontend / 'src' / 'components' / 'formations' / 'FormationMediaCover.test.tsx').write_text('// test\n')
+        (frontend / 'vitest.config.ts').write_text('export default {};\n')
+        (frontend / 'scripts' / 'check.mjs').write_text('// check\n')
+        (frontend / 'run-local.sh').write_text('#!/bin/sh\nexit 0\n')
+        (self.repo / '-dashpkg').mkdir()
+        (self.repo / 'scripts').mkdir()
+        (self.repo / 'scripts' / 'root-only.mjs').write_text('// root\n')
+        (self.repo / 'scripts' / 'root-vitest.config.ts').write_text('export default {};\n')
+        # Root entries with the same names as runner subcommands / non-path flag values must not trigger false aborts.
+        (self.repo / 'run').mkdir()
+        (self.repo / 'json').write_text('{}\n')
+        outside = self.root / 'outside-dir'
+        outside.mkdir()
+
+        # Backward compatibility when checkout=None.
+        raw_vitest = [
+            'npm', '--prefix', 'frontend', 'exec', '--',
+            'vitest', 'run', 'src/components/formations/FormationMediaCover.test.tsx',
+        ]
+        self.assertEqual(raw_vitest, normalize_command(raw_vitest))
+
+        # Rewrites across npm/npx prefix flag spellings, subcommands, -c/--call, leading env, and extra flags.
+        rewrites = [
+            (
+                raw_vitest,
+                ['env', '-C', 'frontend', 'npm', 'exec', '--',
+                 'vitest', 'run', 'src/components/formations/FormationMediaCover.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix=frontend', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '-C', 'frontend', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix', 'frontend', 'x', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'x', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', 'exec', '--prefix', 'frontend', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npx', '--prefix', 'frontend', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npx', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npx', '--prefix=frontend', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npx', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix', 'frontend', 'exec', '-c', 'vitest run'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '-c', 'vitest run'],
+            ),
+            (
+                ['npm', '--prefix', 'frontend', 'exec', '--call=vitest run'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--call=vitest run'],
+            ),
+            (
+                ['env', 'CI=1', 'npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'env', 'CI=1', 'npm', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['/opt/homebrew/bin/npm', '--cache', '/tmp/npm-cache', '--prefix', 'frontend',
+                 'exec', '-p', 'vitest', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', '/opt/homebrew/bin/npm', '--cache', '/tmp/npm-cache',
+                 'exec', '-p', 'vitest', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix', str(frontend), 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', 'vitest', 'run', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix', '-dashpkg', 'exec', '--', 'vitest', 'run'],
+                ['env', '-C', './-dashpkg', 'npm', 'exec', '--', 'vitest', 'run'],
+            ),
+            # Rebasing repo-root-relative paths pointing inside target_dir while preserving target_dir-relative paths
+            # and non-path pattern/reporter/environment flags.
+            (
+                [
+                    'npm', '--prefix', 'frontend', 'exec', '--',
+                    'vitest', 'run',
+                    'frontend/src/App.test.tsx',
+                    'src/components/formations/FormationMediaCover.test.tsx',
+                    '--config=frontend/vitest.config.ts',
+                    '--root', 'frontend',
+                    '-t', 'frontend',
+                    '--testNamePattern=frontend',
+                    '-g', 'scripts',
+                    '--grep=scripts',
+                    '--reporter', 'json',
+                    '--reporter=json',
+                    '--environment', 'scripts',
+                    '--mode', 'scripts',
+                ],
+                [
+                    'env', '-C', 'frontend', 'npm', 'exec', '--',
+                    'vitest', 'run',
+                    'src/App.test.tsx',
+                    'src/components/formations/FormationMediaCover.test.tsx',
+                    '--config=vitest.config.ts',
+                    '--root', '.',
+                    '-t', 'frontend',
+                    '--testNamePattern=frontend',
+                    '-g', 'scripts',
+                    '--grep=scripts',
+                    '--reporter', 'json',
+                    '--reporter=json',
+                    '--environment', 'scripts',
+                    '--mode', 'scripts',
+                ],
+            ),
+            (
+                ['npm', '--prefix', 'frontend', 'exec', '--', 'frontend/scripts/check.mjs', 'frontend/src/App.test.tsx'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', 'scripts/check.mjs', 'src/App.test.tsx'],
+            ),
+            (
+                ['npm', '--prefix', 'frontend', 'exec', '--', './frontend/run-local.sh'],
+                ['env', '-C', 'frontend', 'npm', 'exec', '--', './run-local.sh'],
+            ),
+        ]
+        for original, expected in rewrites:
+            rewritten = normalize_command(original, checkout=self.repo)
+            self.assertEqual(expected, rewritten, f'mismatch for {original!r}')
+            self.assertTrue(command_uses_node(rewritten), f'command_uses_node should stay True for {rewritten!r}')
+
+        # Cases that must be preserved untouched.
+        preserved = [
+            ['npm', '--prefix', 'frontend', 'run', 'test'],
+            ['npm', '--prefix', 'frontend', 'test'],
+            ['npm', '--prefix', 'frontend', 'ci'],
+            ['npm', '--prefix', 'frontend', 'install'],
+            ['npm', 'exec', '--', 'vitest', 'run', '--prefix', 'frontend'],
+            ['npm', 'exec', '--', 'vitest', 'run', '-C', 'frontend'],
+            ['npx', 'vitest', 'run', '--prefix', 'frontend'],
+            ['npm', '--prefix', '.', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'missing-dir', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', '../outside-dir', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', '-w', 'web', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', '--workspace', 'web', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', '--workspace=web', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', '--workspaces', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', 'exec', '-w', 'web', '--', 'vitest', 'run'],
+            ['npx', '--prefix', 'frontend', '--workspace=web', 'vitest', 'run'],
+            ['env', '-C', 'frontend', 'npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run'],
+            ['env', '-Cfrontend', 'npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run'],
+            ['env', '--chdir', 'frontend', 'npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run'],
+            ['env', '--chdir=frontend', 'npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run'],
+            ['./bin/npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run'],
+            ['npm', '--prefix', 'frontend', 'exec', '--', 'node', 'scripts/root-only.mjs'],
+            ['npm', '--prefix', 'frontend', 'exec', '--', 'scripts/root-only.mjs'],
+            ['npm', '--prefix', 'frontend', 'exec', '--', 'vitest', 'run', '--config=scripts/root-vitest.config.ts'],
+            ['npm', '--', '--prefix', 'frontend', 'exec', 'vitest'],
+        ]
+        for cmd in preserved:
+            self.assertEqual(cmd, normalize_command(cmd, checkout=self.repo), f'should preserve {cmd!r}')
+
+    def test_sandbox_check_executes_npm_prefix_exec_inside_prefix_directory(self):
+        frontend = self.repo / 'frontend'
+        bin_dir = frontend / 'node_modules' / '.bin'
+        (frontend / 'src').mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+        (frontend / 'package.json').write_text(json.dumps({'name': 'demo-frontend', 'version': '1.0.0'}) + '\n')
+        (frontend / 'vitest.config.ts').write_text('export default { test: { environment: "jsdom" } };\n')
+        (frontend / 'src' / 'App.test.tsx').write_text('// test\n')
+        probe_bin = bin_dir / 'print-cwd'
+        probe_bin.write_text(
+            '#!/bin/sh\n'
+            'echo "PROBE_PWD=$(pwd)"\n'
+            'if [ -f vitest.config.ts ]; then echo "PROBE_CONFIG=found"; else echo "PROBE_CONFIG=missing"; fi\n'
+            'echo "PROBE_ARGS=$*"\n'
+        )
+        probe_bin.chmod(0o755)
+
+        check = ['npm', '--prefix', 'frontend', 'exec', '--', 'print-cwd', 'frontend/src/App.test.tsx']
+        captured = []
+        dispatch_log = self.root / 'npm-prefix-dispatch.log'
+        with (self.root / 'lock').open('a') as lock:
+            with (
+                patch('softwarefactory.checks.execute', side_effect=lambda cmd, *a, **kw: captured.append(list(cmd))),
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'),
+            ):
+                sandbox_check(self.repo, check, dispatch_log, None, lock.fileno())
+        self.assertEqual(
+            ['--', 'env', '-C', 'frontend', 'npm', 'exec', '--', 'print-cwd', 'src/App.test.tsx'],
+            captured[0][3:],
+        )
+
+        if shutil.which('npm'):
+            run_log = self.root / 'npm-prefix-real.log'
+            normalized = normalize_command(check, checkout=self.repo)
+            with prepared_sandbox(self.repo) as env, (self.root / 'lock').open('a') as lock:
+                execute(normalized, self.repo, run_log, None, lock.fileno(), env=env)
+            output = run_log.read_text()
+            self.assertIn(f'PROBE_PWD={frontend.resolve()}', output)
+            self.assertIn('PROBE_CONFIG=found', output)
+            self.assertIn('PROBE_ARGS=src/App.test.tsx', output)
+
+        if shutil.which('npx'):
+            npx_log = self.root / 'npx-prefix-real.log'
+            npx_normalized = normalize_command(
+                ['npx', '--prefix', 'frontend', 'print-cwd', 'frontend/src/App.test.tsx'],
+                checkout=self.repo,
+            )
+            with prepared_sandbox(self.repo) as env, (self.root / 'lock').open('a') as lock:
+                execute(npx_normalized, self.repo, npx_log, None, lock.fileno(), env=env)
+            npx_output = npx_log.read_text()
+            self.assertIn(f'PROBE_PWD={frontend.resolve()}', npx_output)
+            self.assertIn('PROBE_CONFIG=found', npx_output)
+            self.assertIn('PROBE_ARGS=src/App.test.tsx', npx_output)
+
     def test_base_env_preserves_go_module_cache_vars(self):
         with patch.dict(
             os.environ,

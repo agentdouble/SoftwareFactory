@@ -81,11 +81,15 @@ def request_repair(error, plan, diagnose):
         'can be handled by existing tasks:\n'
         '- If the fix fits strictly inside the existing allowed files of those tasks, set expand_files: [].\n'
         '- If the fix only requires adding a few extra files (such as a test file or helper module) to one or more '
-        'existing tasks WITHOUT changing acceptance criteria, frozen proof expectations, or task decomposition, '
+        'existing tasks WITHOUT changing acceptance criteria, frozen proof expectations, planned check commands, '
+        'or task decomposition, '
         'set replan: false, list those tasks in tasks, and return the extra files in '
         'expand_files: [{"task": "<task_id>", "files": ["path/to/file"]}]. Prefer expand_files over replan whenever possible.\n'
-        '- Choose replan: true (tasks: [], expand_files: []) ONLY when acceptance criteria, frozen proofs, or task structure must change.\n'
-        '- For an environmental or untestable blocker, return replan: false with tasks: [], expand_files: [] and explain the blocker.\n'
+        '- Choose replan: true (tasks: [], expand_files: []) ONLY when acceptance criteria, frozen proofs, '
+        'planned check commands (plan.checks), or task structure must change (for example, when a command in '
+        'plan.checks is misconfigured or uses wrong flags, paths, or working directory).\n'
+        '- Reserve replan: false with tasks: [], expand_files: [] ONLY for genuine external environmental or '
+        'untestable blockers that replanning tasks or plan.checks cannot fix, and explain the blocker.\n'
         'Do not edit files.\n'
         + json.dumps(plan, ensure_ascii=False) + '\n' + str(error)
     )

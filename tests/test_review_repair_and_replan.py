@@ -191,6 +191,9 @@ class ReviewRepairAndReplanTest(unittest.TestCase):
         self.assertIn('dossier.txt hors périmètre', str(ctx.exception))
         self.assertIn('replan: true', seen_prompts[0])
         self.assertIn('replan: false', seen_prompts[0])
+        self.assertIn('plan.checks', seen_prompts[0])
+        replan_line = next(line for line in seen_prompts[0].splitlines() if 'Choose replan: true' in line)
+        self.assertIn('plan.checks', replan_line)
 
         # replan omitted -> backwards compatible default False
         with self.assertRaises(RepairNeeded) as ctx:

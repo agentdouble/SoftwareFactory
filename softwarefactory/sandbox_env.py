@@ -19,7 +19,49 @@ NODE_TOOLS = frozenset({
 })
 _SHELL_EXECUTABLES = frozenset({'sh', 'bash', 'zsh', 'dash'})
 _INSTALL_SUBCOMMANDS = frozenset({'ci', 'install', 'i'})
-_PM_VALUE_FLAGS = frozenset({'--prefix', '--dir', '--cwd', '-C', '--config', '--loglevel', '--registry'})
+_PM_VALUE_FLAGS = frozenset({
+    '--prefix', '--dir', '--cwd', '-C', '--config', '--loglevel', '--registry',
+    '--cache', '--userconfig', '--globalconfig',
+})
+_NPM_VALUE_FLAGS = frozenset({
+    '--cache',
+    '--loglevel',
+    '--registry',
+    '--config',
+    '--userconfig',
+    '--globalconfig',
+    '--logs-dir',
+    '--location',
+    '--script-shell',
+    '--shell',
+    '--cafile',
+    '--node-options',
+})
+_NPM_EXEC_VALUE_FLAGS = _NPM_VALUE_FLAGS | frozenset({'-p', '--package', '-c', '--call'})
+_JS_SUBCOMMAND_RUNNERS = frozenset({
+    'vitest',
+    'playwright',
+    'cypress',
+    'next',
+    'nuxt',
+    'astro',
+    'prisma',
+    'drizzle-kit',
+    'storybook',
+    'svelte-kit',
+    'remix',
+    'react-router',
+})
+_NON_PATH_VALUE_FLAGS = frozenset({
+    '-t',
+    '--testNamePattern',
+    '-g',
+    '--grep',
+    '--reporter',
+    '--env',
+    '--environment',
+    '--mode',
+})
 _NODE_TEST_VALUE_FLAGS = frozenset({
     '--test-name-pattern',
     '--test-skip-pattern',
@@ -204,7 +246,7 @@ def command_uses_node(command):
             if token == '--':
                 idx += 1
                 break
-            if token in ('-u', '-C', '-S'):
+            if token in ('-u', '-C', '-S', '--chdir', '--unset', '--split-string'):
                 idx += 2
                 continue
             if token.startswith('-') or '=' in token:
@@ -519,6 +561,246 @@ def _expand_node_test_directories(args, checkout):
     return expanded
 
 
+def _env_sets_chdir(token):
+    if token == '-C' or token == '--chdir' or token.startswith('--chdir='):
+        return True
+    if token.startswith('-') and not token.startswith('--') and len(token) > 1:
+        for ch in token[1:]:
+            if ch == 'C':
+                return True
+            if ch in ('u', 'S', 'P'):
+                return False
+    return False
+
+
+def _skip_leading_env(args):
+    idx = 0
+    while idx < len(args) and Path(args[idx]).name.lower() == 'env':
+        env_exe = args[idx]
+        if '/' in env_exe and not Path(env_exe).is_absolute():
+            return None
+        idx += 1
+        while idx < len(args):
+            token = args[idx]
+            if token == '--':
+                idx += 1
+                break
+            if _env_sets_chdir(token):
+                return None
+            if token in ('-u', '-S', '-P', '--unset', '--split-string'):
+                idx += 2
+                continue
+            if token.startswith('-') or '=' in token:
+                idx += 1
+                continue
+            break
+    return idx if idx < len(args) else None
+
+
+def _is_workspace_flag(token):
+    return (
+        token in ('-w', '--workspace', '--workspaces', '-ws')
+        or token.startswith('--workspace=')
+        or token.startswith('--workspaces=')
+    )
+
+
+def _scan_npm_option_block(args, start, value_flags):
+    kept = []
+    prefix = None
+    idx = start
+    while idx < len(args):
+        token = args[idx]
+        if token == '--':
+            return kept, prefix, idx, True
+        if _is_workspace_flag(token):
+            return None
+        if token in ('--prefix', '-C'):
+            if idx + 1 >= len(args):
+                return None
+            prefix = args[idx + 1]
+            idx += 2
+            continue
+        if token.startswith('--prefix='):
+            prefix = token.split('=', 1)[1]
+            idx += 1
+            continue
+        if token in value_flags:
+            if idx + 1 >= len(args):
+                return None
+            kept.append(token)
+            kept.append(args[idx + 1])
+            idx += 2
+            continue
+        if token.startswith('-'):
+            kept.append(token)
+            idx += 1
+            continue
+        return kept, prefix, idx, False
+    return kept, prefix, idx, False
+
+
+def _path_exists(path):
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _rebase_exec_path(val, root, target_dir):
+    if not val:
+        return val
+    val_path = Path(val)
+    if val_path.is_absolute():
+        return val
+    if _path_exists(target_dir / val_path):
+        return val
+    if _path_exists(root / val_path):
+        try:
+            resolved = (root / val_path).resolve()
+        except OSError:
+            return val
+        if resolved == target_dir:
+            return '.'
+        if resolved.is_relative_to(target_dir):
+            return resolved.relative_to(target_dir).as_posix()
+        return None
+    return val
+
+
+def _rebase_exec_args(exec_args, root, target_dir):
+    if not exec_args:
+        return []
+    rebased = []
+    first = exec_args[0]
+    runner = Path(first).name.lower()
+    if '/' in first:
+        new_first = _rebase_exec_path(first, root, target_dir)
+        if new_first is None:
+            return None
+        if new_first != first and '/' not in new_first and new_first != '.':
+            new_first = f'./{new_first}'
+        rebased.append(new_first)
+    else:
+        rebased.append(first)
+
+    idx = 1
+    after_double_dash = False
+    while idx < len(exec_args):
+        token = exec_args[idx]
+        if (
+            idx == 1
+            and runner in _JS_SUBCOMMAND_RUNNERS
+            and token
+            and not token.startswith('-')
+            and '/' not in token
+            and '.' not in token
+        ):
+            rebased.append(token)
+            idx += 1
+            continue
+        if not after_double_dash:
+            if token == '--':
+                after_double_dash = True
+                rebased.append(token)
+                idx += 1
+                continue
+            if token in _NON_PATH_VALUE_FLAGS:
+                rebased.append(token)
+                if idx + 1 < len(exec_args):
+                    rebased.append(exec_args[idx + 1])
+                idx += 2
+                continue
+            if token.startswith('--') and '=' in token:
+                flag, val = token.split('=', 1)
+                if flag in _NON_PATH_VALUE_FLAGS:
+                    rebased.append(token)
+                else:
+                    new_val = _rebase_exec_path(val, root, target_dir)
+                    if new_val is None:
+                        return None
+                    rebased.append(f'{flag}={new_val}')
+                idx += 1
+                continue
+            if token.startswith('-'):
+                rebased.append(token)
+                idx += 1
+                continue
+        new_token = _rebase_exec_path(token, root, target_dir)
+        if new_token is None:
+            return None
+        if new_token != token and new_token.startswith('-') and not after_double_dash:
+            new_token = f'./{new_token}'
+        rebased.append(new_token)
+        idx += 1
+    return rebased
+
+
+def _normalize_npm_prefix_exec(args, checkout):
+    exe_idx = _skip_leading_env(args)
+    if exe_idx is None:
+        return args
+    exe_token = args[exe_idx]
+    exe = Path(exe_token).name.lower()
+    if exe not in ('npm', 'npx'):
+        return args
+    if '/' in exe_token and not Path(exe_token).is_absolute():
+        return args
+
+    if exe == 'npm':
+        pre = _scan_npm_option_block(args, exe_idx + 1, _NPM_VALUE_FLAGS)
+        if pre is None:
+            return args
+        pre_kept, pre_prefix, sub_idx, stopped_on_dd = pre
+        if stopped_on_dd or sub_idx >= len(args):
+            return args
+        subcmd = args[sub_idx]
+        if subcmd not in ('exec', 'x'):
+            return args
+        post = _scan_npm_option_block(args, sub_idx + 1, _NPM_EXEC_VALUE_FLAGS)
+        if post is None:
+            return args
+        post_kept, post_prefix, exec_idx, post_dd = post
+        prefix_val = post_prefix if post_prefix is not None else pre_prefix
+        npm_head = [*args[:exe_idx + 1], *pre_kept, subcmd, *post_kept]
+    else:
+        post = _scan_npm_option_block(args, exe_idx + 1, _NPM_EXEC_VALUE_FLAGS)
+        if post is None:
+            return args
+        post_kept, post_prefix, exec_idx, post_dd = post
+        prefix_val = post_prefix
+        npm_head = [*args[:exe_idx + 1], *post_kept]
+
+    if not prefix_val:
+        return args
+
+    try:
+        root = Path(checkout).resolve()
+        if not root.is_dir():
+            return args
+        prefix_path = Path(prefix_val)
+        target_dir = prefix_path.resolve() if prefix_path.is_absolute() else (root / prefix_path).resolve()
+        if not target_dir.is_dir() or not target_dir.is_relative_to(root) or target_dir == root:
+            return args
+    except OSError:
+        return args
+
+    if post_dd:
+        npm_head.append('--')
+        exec_args = args[exec_idx + 1:]
+    else:
+        exec_args = args[exec_idx:]
+
+    rebased_exec_args = _rebase_exec_args(exec_args, root, target_dir)
+    if rebased_exec_args is None:
+        return args
+
+    rel_prefix = target_dir.relative_to(root).as_posix()
+    if rel_prefix.startswith('-'):
+        rel_prefix = f'./{rel_prefix}'
+    return ['env', '-C', rel_prefix, *npm_head, *rebased_exec_args]
+
+
 def normalize_command(command, *, checkout=None):
     args = list(command)
     if (
@@ -530,7 +812,8 @@ def normalize_command(command, *, checkout=None):
         args.insert(2, '--disable-sandbox')
         return args
     if checkout is not None:
-        return _expand_node_test_directories(args, checkout)
+        args = _expand_node_test_directories(args, checkout)
+        args = _normalize_npm_prefix_exec(args, checkout)
     return args
 
 
