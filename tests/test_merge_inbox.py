@@ -530,3 +530,172 @@ class MergeInboxTest(unittest.TestCase):
         self.assertNotIn('Checks already executed and passed on this merge commit', prompt_without_checked)
         self.assertIn('executed directly as argv without a shell', prompt_without_checked)
         self.assertIn('node --test', prompt_without_checked)
+
+    def test_agent_review_uses_merge_queue_dir_for_worktree_and_cleans_up(self):
+        self.factory.register('shop', self.repo)
+        pr = copy.deepcopy(self.pulls[1])
+        pr['base']['sha'] = self.base
+        item = dict(number=1, slug=self.slug, project='shop', provider='claude', effort='medium', model='')
+        merge_root = merge_queue.directory(self.store, self.slug).resolve()
+        self.assertFalse(merge_root.exists())
+        lock_path = self.repo.parent / 'agent-review-worktree.lock'
+
+        reviewer_trees = []
+        check_calls = []
+
+        class RecordingReviewer:
+            def invoke(self_reviewer, role, prompt, tree, out, deadline, fd, model):
+                self.assertEqual('merge-reviewer', role)
+                self.assertTrue(tree.is_dir())
+                self.assertTrue((tree / 'feature-1').is_file())
+                self.assertTrue(tree.is_relative_to(merge_root))
+                self.assertTrue(tree.is_relative_to(self.store.home))
+                self.assertEqual(merge_root, tree.parent.parent)
+                self.assertTrue(tree.parent.name.startswith('sfactory-merge-'))
+                reviewer_trees.append(tree)
+                return dict(approve=True, reason='Revue OK', checks=[['true']], findings=[])
+
+        def fake_sandbox_check(checkout, command, log, deadline, lock_fd, repo=None):
+            self.assertTrue(checkout.is_dir())
+            self.assertTrue((checkout / 'feature-1').is_file())
+            self.assertTrue(checkout.is_relative_to(merge_root))
+            self.assertTrue(checkout.is_relative_to(self.store.home))
+            check_calls.append((checkout, command))
+
+        with lock_path.open('a') as lock:
+            with (
+                patch('softwarefactory.pull_inbox.providers.adapter', return_value=RecordingReviewer()),
+                patch('softwarefactory.pull_inbox.sandbox_check', side_effect=fake_sandbox_check),
+            ):
+                reason = pull_inbox.agent_review(
+                    self.store,
+                    self.repo,
+                    str(self.repo),
+                    item,
+                    pr,
+                    lock.fileno(),
+                    base_sha=self.base,
+                )
+
+        self.assertEqual('Revue OK', reason)
+        self.assertEqual(1, len(reviewer_trees))
+        self.assertEqual([(reviewer_trees[0], ['true'])], check_calls)
+        self.assertFalse(reviewer_trees[0].exists())
+        self.assertFalse(reviewer_trees[0].parent.exists())
+        self.assertEqual([], list(merge_root.glob('sfactory-merge-*')))
+        self.assertTrue((merge_root / 'pr-1').is_dir())
+
+    def test_resolve_conflicts_uses_merge_queue_dir_for_worktree_and_cleans_up(self):
+        remote = self.repo.parent / 'conflict-remote.git'
+        work = self.repo.parent / 'conflict-work'
+        git(self.repo.parent, 'init', '--bare', remote)
+        work.mkdir()
+        git(work, 'init', '-b', 'dev')
+        git(work, 'config', 'user.name', 'Test')
+        git(work, 'config', 'user.email', 'test@example.invalid')
+        (work / 'notes.txt').write_text('header\nbase\n')
+        git(work, 'add', 'notes.txt')
+        git(work, 'commit', '-m', 'base')
+        base_sha = git(work, 'rev-parse', 'HEAD')
+        git(work, 'remote', 'add', 'origin', str(remote))
+        git(work, 'push', '-u', 'origin', 'dev')
+
+        git(work, 'switch', '-c', 'feat/conflict-1', base_sha)
+        (work / 'notes.txt').write_text('header\nfrom-pr\n')
+        git(work, 'add', 'notes.txt')
+        git(work, 'commit', '-m', 'pr change')
+        pr_head = git(work, 'rev-parse', 'HEAD')
+        git(work, 'push', 'origin', 'feat/conflict-1')
+
+        git(work, 'switch', 'dev')
+        (work / 'notes.txt').write_text('header\nfrom-dev\n')
+        git(work, 'add', 'notes.txt')
+        git(work, 'commit', '-m', 'dev change')
+        dev_head = git(work, 'rev-parse', 'HEAD')
+        git(work, 'push', 'origin', 'dev')
+
+        self.factory.register('conflict-shop', work, [['true']])
+        pr_number = 10
+        pr = dict(
+            number=pr_number,
+            title='Conflict PR',
+            state='open',
+            draft=False,
+            merged=False,
+            mergeable=False,
+            html_url=f'https://github.com/{self.slug}/pull/{pr_number}',
+            head=dict(ref='feat/conflict-1', sha=pr_head, repo=dict(full_name=self.slug)),
+            base=dict(ref='dev', sha=dev_head, repo=dict(full_name=self.slug)),
+        )
+        item = dict(
+            number=pr_number,
+            slug=self.slug,
+            project='conflict-shop',
+            head=pr_head,
+            provider='claude',
+            effort='medium',
+            model='',
+        )
+        merge_root = merge_queue.directory(self.store, self.slug).resolve()
+        merge_root.mkdir(parents=True, exist_ok=True)
+        lock_path = merge_root / 'lock'
+        lock_path.write_text('')
+        existing_pr_dir = merge_root / 'pr-99'
+        existing_pr_dir.mkdir()
+
+        resolver_trees = []
+        check_calls = []
+
+        class RecordingResolver:
+            def invoke(self_resolver, role, prompt, tree, out, deadline, fd, model):
+                self.assertEqual('merge-resolver', role)
+                self.assertTrue(tree.is_dir())
+                self.assertTrue(tree.is_relative_to(merge_root))
+                self.assertTrue(tree.is_relative_to(self.store.home))
+                self.assertEqual(merge_root, tree.parent.parent)
+                self.assertTrue(tree.parent.name.startswith('sfactory-conflict-'))
+                self.assertIn('<<<<<<<', (tree / 'notes.txt').read_text())
+                (tree / 'notes.txt').write_text('header\nfrom-dev\nfrom-pr\n')
+                resolver_trees.append(tree)
+                return dict(resolved=True, summary='Conflit résolu')
+
+        def fake_sandbox_check(checkout, command, log, deadline, lock_fd, repo=None):
+            self.assertTrue(checkout.is_dir())
+            self.assertTrue(checkout.is_relative_to(merge_root))
+            self.assertTrue(checkout.is_relative_to(self.store.home))
+            check_calls.append((checkout, command))
+
+        def fake_api(repo, path, payload=None, *, method=None, pages=False):
+            self.assertEqual(f'repos/{self.slug}/pulls/{pr_number}', path)
+            updated = copy.deepcopy(pr)
+            updated['head']['sha'] = git(remote, 'rev-parse', 'refs/heads/feat/conflict-1')
+            updated['mergeable'] = True
+            return updated
+
+        with lock_path.open('a') as lock:
+            with (
+                patch('softwarefactory.pull_inbox.providers.adapter', return_value=RecordingResolver()),
+                patch('softwarefactory.pull_inbox.sandbox_check', side_effect=fake_sandbox_check),
+                patch('softwarefactory.pull_inbox.api', side_effect=fake_api),
+            ):
+                refreshed, new_head, summary = pull_inbox.resolve_conflicts(
+                    self.store,
+                    work,
+                    str(remote),
+                    item,
+                    pr,
+                    lock.fileno(),
+                    base_sha=dev_head,
+                )
+
+        self.assertEqual('Conflit résolu', summary)
+        self.assertEqual(git(remote, 'rev-parse', 'refs/heads/feat/conflict-1'), new_head)
+        self.assertEqual(new_head, refreshed['head']['sha'])
+        self.assertEqual(1, len(resolver_trees))
+        self.assertEqual([(resolver_trees[0], ['true'])], check_calls)
+        self.assertFalse(resolver_trees[0].exists())
+        self.assertFalse(resolver_trees[0].parent.exists())
+        self.assertEqual([], list(merge_root.glob('sfactory-conflict-*')))
+        self.assertTrue(lock_path.exists())
+        self.assertTrue(existing_pr_dir.is_dir())
+        self.assertTrue((merge_root / f'pr-{pr_number}').is_dir())

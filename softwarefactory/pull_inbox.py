@@ -426,6 +426,12 @@ def _dev_delta_is_disjoint(store, remote, job, current_base, pr_head, *, pr_numb
             temp_ctx.cleanup()
 
 
+def _merge_tempdir(store, slug, prefix):
+    parent = merge_queue.directory(store, slug)
+    parent.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+
+
 def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None):
     head_info = pr.get('head') or {}
     base_info = pr.get('base') or {}
@@ -445,8 +451,8 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, 
 
     profile, model = _item_profile(store, repo, item)
     deadline = deadline_for(profile)
-    with tempfile.TemporaryDirectory(prefix='sfactory-conflict-') as temp:
-        root = Path(temp)
+    with _merge_tempdir(store, item['slug'], 'sfactory-conflict-') as temp:
+        root = Path(temp).resolve()
         bare, tree = root / 'objects.git', root / 'checkout'
         git(root, 'init', '--bare', bare)
         git(bare, 'fetch', '--no-tags', remote, resolved_base, head_sha)
@@ -655,8 +661,8 @@ def _already_checked_context(already_checked):
 
 
 def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None, already_checked=()):
-    with tempfile.TemporaryDirectory(prefix='sfactory-merge-') as temp:
-        root = Path(temp)
+    with _merge_tempdir(store, item['slug'], 'sfactory-merge-') as temp:
+        root = Path(temp).resolve()
         bare, tree = root / 'objects.git', root / 'checkout'
         git(root, 'init', '--bare', bare)
         head = pr['head']['sha']
