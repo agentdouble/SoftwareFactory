@@ -15,6 +15,7 @@ import time
 from .process import (
     execute,
     git,
+    has_active_repo_sandbox_check,
     reap_checkout_processes,
     reap_inactive_repo_processes,
 )
@@ -31,6 +32,7 @@ from .storage import FactoryError
 DEFAULT_CHECK_TIMEOUT = 600
 _STORE_HOME_SUBDIRS = frozenset({'runs', 'merge-runs', 'qa'})
 _CHECK_LOCK_POLL_INTERVAL = 0.2
+_ACTIVE_SANDBOX_POLL_INTERVAL = 1.0
 _ACTIVE_CHECK_LOCKS = threading.local()
 
 _ZERO_TEST_PATTERNS = (
@@ -313,6 +315,19 @@ def sandbox_check(checkout, check, log, deadline, lock_fd, *, repo=None, check_t
                 for path in (log, checkout)
                 if (job_id := _infer_job_id(store_home, path))
             ))
+            while has_active_repo_sandbox_check(
+                store_home,
+                repo,
+                exclude_dirs=(checkout,),
+                skip_jobs=current_jobs,
+            ):
+                if deadline is None:
+                    time.sleep(_ACTIVE_SANDBOX_POLL_INTERVAL)
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FactoryError('temps maximal atteint')
+                time.sleep(min(_ACTIVE_SANDBOX_POLL_INTERVAL, remaining))
             reap_inactive_repo_processes(
                 store_home,
                 repo,

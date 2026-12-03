@@ -1,5 +1,6 @@
 from bisect import bisect_left
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1009,6 +1010,165 @@ def reap_inactive_repo_processes(
         return reaped
     except Exception:
         return set()
+
+
+_SANDBOX_SCRATCH_PREFIX = '.sfactory-sandbox-'
+
+
+def _lock_file_held(lock_path, lock_held_fn):
+    try:
+        return bool(lock_held_fn(lock_path))
+    except OSError:
+        return False
+
+
+def _iter_subdirs(directory):
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield entry
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def _has_sandbox_scratch_dir(checkout_dir):
+    if os.path.islink(checkout_dir):
+        return False
+    return any(entry.name.startswith(_SANDBOX_SCRATCH_PREFIX) for entry in _iter_subdirs(checkout_dir))
+
+
+def _is_excluded_path(path, excluded):
+    if not excluded:
+        return False
+    norm = os.path.normpath(str(path)).rstrip(os.sep)
+    _, has_excluded = _path_match_state(norm, (), excluded, exact_dirs=(norm,))
+    return has_excluded
+
+
+def _collect_run_sandbox_checkouts(job_dir, excluded):
+    found = []
+    for run_entry in _iter_subdirs(job_dir):
+        if not run_entry.name.startswith(('attempt-', 'pr-')):
+            continue
+        for sub_entry in _iter_subdirs(run_entry.path):
+            if sub_entry.name == 'proofs':
+                for stage_entry in _iter_subdirs(sub_entry.path):
+                    for proof_entry in _iter_subdirs(stage_entry.path):
+                        checkout_path = os.path.join(proof_entry.path, 'checkout')
+                        if not _is_excluded_path(checkout_path, excluded) and _has_sandbox_scratch_dir(checkout_path):
+                            found.append(checkout_path)
+                continue
+            if not _is_excluded_path(sub_entry.path, excluded) and _has_sandbox_scratch_dir(sub_entry.path):
+                found.append(sub_entry.path)
+    return found
+
+
+def _collect_merge_sandbox_checkouts(merge_dir, excluded):
+    found = []
+    for temp_entry in _iter_subdirs(merge_dir):
+        if not temp_entry.name.startswith('sfactory-'):
+            continue
+        checkout_path = os.path.join(temp_entry.path, 'checkout')
+        if not _is_excluded_path(checkout_path, excluded) and _has_sandbox_scratch_dir(checkout_path):
+            found.append(checkout_path)
+    return found
+
+
+def has_active_repo_sandbox_check(store_home, repo, *, exclude_dirs=(), skip_jobs=()):
+    try:
+        if not store_home or not repo:
+            return False
+        raw_home = Path(store_home).expanduser()
+        home_path = raw_home.resolve()
+        db_path = home_path / 'factory.sqlite3'
+        if not db_path.is_file():
+            return False
+        job_rows = _read_job_repo_rows(db_path)
+        if not job_rows:
+            return False
+
+        from .monitor import lock_held
+        from .sandbox_env import canonical_repo_root
+
+        excluded = _normalized_roots(exclude_dirs)
+        skip_set = {str(job_id) for job_id in skip_jobs if job_id}
+        target_repo = None
+        repo_cache = {}
+        same_repo_jobs = []
+        same_repo_slugs = set()
+
+        for job_id, raw_profile in job_rows:
+            try:
+                profile = json.loads(raw_profile)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(profile, dict):
+                continue
+            raw_repo = profile.get('repo')
+            if not raw_repo:
+                continue
+            if target_repo is None:
+                target_repo = canonical_repo_root(repo)
+                repo_cache[str(repo)] = target_repo
+            raw_repo_key = str(raw_repo)
+            if raw_repo_key not in repo_cache:
+                repo_cache[raw_repo_key] = canonical_repo_root(raw_repo_key)
+            if repo_cache[raw_repo_key] != target_repo:
+                continue
+            raw_slug = profile.get('github_origin')
+            if isinstance(raw_slug, str) and raw_slug.strip():
+                same_repo_slugs.add(raw_slug.strip().casefold())
+            if not isinstance(job_id, str) or not job_id or job_id in skip_set:
+                continue
+            if job_id in ('.', '..') or os.sep in job_id or (os.altsep and os.altsep in job_id):
+                continue
+            same_repo_jobs.append(job_id)
+
+        candidate_checkouts = []
+        runs_dir = home_path / 'runs'
+        if runs_dir.is_dir():
+            for job_id in same_repo_jobs:
+                job_dir = runs_dir / job_id
+                if job_dir.parent != runs_dir or not _lock_file_held(job_dir / 'lock', lock_held):
+                    continue
+                candidate_checkouts.extend(_collect_run_sandbox_checkouts(job_dir, excluded))
+
+        merge_runs_dir = home_path / 'merge-runs'
+        if merge_runs_dir.is_dir():
+            for slug in sorted(same_repo_slugs):
+                merge_dir = merge_runs_dir / hashlib.sha256(slug.encode()).hexdigest()
+                if not _lock_file_held(merge_dir / 'lock', lock_held):
+                    continue
+                candidate_checkouts.extend(_collect_merge_sandbox_checkouts(merge_dir, excluded))
+
+        if not candidate_checkouts:
+            return False
+
+        candidate_paths = []
+        for checkout_path in candidate_checkouts:
+            candidate_paths.append(checkout_path)
+            if raw_home != home_path:
+                try:
+                    candidate_paths.append(raw_home / Path(checkout_path).relative_to(home_path))
+                except ValueError:
+                    pass
+        exact_dirs = _normalized_roots(candidate_paths)
+        if not exact_dirs:
+            return False
+
+        rows = _snapshot_process_table()
+        cwds = _snapshot_process_cwds()
+        if not rows and not cwds:
+            return False
+        protected_pids, _ = _protected_pids_and_pgids(rows)
+        flags = _matching_process_flags(rows, cwds, exact_dirs=exact_dirs, excluded=excluded)
+        return _has_unprotected_stale_match(flags, protected_pids)
+    except Exception:
+        return False
 
 
 def execute(command, cwd, logfile, deadline, lock_fd, prompt=None, env=None, *, on_spawn=None):

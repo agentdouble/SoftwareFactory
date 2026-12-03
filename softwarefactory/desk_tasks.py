@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import merge_queue, pause, providers, pull_inbox, usage
 from .engine import Factory
+from .monitor import lock_held
 from .process import git
 from .storage import FactoryError
 from .time_budget import deadline_for
@@ -142,13 +143,32 @@ def main(home, action, *args):
         from . import kanban
 
         repo, slug = args
+        processed = 0
         try:
-            merge_queue.drain(factory.store, slug, lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd))
+            processed = merge_queue.drain(
+                factory.store,
+                slug,
+                lambda row, fd: pull_inbox.merge(factory.store, repo, row, fd),
+                max_items=1,
+            )
         except KeyboardInterrupt:
             interrupted = True
         finally:
             if not interrupted:
-                kanban.dispatch_next(factory)
+                dispatch_result = kanban.dispatch_next(factory)
+                raw_launched = (
+                    dispatch_result.get('merges_launched')
+                    if isinstance(dispatch_result, dict)
+                    else ()
+                )
+                launched_slugs = {str(item).casefold() for item in (raw_launched or ())}
+                if (
+                    processed > 0
+                    and slug.casefold() not in launched_slugs
+                    and merge_queue.has_pending(factory.store, slug)
+                    and not lock_held(merge_queue.directory(factory.store, slug) / 'lock')
+                ):
+                    launch(factory.store, 'merge', repo, slug)
     elif action == 'ideas':
         from . import ideas
         from .storage import Busy

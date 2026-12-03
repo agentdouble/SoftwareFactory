@@ -35,6 +35,7 @@ from softwarefactory.process import (
     execute,
     failure_excerpt_text,
     git,
+    has_active_repo_sandbox_check,
     reap_checkout_processes,
     reap_inactive_repo_processes,
     reap_stale_job_processes,
@@ -3167,6 +3168,271 @@ class SandboxEnvTest(unittest.TestCase):
             ],
             reap_invocations,
         )
+
+    def test_has_active_repo_sandbox_check_fast_path_filters_and_active_matches(self):
+        import sqlite3
+
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        worktree = self.root / 'marcelina-wt'
+        git(self.repo, 'worktree', 'add', '--detach', worktree, 'HEAD')
+        self.addCleanup(lambda: git(self.repo, 'worktree', 'remove', '--force', worktree))
+
+        other_repo = self.root / 'formable'
+        other_repo.mkdir()
+        git(other_repo, 'init', '-b', 'dev')
+        git(other_repo, 'config', 'user.name', 'Test')
+        git(other_repo, 'config', 'user.email', 'test@example.invalid')
+        git(other_repo, 'commit', '--allow-empty', '-m', 'base')
+
+        # Missing factory.sqlite3 or empty jobs table returns False without inspecting processes.
+        empty_home = self.root / 'empty-active-check'
+        empty_home.mkdir()
+        store = Store(self.root / 'active-check-state')
+        with patch('softwarefactory.process._snapshot_process_table', side_effect=AssertionError('ps called')), \
+                patch('softwarefactory.process._snapshot_process_cwds', side_effect=AssertionError('lsof called')):
+            self.assertFalse(has_active_repo_sandbox_check(empty_home, self.repo))
+            self.assertFalse(has_active_repo_sandbox_check(store.home, self.repo))
+
+        sibling_id = '517f1e8c000000000000000000000001'
+        wt_id = 'a89923a0000000000000000000000002'
+        unlocked_id = 'd2b58b17000000000000000000000003'
+        current_id = 'd79e5680000000000000000000000004'
+        other_id = '38c32702000000000000000000000005'
+        slug = 'Org/Marcelina'
+        other_slug = 'Org/Formable'
+
+        with store.connection() as db:
+            for jid, proj, repo_path, origin_slug in (
+                (sibling_id, 'marcelina', str(self.repo), slug),
+                (wt_id, 'marcelina-wt', str(worktree), slug),
+                (unlocked_id, 'marcelina', str(self.repo), slug),
+                (current_id, 'marcelina', str(self.repo), slug),
+                (other_id, 'formable', str(other_repo), other_slug),
+            ):
+                db.execute(
+                    'INSERT INTO jobs(id, project, source, request, profile, base, state) VALUES (?,?,?,?,?,?,?)',
+                    (
+                        jid,
+                        proj,
+                        f'src-{jid}',
+                        'req',
+                        json.dumps({'repo': repo_path, 'github_origin': origin_slug}),
+                        'deadbeef',
+                        'running',
+                    ),
+                )
+
+        runs = store.home / 'runs'
+        sibling_integration = runs / sibling_id / 'pr-8-100' / 'integration'
+        sibling_integration.mkdir(parents=True)
+        # Non-directory .sfactory-sandbox-* file, symlinked dir, and nested node_modules dir must be ignored.
+        (sibling_integration / '.sfactory-sandbox-file').write_text('not a dir')
+        symlink_target = self.root / 'external-scratch'
+        symlink_target.mkdir()
+        (sibling_integration / '.sfactory-sandbox-link').symlink_to(symlink_target)
+        (sibling_integration / 'node_modules' / '.sfactory-sandbox-nested').mkdir(parents=True)
+
+        unlocked_verify = runs / unlocked_id / 'attempt-1-100' / 'verify'
+        (unlocked_verify / '.sfactory-sandbox-unlocked').mkdir(parents=True)
+
+        current_verify = runs / current_id / 'attempt-3-100' / 'verify'
+        (current_verify / '.sfactory-sandbox-current').mkdir(parents=True)
+
+        other_verify = runs / other_id / 'attempt-1-100' / 'verify'
+        (other_verify / '.sfactory-sandbox-other').mkdir(parents=True)
+
+        other_merge_dir = store.home / 'merge-runs' / hashlib.sha256(other_slug.casefold().encode()).hexdigest()
+        other_merge_checkout = other_merge_dir / 'sfactory-merge-1' / 'checkout'
+        (other_merge_checkout / '.sfactory-sandbox-other-merge').mkdir(parents=True)
+        other_merge_lock = (other_merge_dir / 'lock').open('a')
+        self.addCleanup(other_merge_lock.close)
+        fcntl.flock(other_merge_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lambda: fcntl.flock(other_merge_lock, fcntl.LOCK_UN))
+
+        # Fast path: locked sibling has no real direct .sfactory-sandbox-* dir; unlocked / skip_jobs / other repo ignored;
+        # no ps/lsof invocation and no lock file created for unlocked_id.
+        with store.claim(sibling_id), store.claim(current_id), store.claim(other_id), \
+                patch('softwarefactory.process._snapshot_process_table', side_effect=AssertionError('ps called')), \
+                patch('softwarefactory.process._snapshot_process_cwds', side_effect=AssertionError('lsof called')):
+            self.assertFalse(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=(current_id,)))
+        self.assertFalse((runs / unlocked_id / 'lock').exists())
+
+        # Create real .sfactory-sandbox-* in sibling pr-8-100/integration.
+        (sibling_integration / '.sfactory-sandbox-live').mkdir()
+
+        # Excluded checkout still hits fast path without calling ps/lsof.
+        with store.claim(sibling_id), \
+                patch('softwarefactory.process._snapshot_process_table', side_effect=AssertionError('ps called')), \
+                patch('softwarefactory.process._snapshot_process_cwds', side_effect=AssertionError('lsof called')):
+            self.assertFalse(
+                has_active_repo_sandbox_check(
+                    store.home,
+                    self.repo,
+                    exclude_dirs=(sibling_integration,),
+                    skip_jobs=(current_id,),
+                )
+            )
+
+        # Abandoned .sfactory-sandbox-* with no live unprotected process returns False.
+        idle_rows = [
+            (1, 0, 1, '/sbin/launchd'),
+            (400, 1, 400, 'python3 -m unittest'),
+            (500, 400, 500, f'sf worker {sibling_integration}'),
+            (900, 1, 900, f'{unlocked_verify}/bin/server'),
+        ]
+        with store.claim(sibling_id), \
+                patch('softwarefactory.process._snapshot_process_table', return_value=idle_rows), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value={500: str(sibling_integration)}), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500):
+            self.assertFalse(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=(current_id,)))
+
+        # Live matching process (cmdline and cwd) in locked sibling pr-*/integration returns True.
+        cmd_rows = [
+            *idle_rows,
+            (20415, 1, 20415, f'{sibling_integration}/.sfactory-sandbox-live/go-tmp/b001/exe/server --port 8096'),
+        ]
+        with store.claim(sibling_id), \
+                patch('softwarefactory.process._snapshot_process_table', return_value=cmd_rows), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value={}), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500):
+            self.assertTrue(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=(current_id,)))
+
+        with store.claim(sibling_id), \
+                patch('softwarefactory.process._snapshot_process_table', return_value=[(1, 0, 1, '/sbin/launchd'), (20416, 1, 20416, 'node tests/run.mjs')]), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value={20416: str(sibling_integration / 'web')}), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500):
+            self.assertTrue(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=(current_id,)))
+
+        # Proof checkout under detached worktree sibling job also matches via canonical_repo_root.
+        proof_checkout = runs / wt_id / 'attempt-1-200' / 'proofs' / 'candidate' / 'p1' / 'checkout'
+        (proof_checkout / '.sfactory-sandbox-proof').mkdir(parents=True)
+        with store.claim(wt_id), \
+                patch('softwarefactory.process._snapshot_process_table', return_value=[(20500, 1, 20500, f'{proof_checkout}/bin/test')]), \
+                patch('softwarefactory.process._snapshot_process_cwds', return_value={}), \
+                patch('softwarefactory.process.os.getpid', return_value=500), \
+                patch('softwarefactory.process.os.getpgrp', return_value=500):
+            self.assertTrue(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=(current_id,)))
+
+        # Locked merge-runs/<hash>/sfactory-*/checkout matches even when all same-repo jobs are in skip_jobs.
+        merge_dir = store.home / 'merge-runs' / hashlib.sha256(slug.casefold().encode()).hexdigest()
+        merge_checkout = merge_dir / 'sfactory-merge-abc' / 'checkout'
+        (merge_checkout / '.sfactory-sandbox-merge').mkdir(parents=True)
+        all_same_repo_jobs = (sibling_id, wt_id, unlocked_id, current_id)
+        # Unlocked merge-dir -> fast path False.
+        with patch('softwarefactory.process._snapshot_process_table', side_effect=AssertionError('ps called')), \
+                patch('softwarefactory.process._snapshot_process_cwds', side_effect=AssertionError('lsof called')):
+            self.assertFalse(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=all_same_repo_jobs))
+        self.assertFalse((merge_dir / 'lock').exists())
+
+        merge_lock = (merge_dir / 'lock').open('a')
+        self.addCleanup(merge_lock.close)
+        fcntl.flock(merge_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch('softwarefactory.process._snapshot_process_table', return_value=[(20600, 1, 20600, f'{merge_checkout}/bin/server')]), \
+                    patch('softwarefactory.process._snapshot_process_cwds', return_value={}), \
+                    patch('softwarefactory.process.os.getpid', return_value=500), \
+                    patch('softwarefactory.process.os.getpgrp', return_value=500):
+                self.assertTrue(has_active_repo_sandbox_check(store.home, self.repo, skip_jobs=all_same_repo_jobs))
+                self.assertFalse(
+                    has_active_repo_sandbox_check(
+                        store.home,
+                        self.repo,
+                        exclude_dirs=(merge_checkout,),
+                        skip_jobs=all_same_repo_jobs,
+                    )
+                )
+        finally:
+            fcntl.flock(merge_lock, fcntl.LOCK_UN)
+
+        # Fail-open on unexpected exceptions.
+        with patch('softwarefactory.process._read_job_repo_rows', side_effect=sqlite3.OperationalError('locked')):
+            self.assertFalse(has_active_repo_sandbox_check(store.home, self.repo))
+
+    def test_sandbox_check_waits_for_active_legacy_sandbox_and_times_out(self):
+        git(self.repo, 'commit', '--allow-empty', '-m', 'base')
+        store = Store(self.root / 'wait-state')
+        current_id = 'd79e568048a842779177ebecd36ecc5e'
+        checkout = store.home / 'runs' / current_id / 'attempt-3' / 'verify'
+        checkout.mkdir(parents=True)
+        log = store.home / 'runs' / current_id / 'attempt-3' / 'check-4.log'
+        digest = hashlib.sha256(str(self.repo.resolve()).encode('utf-8')).hexdigest()[:32]
+        repo_lock_file = store.home / 'check-locks' / f'{digest}.lock'
+
+        events = []
+        poll_results = iter([True, True, False])
+        clock = [100.0]
+        sleeps = []
+
+        def fake_active(home_arg, repo_arg, *, exclude_dirs=(), skip_jobs=()):
+            held = False
+            with repo_lock_file.open('r+') as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held = True
+                else:
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+            events.append(('poll', Path(home_arg), str(repo_arg), tuple(Path(d) for d in exclude_dirs), tuple(skip_jobs), held))
+            return next(poll_results)
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        with (self.root / 'wait.lock').open('a') as lock, \
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                patch('softwarefactory.checks._ACTIVE_SANDBOX_POLL_INTERVAL', 1.0), \
+                patch('softwarefactory.checks.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('softwarefactory.checks.time.sleep', side_effect=fake_sleep), \
+                patch('softwarefactory.checks.has_active_repo_sandbox_check', side_effect=fake_active), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', side_effect=lambda *a, **kw: events.append(('reap',)) or set()), \
+                patch('softwarefactory.checks.reap_checkout_processes', return_value=set()), \
+                patch('softwarefactory.checks.execute', side_effect=lambda *a, **kw: events.append(('execute',))):
+            sandbox_check(checkout, ['true'], log, clock[0] + 10.0, lock.fileno(), repo=str(self.repo))
+
+        self.assertEqual([1.0, 1.0], sleeps)
+        self.assertEqual(['poll', 'poll', 'poll', 'reap', 'execute'], [e[0] for e in events])
+        self.assertEqual(
+            (store.home, str(self.repo), (checkout,), (current_id,), True),
+            events[0][1:],
+        )
+
+        # Deadline expiry raises FactoryError('temps maximal atteint') without reaping or executing.
+        clock[0] = 200.0
+        timeout_sleeps = []
+
+        def fake_timeout_sleep(delay):
+            timeout_sleeps.append(delay)
+            clock[0] += delay
+
+        with (self.root / 'wait.lock').open('a') as lock, \
+                patch('softwarefactory.checks._ACTIVE_SANDBOX_POLL_INTERVAL', 1.0), \
+                patch('softwarefactory.checks.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('softwarefactory.checks.time.sleep', side_effect=fake_timeout_sleep), \
+                patch('softwarefactory.checks.has_active_repo_sandbox_check', return_value=True), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', side_effect=AssertionError('reap must not run')), \
+                patch('softwarefactory.checks.execute', side_effect=AssertionError('execute must not run')):
+            with self.assertRaises(FactoryError) as ctx:
+                sandbox_check(checkout, ['true'], log, 202.5, lock.fileno(), repo=str(self.repo))
+        self.assertEqual('temps maximal atteint', str(ctx.exception))
+        self.assertEqual([1.0, 1.0, 0.5], timeout_sleeps)
+
+        # Unbounded deadline (None) polls with _ACTIVE_SANDBOX_POLL_INTERVAL until cleared.
+        unbounded_sleeps = []
+        unbounded_results = iter([True, False])
+        with (self.root / 'wait.lock').open('a') as lock, \
+                patch('softwarefactory.checks._sandbox_exec_path', return_value='/usr/bin/sandbox-exec'), \
+                patch('softwarefactory.checks._ACTIVE_SANDBOX_POLL_INTERVAL', 1.0), \
+                patch('softwarefactory.checks.time.sleep', side_effect=unbounded_sleeps.append), \
+                patch('softwarefactory.checks.has_active_repo_sandbox_check', side_effect=lambda *a, **kw: next(unbounded_results)), \
+                patch('softwarefactory.checks.reap_inactive_repo_processes', return_value=set()), \
+                patch('softwarefactory.checks.reap_checkout_processes', return_value=set()), \
+                patch('softwarefactory.checks.execute', return_value=None):
+            sandbox_check(checkout, ['true'], log, None, lock.fileno(), repo=str(self.repo))
+        self.assertEqual([1.0], unbounded_sleeps)
 
 
 if __name__ == '__main__':

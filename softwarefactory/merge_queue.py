@@ -46,26 +46,40 @@ def update_head(store, seq, head):
         db.execute('UPDATE merge_queue SET head=? WHERE seq=?', (head, seq))
 
 
-def drain(store, slug, merge):
+def _next_pending_row(db, store, slug):
     from . import pause
 
+    rows = db.execute(
+        """SELECT * FROM merge_queue WHERE slug=? AND state IN ('queued','working')
+                        ORDER BY seq""",
+        (slug.casefold(),),
+    ).fetchall()
+    return next(
+        (r for r in rows if not pause.is_pr_paused(store, r['slug'], r['number'], project=r['project'])),
+        None,
+    )
+
+
+def has_pending(store, slug):
+    with store.connection() as db:
+        return _next_pending_row(db, store, slug) is not None
+
+
+def drain(store, slug, merge, *, max_items=None):
+    if max_items is not None and max_items <= 0:
+        return 0
     root = directory(store, slug)
     root.mkdir(parents=True, exist_ok=True)
+    processed = 0
     with (root / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         while True:
+            if max_items is not None and processed >= max_items:
+                return processed
             with store.connection() as db:
-                rows = db.execute(
-                    """SELECT * FROM merge_queue WHERE slug=? AND state IN ('queued','working')
-                                    ORDER BY seq""",
-                    (slug.casefold(),),
-                ).fetchall()
-                row = next(
-                    (r for r in rows if not pause.is_pr_paused(store, r['slug'], r['number'], project=r['project'])),
-                    None,
-                )
+                row = _next_pending_row(db, store, slug)
                 if row is None:
-                    return
+                    return processed
                 db.execute("UPDATE merge_queue SET state='working' WHERE seq=?", (row['seq'],))
             try:
                 detail = merge(dict(row), lock.fileno())
@@ -74,6 +88,7 @@ def drain(store, slug, merge):
                 state, detail = 'blocked', str(exc)
             with store.connection() as db:
                 db.execute('UPDATE merge_queue SET state=?,detail=? WHERE seq=?', (state, detail, row['seq']))
+            processed += 1
 
 
 def cancel_prs(store, slug, numbers):

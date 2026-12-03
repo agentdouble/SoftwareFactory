@@ -875,3 +875,182 @@ class MergeInboxTest(unittest.TestCase):
         self.assertTrue(lock_path.exists())
         self.assertTrue(existing_pr_dir.is_dir())
         self.assertTrue((merge_root / f'pr-{pr_number}').is_dir())
+
+    def test_drain_max_items_and_has_pending_ignore_paused_prs(self):
+        from softwarefactory import pause
+
+        self.factory.register('shop', self.repo, [['true']])
+        job_2 = self.factory.submit('shop', 'PR 2 job', 'pr-2-job')
+        self.store.record(
+            job_2,
+            'pr_opened',
+            self.pulls[2]['html_url'],
+            state='pr_opened',
+            candidate=self.pulls[2]['head']['sha'],
+        )
+        self.assertFalse(merge_queue.has_pending(self.store, self.slug))
+        self.queue(1)
+        self.queue(2)
+        self.queue(3)
+        self.assertTrue(merge_queue.has_pending(self.store, 'TEST/SHOP'))
+
+        # max_items <= 0 exits immediately without touching the queue or invoking merge.
+        called = []
+        self.assertEqual(0, merge_queue.drain(self.store, self.slug, lambda row, fd: called.append(row['number']), max_items=0))
+        self.assertEqual(0, merge_queue.drain(self.store, self.slug, lambda row, fd: called.append(row['number']), max_items=-2))
+        self.assertEqual([], called)
+        self.assertEqual(['queued', 'queued', 'queued'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+        # max_items=1 processes only PR #1 and leaves PR #2 and #3 queued.
+        processed = merge_queue.drain(
+            self.store,
+            self.slug,
+            lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd),
+            max_items=1,
+        )
+        self.assertEqual(1, processed)
+        self.assertEqual([1], [n for n, _ in self.merges])
+        self.assertEqual(['merged', 'queued', 'queued'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        self.assertTrue(merge_queue.has_pending(self.store, self.slug))
+
+        # Blocked item still counts as processed so a single worker exits after 1 PR.
+        pause.pause_job(self.factory, job_2, stop=False, sync_kanban=False, pr_numbers=[2])
+        self.pulls[3]['mergeable'] = False
+        processed_blocked = merge_queue.drain(
+            self.store,
+            self.slug,
+            lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd),
+            max_items=1,
+        )
+        self.assertEqual(1, processed_blocked)
+        self.assertEqual(['merged', 'queued', 'blocked'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+        # Only paused PR #2 remains -> has_pending is False and drain returns 0.
+        self.assertFalse(merge_queue.has_pending(self.store, self.slug))
+        self.assertEqual(0, merge_queue.drain(self.store, self.slug, lambda row, fd: 'ok', max_items=1))
+
+        # Unpausing PR #2 restores has_pending and lets drain finish the queue.
+        pause.unpause_job(self.factory, job_2, dispatch=False, sync_kanban=False)
+        self.assertTrue(merge_queue.has_pending(self.store, self.slug))
+        self.assertEqual(
+            1,
+            merge_queue.drain(
+                self.store,
+                self.slug,
+                lambda item, fd: pull_inbox.merge(self.store, self.repo, item, fd),
+            ),
+        )
+        self.assertFalse(merge_queue.has_pending(self.store, self.slug))
+        self.assertEqual(['merged', 'merged', 'blocked'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+
+    def test_desk_tasks_merge_recycles_after_each_pr_and_guards_relaunch(self):
+        import fcntl
+        from softwarefactory import desk_tasks, pause
+
+        self.factory.register('shop', self.repo, [['true']])
+        self.queue(1)
+        self.queue(2)
+        self.queue(3)
+
+        # 1. Standalone mode (dispatch_next returns None): processes 1 PR and relaunches fresh merge worker.
+        with (
+            patch('softwarefactory.kanban.dispatch_next', return_value=None) as dispatch_mock,
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        dispatch_mock.assert_called_once()
+        self.assertEqual([1], [n for n, _ in self.merges])
+        self.assertEqual(['merged', 'queued', 'queued'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        launch_mock.assert_called_once()
+        self.assertEqual(('merge', str(self.repo), self.slug), launch_mock.call_args.args[1:])
+
+        # 2. When dispatch_next already launched slug (case-insensitive), do not double-launch.
+        with (
+            patch('softwarefactory.kanban.dispatch_next', return_value={'merges_launched': ['Test/Shop']}),
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        self.assertEqual([1, 2], [n for n, _ in self.merges])
+        self.assertEqual(['merged', 'merged', 'queued'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        launch_mock.assert_not_called()
+
+        # 3. Last PR in queue -> queue becomes empty -> do not relaunch.
+        with (
+            patch('softwarefactory.kanban.dispatch_next', return_value={'merges_launched': []}),
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        self.assertEqual([1, 2, 3], [n for n, _ in self.merges])
+        self.assertEqual(['merged', 'merged', 'merged'], [r['state'] for r in merge_queue.entries(self.store, self.slug)])
+        launch_mock.assert_not_called()
+
+        # 4. Remaining PR paused -> do not relaunch.
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='queued', detail='' WHERE number IN (1, 2)")
+        job_2 = self.factory.submit('shop', 'Paused PR 2', 'paused-pr-2')
+        self.store.record(
+            job_2,
+            'pr_opened',
+            self.pulls[2]['html_url'],
+            state='pr_opened',
+            candidate=self.pulls[2]['head']['sha'],
+        )
+        pause.pause_job(self.factory, job_2, stop=False, sync_kanban=False, pr_numbers=[2])
+        with (
+            patch('softwarefactory.pull_inbox.merge', return_value='ok') as merge_mock,
+            patch('softwarefactory.kanban.dispatch_next', return_value=None),
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        self.assertEqual([1], [call.args[2]['number'] for call in merge_mock.call_args_list])
+        launch_mock.assert_not_called()
+
+        # 5. Another worker already holds merge-runs/<hash>/lock during finally -> do not relaunch.
+        pause.unpause_job(self.factory, job_2, dispatch=False, sync_kanban=False)
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='queued', detail='' WHERE number IN (1, 2)")
+        held_lock = (merge_queue.directory(self.store, self.slug) / 'lock').open('a')
+        self.addCleanup(held_lock.close)
+
+        def acquire_during_dispatch(_factory):
+            fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return None
+
+        try:
+            with (
+                patch('softwarefactory.pull_inbox.merge', return_value='ok'),
+                patch('softwarefactory.kanban.dispatch_next', side_effect=acquire_during_dispatch),
+                patch('softwarefactory.desk_tasks.launch') as launch_mock,
+            ):
+                desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        finally:
+            fcntl.flock(held_lock, fcntl.LOCK_UN)
+        launch_mock.assert_not_called()
+
+        # 6. KeyboardInterrupt -> neither dispatch_next nor launch is invoked.
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='queued', detail='' WHERE number IN (1, 2)")
+        with (
+            patch('softwarefactory.pull_inbox.merge', side_effect=KeyboardInterrupt()),
+            patch('softwarefactory.kanban.dispatch_next') as dispatch_mock,
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        dispatch_mock.assert_not_called()
+        launch_mock.assert_not_called()
+
+        # 7. Empty/no-op drain (processed == 0) does not relaunch even if a PR appears during dispatch_next.
+        with self.store.connection() as db:
+            db.execute("UPDATE merge_queue SET state='merged', detail='done'")
+
+        def requeue_during_dispatch(_factory):
+            with self.store.connection() as db:
+                db.execute("UPDATE merge_queue SET state='queued', detail='' WHERE number=2")
+            return None
+
+        with (
+            patch('softwarefactory.kanban.dispatch_next', side_effect=requeue_during_dispatch),
+            patch('softwarefactory.desk_tasks.launch') as launch_mock,
+        ):
+            desk_tasks.main(str(self.store.home), 'merge', str(self.repo), self.slug)
+        launch_mock.assert_not_called()
