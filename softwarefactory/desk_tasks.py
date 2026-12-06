@@ -170,7 +170,7 @@ def main(home, action, *args):
                 ):
                     launch(factory.store, 'merge', repo, slug)
     elif action == 'ideas':
-        from . import ideas
+        from . import full_auto, ideas, kanban
         from .storage import Busy
 
         try:
@@ -179,7 +179,10 @@ def main(home, action, *args):
         except (Busy, FactoryError):
             pass
         except KeyboardInterrupt:
-            pass
+            interrupted = True
+        finally:
+            if not interrupted and full_auto.is_enabled(factory.store, args[0]):
+                kanban.dispatch_next(factory)
     elif action == 'refine_idea':
         from . import ideas, kanban
         from .storage import Busy

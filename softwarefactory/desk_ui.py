@@ -11,7 +11,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import Button, Frame, Label, RadioList, TextArea
 
-from . import allocation, merge_queue, providers, pull_inbox
+from . import allocation, branches, merge_queue, providers, pull_inbox
 from .activity import activity_line, project_activity
 from .desk_keyboard import message_keys, modified_keys
 from .desk_state import agent_name, agent_text
@@ -47,13 +47,15 @@ SLASH_COMMANDS = (
     ('/projet', 'Changer ou renommer le projet courant', False),
     ('/new', 'Démarrer une nouvelle demande', False),
     ('/reprendre', 'Reprendre la demande en cours ou en échec', False),
-    ('/merge-agent', 'Revue agent puis fusion sur dev (ex: /merge-agent 2 3)', True),
+    ('/merge-agent', 'Revue agent puis fusion sur la branche cible (ex: /merge-agent 2 3)', True),
     ('/modifier', 'Demander une modification sur une PR (ex: /modifier #12 …)', True),
     ('/qa', 'Lancer un audit QA proactif sur le projet', False),
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
     ('/pause', 'Mettre en pause ou reprendre ce projet (ou toute la factory)', False),
     ('/auto-merge', 'Activer ou couper le merge automatique (In Progress → Merge)', False),
+    ('/full-auto', 'Activer ou couper le mode full-auto (idées → tâche → PR → merge)', True),
+    ('/branche', 'Choisir ou créer la branche cible du projet (ex: /branche sf ou /branche dev)', True),
     ('/allocation', 'Régler le nombre d’agents alloués (tâches, workers, débloqueurs)', False),
     ('/bug', 'Signaler un bug échappé et lancer sa correction', True),
 )
@@ -213,13 +215,14 @@ class Workspace:
         return 'Sélectionner une demande (/demandes) ou viser une PR, ex. /modifier #12 …'
 
     def _format_merge_hint(self):
-        eligible = [pr for pr in self.desk.prs if pr.get('base') == 'dev']
+        target = self.desk.target_branch()
+        eligible = [pr for pr in self.desk.prs if branches.is_mergeable_base_branch(pr.get('base'))]
         if eligible:
             numbers = ', '.join(f"#{pr['number']}" for pr in eligible[:8])
-            return f'PR ouvertes sur dev : {numbers} · saisir les numéros puis Entrée'
+            return f'PR ouvertes éligibles ({target}) : {numbers} · saisir les numéros puis Entrée'
         if not self.desk.slug:
             return 'Aucun dépôt GitHub associé'
-        return 'Indiquer les numéros de PR ciblant dev, par exemple /merge-agent 2 3'
+        return f'Indiquer les numéros de PR ciblant {target}, par exemple /merge-agent 2 3'
 
     def _show_merge_hint(self):
         self.notice = self._format_merge_hint()
@@ -349,12 +352,18 @@ class Workspace:
                 info = self.desk.pause_info()
                 suffix = ' · EN PAUSE (globale)' if info and info['scope'] == 'all' else (' · EN PAUSE' if info else '')
                 auto_info = self.desk.auto_merge_info()
-                auto_suffix = (
-                    ' · AUTO-MERGE (global)'
-                    if auto_info and auto_info['scope'] == 'all'
-                    else (' · AUTO-MERGE' if auto_info else '')
-                )
-                return f'Coordinateur · {self.state}{suffix}{auto_suffix}'
+                full_auto_on = self.desk.is_full_auto()
+                target_branch = self.desk.target_branch()
+                branch_suffix = f' · [{target_branch}]' if target_branch != branches.DEV else ''
+                if full_auto_on:
+                    auto_suffix = ' · FULL-AUTO'
+                else:
+                    auto_suffix = (
+                        ' · AUTO-MERGE (global)'
+                        if auto_info and auto_info['scope'] == 'all'
+                        else (' · AUTO-MERGE' if auto_info else '')
+                    )
+                return f'Coordinateur · {self.state}{branch_suffix}{suffix}{auto_suffix}'
 
             self.view = HSplit(
                 [
@@ -723,8 +732,8 @@ class Workspace:
         self.show('chat')
 
     def prepare_batch(self, prs, mode='agent'):
-        if any(pr['base'] != 'dev' for pr in prs):
-            self.notice = 'La fusion depuis SoftwareFactory cible dev.'
+        if any(not branches.is_mergeable_base_branch(pr.get('base')) for pr in prs):
+            self.notice = 'La fusion depuis SoftwareFactory ne peut pas cibler prod, main ou master.'
             return
         self.pending = [dict(pr) for pr in prs], mode
         self.show('confirm')
@@ -993,6 +1002,35 @@ class Workspace:
                     msg = 'Auto-merge activé globalement'
                 else:
                     raise FactoryError('Usage : /auto-merge [on|off|all]')
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = msg
+            elif command.split()[:1] == ['/full-auto']:
+                tokens = command.split()[1:]
+                mode = tokens[0].casefold() if tokens else ('off' if self.desk.is_full_auto() else 'on')
+                if mode in ('on', 'oui', '1'):
+                    self.desk.enable_full_auto_project()
+                    msg = f'Full-auto activé pour {self.desk.project} (branche {self.desk.target_branch()})'
+                elif mode in ('off', 'non', '0'):
+                    self.desk.disable_full_auto_project()
+                    msg = f'Full-auto désactivé pour {self.desk.project}'
+                else:
+                    raise FactoryError('Usage : /full-auto [on|off]')
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = msg
+            elif command.split()[:1] == ['/branche']:
+                tokens = command.split()[1:]
+                if not tokens:
+                    msg = f'Branche cible actuelle pour {self.desk.project} : {self.desk.target_branch()} (ex. /branche sf)'
+                else:
+                    res = self.desk.set_target_branch(tokens[0])
+                    created = ' (créée depuis dev)' if res.get('created') else ''
+                    msg = f"Branche cible de {self.desk.project} : {res['branch']}{created}"
                 self.editor.text = draft
                 self.editor.buffer.cursor_position = len(draft)
                 self.update()

@@ -7,8 +7,10 @@ from pathlib import Path
 from . import (
     allocation,
     auto_merge,
+    branches,
     bugs,
     desk_tasks,
+    full_auto,
     ideas,
     kanban,
     kanban_launchd,
@@ -198,8 +200,10 @@ def _projects_summary(store):
 
     pause_state = pause.status(store)
     auto_state = auto_merge.status(store)
+    full_auto_state = full_auto.status(store)
     paused_names = {k.casefold() for k in pause_state['projects']}
     auto_names = {k.casefold() for k in auto_state['projects']}
+    full_auto_names = {k.casefold() for k in full_auto_state['projects']}
 
     result = []
     for name, profile in store.list_projects():
@@ -211,9 +215,17 @@ def _projects_summary(store):
         except FactoryError:
             journeys_count = 0
         design_cfg = design_policy.settings(store, name, profile)
+        current_branch = str(profile.get('branch') or branches.DEV)
+        branch_info = branches.list_candidate_branches(
+            profile.get('repo'),
+            current=current_branch,
+            include_remote=False,
+        )
         result.append({
             'name': name,
             'repo': str(profile.get('repo') or ''),
+            'branch': current_branch,
+            'available_branches': branch_info['branches'],
             'ideas': {
                 'enabled': bool(idea_pol['enabled']),
                 'max_ideas': int(idea_pol['max_ideas']),
@@ -223,6 +235,7 @@ def _projects_summary(store):
             'web_health': bool(profile.get('web_health', True)),
             'auto_merge': bool(auto_state['enabled_all'] or name.casefold() in auto_names),
             'auto_merge_explicit': bool(name.casefold() in auto_names),
+            'full_auto': bool(name.casefold() in full_auto_names),
             'paused': bool(pause_state['paused_all'] or name.casefold() in paused_names),
             'paused_explicit': bool(name.casefold() in paused_names),
             'design_configured': bool(design_cfg),
@@ -254,6 +267,7 @@ def overview(factory, params):
         'service': svc,
         'pause': pause.status(store),
         'auto_merge': auto_merge.status(store),
+        'full_auto': full_auto.status(store),
         'allocation': alloc,
         'roles': providers.role_preferences(store),
         'unblock_policy': unblocker.policy(store),
@@ -453,6 +467,53 @@ def _handle_policy(factory, target, params):
             else:
                 auto_merge.disable_project(factory, project)
         return auto_merge.status(store)
+    if target == 'full_auto.set':
+        project = str(params.get('project') or '').strip()
+        if not project:
+            raise FactoryError('project requis.')
+        enabled = bool(params.get('enabled', False))
+        dispatch = bool(params.get('dispatch', True))
+        branch_param = (params.get('branch') or '').strip() or None
+        branch_result = None
+        if branch_param:
+            branch_result = branches.set_project_branch(store, project, branch_param)
+        if enabled:
+            res = full_auto.enable_project(factory, project, dispatch=dispatch)
+        else:
+            res = full_auto.disable_project(
+                factory,
+                project,
+                restore_policies=bool(params.get('restore_policies', True)),
+            )
+        if branch_result is not None:
+            res['branch'] = branch_result
+        res['auto_merge'] = auto_merge.status(store)
+        return res
+    if target == 'branch.set':
+        project = str(params.get('project') or '').strip()
+        branch = str(params.get('branch') or '').strip()
+        if not project or not branch:
+            raise FactoryError('project et branch sont requis.')
+        res = branches.set_project_branch(store, project, branch)
+        profile = store.profile(res['project'])
+        res['available_branches'] = branches.list_candidate_branches(
+            profile.get('repo'),
+            current=res['branch'],
+            include_remote=False,
+        )['branches']
+        return res
+    if target == 'branch.list':
+        project = str(params.get('project') or '').strip()
+        if not project:
+            raise FactoryError('project requis.')
+        name = branches._resolve_project_name(store, project)
+        profile = store.profile(name)
+        info = branches.list_candidate_branches(
+            profile.get('repo'),
+            current=profile.get('branch') or branches.DEV,
+            include_remote=bool(params.get('include_remote', True)),
+        )
+        return {'project': name, **info}
     if target == 'pause.set':
         paused = bool(params.get('paused', False))
         scope_all = bool(params.get('all', False))

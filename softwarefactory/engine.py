@@ -20,7 +20,7 @@ from .agents import (
     validate_plan,
     verdict,
 )
-from .branches import DEV, PROD, current_target, development_base
+from .branches import DEV, PROD, current_target, development_base, normalize_target_branch
 from .checks import run_checks, validate_checks
 from .design import gate as design_gate
 from .design.policy import settings as design_settings
@@ -59,7 +59,7 @@ def _latest_target_base(profile):
         return None
     if branch == DEV or profile.get('production_branch'):
         try:
-            return development_base(repo)
+            return development_base(repo, branch)
         except FactoryError:
             pass
     try:
@@ -112,15 +112,14 @@ class Factory:
         root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
         if self.store.home.is_relative_to(root):
             raise FactoryError("placer SFACTORY_HOME hors du dépôt cible")
-        if branch not in (None, DEV):
-            raise FactoryError(f'les PR de SoftwareFactory ciblent la branche {DEV}')
+        target = normalize_target_branch(branch)
         validate_checks(checks, required=False)
         if min(parallel, attempts, max_tasks) < 1 or (timeout is not None and timeout < 1):
             raise FactoryError('les budgets doivent être positifs')
         if not replace:
             self.store.check_available(project)
-        development_base(root)
-        profile = dict(repo=str(root), branch=DEV, production_branch=PROD, checks=checks, parallel=parallel,
+        development_base(root, target)
+        profile = dict(repo=str(root), branch=target, production_branch=PROD, checks=checks, parallel=parallel,
                        attempts=attempts, timeout=timeout, max_tasks=max_tasks, protected=list(protected),
                        model=providers.normalize_model(model), model_provider=providers.current(self.store),
                        bug_hunt=bool(bug_hunt), web_health=bool(web_health), pr_mode=pr_mode or 'single')
@@ -140,7 +139,9 @@ class Factory:
         design = design_settings(self.store, project, profile)
         if design:
             profile['design'] = design
-        base = development_base(profile['repo'])
+        target = normalize_target_branch(profile.get('branch'))
+        profile['branch'] = target
+        base = development_base(profile['repo'], target)
         return self.store.submit(project, source, request, profile, base, case_key)
 
     def memory(self, project):

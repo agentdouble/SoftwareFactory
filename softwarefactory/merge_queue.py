@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 
+from .branches import DEV, is_mergeable_base_branch
 from .storage import FactoryError
 
 
@@ -18,8 +19,8 @@ def entries(store, slug):
 
 
 def enqueue(store, slug, prs, mode, provider, project, *, effort='high', model=None):
-    if mode not in ('direct', 'agent') or not prs or any(pr['base'] != 'dev' for pr in prs):
-        raise FactoryError('La fusion depuis SoftwareFactory cible dev.')
+    if mode not in ('direct', 'agent') or not prs or any(not is_mergeable_base_branch(pr.get('base')) for pr in prs):
+        raise FactoryError('La fusion depuis SoftwareFactory ne peut pas cibler prod, main ou master.')
     slug = slug.casefold()
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -29,12 +30,13 @@ def enqueue(store, slug, prs, mode, provider, project, *, effort='high', model=N
             ).fetchone()
             if row and row['state'] != 'blocked':
                 continue
-            values = (slug, pr['number'], pr['title'], pr['head'], mode, provider, project, effort, model or '')
+            base = str(pr.get('base') or DEV).strip() or DEV
+            values = (slug, pr['number'], pr['title'], pr['head'], mode, provider, project, effort, model or '', base)
             db.execute(
-                """INSERT INTO merge_queue(slug,number,title,head,mode,provider,project,effort,model) VALUES(?,?,?,?,?,?,?,?,?)
+                """INSERT INTO merge_queue(slug,number,title,head,mode,provider,project,effort,model,base) VALUES(?,?,?,?,?,?,?,?,?,?)
                           ON CONFLICT(slug,number) DO UPDATE SET head=excluded.head, mode=excluded.mode,
                           title=excluded.title, provider=excluded.provider, effort=excluded.effort,
-                          model=excluded.model, project=excluded.project, state='queued', detail=''""",
+                          model=excluded.model, project=excluded.project, base=excluded.base, state='queued', detail=''""",
                 values,
             )
 

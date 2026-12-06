@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 
 from . import bug_hunt, bugs, kanban, providers, usage, web_health
-from .branches import development_base
+from .branches import DEV, development_base
 from .checks import sandbox_check
 from .github import origin
 from .process import git
@@ -140,8 +140,14 @@ def run_audit(
     repo = profile['repo']
     if not Path(repo).is_dir():
         raise FactoryError(f'dépôt introuvable : {repo}')
-    target_rev = rev or profile.get('branch') or development_base(repo)
-    sha = git(repo, 'rev-parse', target_rev)
+    if rev:
+        sha = git(repo, 'rev-parse', rev)
+    else:
+        branch = str(profile.get('branch') or DEV).strip() or DEV
+        try:
+            sha = development_base(repo, branch)
+        except FactoryError:
+            sha = git(repo, 'rev-parse', branch)
     run_id = 'qa-' + uuid.uuid4().hex[:12]
     qa_dir = store.home / 'qa' / run_id
     qa_dir.mkdir(parents=True, exist_ok=True)

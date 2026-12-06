@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import bugs, kanban, pause, providers, usage
-from .branches import development_base
+from .branches import DEV, development_base
 from .monitor import lock_held
 from .process import git
 from .project_memory import repository
@@ -171,6 +171,14 @@ def list_runs(store, project=None):
     return [dict(row) for row in rows]
 
 
+def _target_sha(repo, profile):
+    branch = str((profile or {}).get('branch') or DEV).strip() or DEV
+    try:
+        return development_base(repo, branch)
+    except FactoryError:
+        return git(repo, 'rev-parse', branch)
+
+
 def should_auto_generate(store, project, profile, tickets, *, now=None):
     cfg = policy_from_profile(project, profile)
     if not cfg['enabled']:
@@ -202,8 +210,7 @@ def should_auto_generate(store, project, profile, tickets, *, now=None):
                 and recent.get('sha')
             ):
                 try:
-                    target_rev = profile.get('branch') or development_base(repo)
-                    current_sha = git(repo, 'rev-parse', target_rev)
+                    current_sha = _target_sha(repo, profile)
                 except (FactoryError, OSError):
                     current_sha = ''
                 if current_sha and current_sha == recent.get('sha'):
@@ -328,8 +335,7 @@ def generate(factory, project, *, kanban_file=None, count=None, force=False):
             raise Busy(f'génération d’idées déjà en cours pour {project}') from exc
         lock_fd = lock.fileno()
 
-        target_rev = profile.get('branch') or development_base(repo)
-        sha = git(repo, 'rev-parse', target_rev)
+        sha = _target_sha(repo, profile)
         run_id = 'ideas-' + uuid.uuid4().hex[:12]
         run_dir = store.home / 'ideas' / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -706,8 +712,7 @@ def refine_ticket(factory, ticket_id, *, kanban_file=None, force=False):
         cfg = policy_from_profile(project, base_profile)
         profile = providers.profile_for(store, base_profile)
         repo = profile['repo']
-        target_rev = profile.get('branch') or development_base(repo)
-        sha = git(repo, 'rev-parse', target_rev)
+        sha = _target_sha(repo, profile)
         run_id = 'ideas-refine-' + uuid.uuid4().hex[:12]
         run_dir = store.home / 'ideas' / run_id
         run_dir.mkdir(parents=True, exist_ok=True)

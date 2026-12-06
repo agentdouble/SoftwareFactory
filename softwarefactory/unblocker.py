@@ -1936,7 +1936,12 @@ def _requeue_blocked_merge(store, candidate):
         if num in open_prs:
             to_requeue.append(open_prs[num])
         else:
-            to_requeue.append({'number': num, 'title': row['title'], 'head': row['head'], 'base': 'dev'})
+            to_requeue.append({
+                'number': num,
+                'title': row['title'],
+                'head': row['head'],
+                'base': row.get('base') or 'dev',
+            })
     merger_cfg = providers.role_config(store, 'merger')
     merge_queue.enqueue(
         store,

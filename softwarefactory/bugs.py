@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import usage
 from .agents import CATEGORIES, SEVERITIES
-from .branches import development_base
+from .branches import DEV, development_base
 from .bug_hunt import verify_repro
 from .checks import validate_checks
 from .process import git
@@ -267,7 +267,7 @@ def report_bug(
     run_job=False,
 ):
     profile = factory.store.profile(project)
-    base = development_base(profile['repo'])
+    base = development_base(profile['repo'], profile.get('branch') or DEV)
     repro_check = None
     if repro_command and verify_repro_on_base:
         validate_checks([repro_command])

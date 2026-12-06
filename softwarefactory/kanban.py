@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import activity, allocation, auto_merge, merge_queue, pause, providers, pull_inbox
+from . import activity, allocation, auto_merge, full_auto, merge_queue, pause, providers, pull_inbox
 from .github import origin as github_origin
 from .monitor import controller_present, lock_held
 from .process import git
@@ -1675,6 +1675,140 @@ def _retarget_mismatched_tickets(factory, tickets):
     return retargeted
 
 
+def _auto_promote_full_auto_ideas(
+    factory,
+    tickets,
+    *,
+    trigger,
+    max_parallel,
+    max_parallel_per_project,
+    pre_launched=(),
+):
+    store = factory.store
+    if not full_auto.status(store)['projects']:
+        return []
+    if pause.is_all_paused(store):
+        return []
+
+    from . import ideas
+
+    by_name = {}
+    by_repo = {}
+    for proj_name, profile in store.list_projects():
+        repo_norm = full_auto._norm_path(profile.get('repo')) or ''
+        by_name[proj_name.casefold()] = (proj_name, repo_norm)
+        if repo_norm:
+            by_repo[repo_norm] = (proj_name, repo_norm)
+
+    def _resolve_registered(ticket):
+        raw_path = str(ticket.get('project_path') or '').strip()
+        if raw_path:
+            norm = full_auto._norm_path(raw_path)
+            if norm and norm in by_repo:
+                return by_repo[norm]
+            try:
+                root = str(_resolve_git_repo(raw_path))
+                if root in by_repo:
+                    return by_repo[root]
+            except (FactoryError, OSError, ValueError):
+                pass
+        raw_name = str(ticket.get('project_name') or '').strip()
+        if raw_name and raw_name.casefold() in by_name:
+            return by_name[raw_name.casefold()]
+        return None, ''
+
+    running_ids = set(_running_controllers(store)) | set(pre_launched)
+    active_total = set()
+    active_by_project = {}
+    jobs_by_id = {row['id']: row for row in store.list()}
+    for jid in running_ids:
+        row = jobs_by_id.get(jid)
+        if row:
+            key = f'job:{jid}'
+            active_total.add(key)
+            active_by_project.setdefault(str(row['project']).casefold(), set()).add(key)
+
+    for ticket in tickets:
+        if not isinstance(ticket, dict) or ticket.get('paused'):
+            continue
+        jid = str(ticket.get('job_id') or '').strip()
+        if jid:
+            try:
+                job_data = store.job(jid)
+            except FactoryError:
+                continue
+            if job_data['state'] in ('queued', 'running', 'retry', 'design_resume', 'verify_resume'):
+                if not pause.is_paused(
+                    store,
+                    job_data['project'],
+                    repo=(job_data.get('profile') or {}).get('repo'),
+                    job_id=jid,
+                ):
+                    key = f'job:{jid}'
+                    active_total.add(key)
+                    active_by_project.setdefault(str(job_data['project']).casefold(), set()).add(key)
+            continue
+        status = str(ticket.get('status') or '')
+        if status in ('todo', 'in_progress') and not ticket.get('needs_attention') and not ticket.get('error'):
+            if _ticket_project_paused(store, ticket):
+                continue
+            proj_name, _ = _resolve_registered(ticket)
+            if proj_name:
+                tid = str(ticket.get('id') or '').strip()
+                if tid:
+                    key = f'ticket:{tid}'
+                    active_total.add(key)
+                    active_by_project.setdefault(proj_name.casefold(), set()).add(key)
+
+    pending_refinements = {tid.lower() for tid in ideas.pending_refinements(store, tickets)}
+    project_cap = max_parallel_per_project if max_parallel_per_project > 0 else max_parallel
+    promoted = []
+
+    for ticket in tickets:
+        if len(active_total) >= max_parallel:
+            break
+        if not isinstance(ticket, dict):
+            continue
+        if str(ticket.get('status') or '') != 'ideas':
+            continue
+        if ticket.get('job_id') or ticket.get('paused') or ticket.get('needs_attention') or ticket.get('error'):
+            continue
+        tid = str(ticket.get('id') or '').strip()
+        if not tid:
+            continue
+        if str(ticket.get('review_feedback') or '').strip():
+            continue
+        if (
+            tid.lower() in pending_refinements
+            or ticket.get('progress') == ideas.REFINING_PROGRESS
+            or ideas.is_refining(store, tid)
+        ):
+            continue
+        if not ticket_request(ticket):
+            continue
+        proj_name, proj_repo = _resolve_registered(ticket)
+        if not proj_name:
+            continue
+        if not full_auto.is_enabled(store, proj_name, repo=proj_repo):
+            continue
+        if pause.is_paused(store, proj_name, repo=proj_repo):
+            continue
+        pkey = proj_name.casefold()
+        proj_active = active_by_project.setdefault(pkey, set())
+        if len(proj_active) >= project_cap:
+            continue
+
+        ticket['status'] = trigger
+        ticket['progress'] = 'Full-auto · Promotion en tâche'
+        ticket['updated_at'] = _utc_now()
+        key = f'ticket:{tid}'
+        active_total.add(key)
+        proj_active.add(key)
+        promoted.append({'ticket_id': tid, 'project': proj_name})
+
+    return promoted
+
+
 def sync_board(
     factory,
     *,
@@ -1714,6 +1848,7 @@ def sync_board(
     merges_launched = []
     ideas_launched = []
     ideas_refined = []
+    ideas_promoted = []
     unblocks_launched = []
     errors = []
     to_launch = []
@@ -1738,6 +1873,19 @@ def sync_board(
             _sync_auto_merge_state(factory, doc)
             _retarget_mismatched_tickets(factory, tickets)
             _sync_ticket_pause_state(factory, doc)
+
+            # Step A0: In full-auto mode, promote pending ideas into trigger status up to project capacity
+            if launch:
+                ideas_promoted.extend(
+                    _auto_promote_full_auto_ideas(
+                        factory,
+                        tickets,
+                        trigger=trigger,
+                        max_parallel=limit,
+                        max_parallel_per_project=int(cfg.get('max_parallel_per_project') or 0),
+                        pre_launched=pre_launched,
+                    )
+                )
 
             # Step A: Ingest new tickets linked to a project
             for ticket in tickets:
@@ -2166,6 +2314,7 @@ def sync_board(
         'merges_launched': merges_launched,
         'ideas_launched': ideas_launched,
         'ideas_refined': ideas_refined,
+        'ideas_promoted': ideas_promoted,
         'unblocks_launched': unblocks_launched,
         'errors': errors,
         'wrote': wrote,
@@ -2197,6 +2346,7 @@ def sync_board(
             'merges_launched',
             'ideas_launched',
             'ideas_refined',
+            'ideas_promoted',
             'unblocks_launched',
             'errors',
         ):
@@ -2237,6 +2387,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['merges_launched']
             or result['ideas_launched']
             or result['ideas_refined']
+            or result.get('ideas_promoted')
             or result['unblocks_launched']
             or result['errors']
         ):

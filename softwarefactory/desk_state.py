@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import allocation, auto_merge, bugs, desk_tasks, ideas, merge_queue, pause, providers, qa, unblocker
+from . import allocation, auto_merge, branches, bugs, desk_tasks, full_auto, ideas, merge_queue, pause, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -143,6 +143,27 @@ class Desk:
 
     def disable_auto_merge_all(self):
         return auto_merge.disable_all(self.factory, clear_projects=False)
+
+    def target_branch(self):
+        try:
+            profile = self.store.profile(self.project)
+        except FactoryError:
+            return branches.DEV
+        return str(profile.get('branch') or branches.DEV)
+
+    def set_target_branch(self, branch):
+        self.ensure_registered()
+        return branches.set_project_branch(self.store, self.project, branch)
+
+    def is_full_auto(self):
+        return full_auto.is_enabled(self.store, self.project, repo=self.repo)
+
+    def enable_full_auto_project(self, *, dispatch=True):
+        self.ensure_registered()
+        return full_auto.enable_project(self.factory, self.project, dispatch=dispatch)
+
+    def disable_full_auto_project(self):
+        return full_auto.disable_project(self.factory, self.project)
 
     def ideas_policy(self):
         try:

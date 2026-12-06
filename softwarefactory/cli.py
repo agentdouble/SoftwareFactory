@@ -11,6 +11,7 @@ from . import (
     allocation_cli,
     auto_merge_cli,
     bug_cli,
+    full_auto_cli,
     ideas_cli,
     kanban_cli,
     pause,
@@ -43,6 +44,7 @@ def parser():
     unblock_cli.commands(commands)
     pause_cli.commands(commands)
     auto_merge_cli.commands(commands)
+    full_auto_cli.commands(commands)
     allocation_cli.commands(commands)
     bug_cli.commands(commands)
     qa_cli.commands(commands)
@@ -50,7 +52,7 @@ def parser():
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
-    init.add_argument('--branch', choices=[DEV], help='branche de développement du projet')
+    init.add_argument('--branch', help=f'branche cible du projet ({DEV} par défaut ; ex. sf ; prod/main interdites)')
     init.add_argument('--check', action='append', default=[], help='imposer une commande de test (sinon choisie par le coordinateur), répétable')
     init.add_argument('--protect', action='append', default=[], help='chemin hors du périmètre des workers')
     init.add_argument('--parallel', type=int, default=2)
@@ -148,6 +150,8 @@ def dispatch(factory, args):
         return pause_cli.dispatch(factory, args)
     if args.command == 'auto-merge':
         return auto_merge_cli.dispatch(factory, args)
+    if args.command in ('full-auto', 'branch'):
+        return full_auto_cli.dispatch(factory, args)
     if args.command == 'allocation':
         return allocation_cli.dispatch(factory, args)
     if args.command in ('bug', 'metrics'):

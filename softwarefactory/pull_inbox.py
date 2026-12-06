@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from . import agy, merge_queue, providers, sandbox_env, usage
 from .agents import BLOCKING_SEVERITIES, validate_findings
+from .branches import DEV, is_mergeable_base_branch
 from .checks import sandbox_check, validate_checks
 from .github import gh, origin
 from .github_evidence import api
@@ -198,12 +199,24 @@ def _has_conflict_markers(tree, paths):
     return marked
 
 
-def _remote_dev_sha(repo, remote):
+def _item_base_branch(item, pr=None):
+    base = str((item or {}).get('base') or '').strip()
+    if not base and isinstance(pr, dict):
+        base = str((pr.get('base') or {}).get('ref') or '').strip()
+    return base or DEV
+
+
+def _remote_branch_sha(repo, remote, branch=DEV):
+    ref = str(branch or DEV).strip() or DEV
     try:
-        listing = git(repo, 'ls-remote', '--heads', remote, 'refs/heads/dev').split()
+        listing = git(repo, 'ls-remote', '--heads', remote, f'refs/heads/{ref}').split()
     except (FactoryError, OSError):
         return ''
     return listing[0] if listing else ''
+
+
+def _remote_dev_sha(repo, remote):
+    return _remote_branch_sha(repo, remote, DEV)
 
 
 def _is_merge_conflict_error(exc, observed=None):
@@ -246,6 +259,7 @@ def _refresh_pr_mergeable(repo, path, pr, *, attempts=4, delay=0.5):
 def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *, force, expected_base=None):
     delays = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0)
     current = pr
+    base_ref = _item_base_branch(item, current)
     for idx in range(len(delays) + 1):
         try:
             with store.claim(job['id']) as fd:
@@ -255,7 +269,7 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                     store.directory(job['id']) / 'objects.git',
                     remote,
                     slug,
-                    dict(name=task, url=current['html_url'], head=item['head'], base='dev'),
+                    dict(name=task, url=current['html_url'], head=item['head'], base=base_ref),
                     fd,
                     force=force,
                     expected_base=expected_base,
@@ -277,7 +291,7 @@ def _verify_pr_for_merge(store, repo, remote, slug, path, item, pr, job, task, *
                 return 'merged', current
             if current.get('mergeable') is False:
                 return 'conflict', current
-            expected_base = _remote_dev_sha(repo, remote) or expected_base
+            expected_base = _remote_branch_sha(repo, remote, base_ref) or expected_base
             time.sleep(delays[idx])
             continue
         if result['state'] != 'passed':
@@ -438,19 +452,20 @@ def _merge_tempdir(store, slug, prefix):
 def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, tracked=None):
     head_info = pr.get('head') or {}
     base_info = pr.get('base') or {}
+    base_ref = _item_base_branch(item, pr)
     head_ref = str(head_info.get('ref') or '').strip()
     head_sha = str(head_info.get('sha') or '').strip()
     resolved_base = (
         str(base_sha or '').strip()
-        or _remote_dev_sha(repo, remote)
+        or _remote_branch_sha(repo, remote, base_ref)
         or str(base_info.get('sha') or '').strip()
     )
     if not head_ref or not head_sha or not resolved_base:
-        raise FactoryError('Conflit avec dev · métadonnées de branche PR incomplètes.')
+        raise FactoryError(f'Conflit avec {base_ref} · métadonnées de branche PR incomplètes.')
     head_repo = (head_info.get('repo') or {}).get('full_name')
     base_repo = (base_info.get('repo') or {}).get('full_name')
     if head_repo and base_repo and head_repo.casefold() != base_repo.casefold():
-        raise FactoryError('Conflit avec dev sur un fork externe · résolution automatique désactivée.')
+        raise FactoryError(f'Conflit avec {base_ref} sur un fork externe · résolution automatique désactivée.')
 
     profile, model = _item_profile(store, repo, item)
     deadline = deadline_for(profile)
@@ -483,13 +498,13 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, 
             if not has_merge_head:
                 refreshed = _refresh_pr_mergeable(repo, f"repos/{item['slug']}/pulls/{item['number']}", api(repo, f"repos/{item['slug']}/pulls/{item['number']}"))
                 if refreshed.get('mergeable') is False:
-                    raise FactoryError('Conflit avec dev toujours signalé par GitHub malgré une branche à jour.')
+                    raise FactoryError(f'Conflit avec {base_ref} toujours signalé par GitHub malgré une branche à jour.')
                 return refreshed, head_sha, ''
-        summary = 'Mise à jour avec dev'
+        summary = f'Mise à jour avec {base_ref}'
         if merge_proc.returncode != 0 or unmerged:
             if not unmerged:
                 detail = (merge_proc.stderr or merge_proc.stdout or '').strip()
-                raise FactoryError(f'Fusion avec dev impossible : {detail[:240]}')
+                raise FactoryError(f'Fusion avec {base_ref} impossible : {detail[:240]}')
             conflict_diff = git(tree, 'diff', '--no-ext-diff', '--no-color')[:70000]
             handoff_note = _tracked_intent_handoff(tracked)
             dev_delta_note = _conflict_dev_delta(
@@ -497,13 +512,13 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, 
             )
             prompt = (
                 f"You are the SoftwareFactory merge-resolver for PR #{item['number']} ({pr.get('title', '')}).\n"
-                f"We merged base branch dev ({resolved_base[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
+                f"We merged base branch {base_ref} ({resolved_base[:8]}) into PR branch {head_ref} ({head_sha[:8]}) "
                 'and hit Git conflicts in the files listed below.\n'
                 'Rules:\n'
-                '- Use the task intent handoff and targeted dev changes below first so you resolve the conflicts '
+                f'- Use the task intent handoff and targeted {base_ref} changes below first so you resolve the conflicts '
                 'directly without re-exploring unrelated files in the repository.\n'
                 '- Edit the conflicted files directly in this working tree to resolve EVERY conflict.\n'
-                '- PRESERVE BOTH contributions (the changes from dev AND the changes from this PR). '
+                f'- PRESERVE BOTH contributions (the changes from {base_ref} AND the changes from this PR). '
                 'Never silently discard one side.\n'
                 '- Remove all Git conflict markers (<<<<<<<, =======, >>>>>>>).\n'
                 '- Do NOT run git push or force-reset. The controller verifies, runs checks, commits, and pushes.\n'
@@ -588,7 +603,7 @@ def resolve_conflicts(store, repo, remote, item, pr, lock_fd, *, base_sha=None, 
             'commit',
             '--no-edit',
             '-m',
-            f"Merge dev into {head_ref} {SF_CONFLICT_MARKER}",
+            f"Merge {base_ref} into {head_ref} {SF_CONFLICT_MARKER}",
         )
         new_head = git(tree, 'rev-parse', 'HEAD')
         # Normal non-force push only: preserves history and both contributions
@@ -768,9 +783,11 @@ def agent_review(store, repo, remote, item, pr, lock_fd, *, base_sha=None, track
 
 
 def validate(pr, item):
+    expected_base = _item_base_branch(item)
     if (
         pr['head']['sha'] != item['head']
-        or pr['base']['ref'] != 'dev'
+        or pr['base']['ref'] != expected_base
+        or not is_mergeable_base_branch(pr['base']['ref'])
         or pr['base']['repo']['full_name'].casefold() != item['slug']
     ):
         raise FactoryError('La tête ou la cible a changé. Revoir cette PR avant de la remettre en file.')
@@ -838,6 +855,7 @@ def _github_check_poll_timeout():
 
 
 def _wait_for_github_checks(repo, slug, item, accepted_bases):
+    expected_base = _item_base_branch(item)
     deadline = time.monotonic() + _github_check_poll_timeout()
     while True:
         checks = json.loads(
@@ -854,7 +872,7 @@ def _wait_for_github_checks(repo, slug, item, accepted_bases):
         if (
             checks.get('headRefOid') != item['head']
             or checks.get('baseRefOid') not in accepted_bases
-            or checks.get('baseRefName') != 'dev'
+            or checks.get('baseRefName') != expected_base
         ):
             raise FactoryError('La branche a avancé depuis la revue.')
         if checks.get('reviewDecision') in ('CHANGES_REQUESTED', 'REVIEW_REQUIRED'):
@@ -889,14 +907,15 @@ def merge(store, repo, item, lock_fd):
 
     resolved_conflict = False
     conflict_note = ''
+    base_ref = _item_base_branch(item, pr)
     for _ in range(2):
-        live_base = _remote_dev_sha(repo, remote)
+        live_base = _remote_branch_sha(repo, remote, base_ref)
         tracked = tracked_job(store, pr['html_url'])
         if pr.get('mergeable') is False:
             if item['mode'] != 'agent':
-                raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+                raise FactoryError(f'Conflit avec {base_ref}. Une résolution est nécessaire.')
             if resolved_conflict:
-                raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
+                raise FactoryError(f'Conflit avec {base_ref} toujours présent après résolution automatique.')
             pr, _, conflict_note = resolve_conflicts(
                 store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
             )
@@ -969,10 +988,10 @@ def merge(store, repo, item, lock_fd):
                     return merged_notice(store, pr, pr['merge_commit_sha'], conflict_note)
                 if status == 'conflict':
                     if item['mode'] != 'agent':
-                        raise FactoryError('Conflit avec dev. Une résolution est nécessaire.')
+                        raise FactoryError(f'Conflit avec {base_ref}. Une résolution est nécessaire.')
                     if resolved_conflict:
-                        raise FactoryError('Conflit avec dev toujours présent après résolution automatique.')
-                    live_base = _remote_dev_sha(repo, remote)
+                        raise FactoryError(f'Conflit avec {base_ref} toujours présent après résolution automatique.')
+                    live_base = _remote_branch_sha(repo, remote, base_ref)
                     pr, _, conflict_note = resolve_conflicts(
                         store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
                     )
@@ -1006,7 +1025,7 @@ def merge(store, repo, item, lock_fd):
                     )
                 except FactoryError as exc:
                     if not resolved_conflict and 'merge-tree' in str(exc).lower():
-                        live_base = _remote_dev_sha(repo, remote)
+                        live_base = _remote_branch_sha(repo, remote, base_ref)
                         pr, _, conflict_note = resolve_conflicts(
                             store, repo, remote, item, pr, lock_fd, base_sha=live_base or None, tracked=tracked
                         )
@@ -1033,7 +1052,7 @@ def merge(store, repo, item, lock_fd):
         if latest['merged']:
             return merged_notice(store, latest, latest['merge_commit_sha'])
         if latest['base']['sha'] not in accepted_bases:
-            raise FactoryError('dev a avancé pendant la vérification. Remettre cette PR en file.')
+            raise FactoryError(f'{base_ref} a avancé pendant la vérification. Remettre cette PR en file.')
         _wait_for_github_checks(repo, slug, item, accepted_bases)
         if latest['draft']:
             gh(repo, 'ready', str(item['number']), '--repo', slug)
@@ -1050,9 +1069,9 @@ def merge(store, repo, item, lock_fd):
                 return merged_notice(store, observed, observed['merge_commit_sha'], reason)
             if _is_merge_conflict_error(exc, observed):
                 if item['mode'] != 'agent':
-                    raise FactoryError('Conflit avec dev. Une résolution est nécessaire.') from exc
+                    raise FactoryError(f'Conflit avec {base_ref}. Une résolution est nécessaire.') from exc
                 if not resolved_conflict:
-                    live_base = _remote_dev_sha(repo, remote) or (observed.get('base') or {}).get('sha')
+                    live_base = _remote_branch_sha(repo, remote, base_ref) or (observed.get('base') or {}).get('sha')
                     pr, _, conflict_note = resolve_conflicts(
                         store, repo, remote, item, observed, lock_fd, base_sha=live_base, tracked=tracked
                     )
