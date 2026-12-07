@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import time
 
 from . import agy_profile
 from .agents import SCHEMAS, WRITE_ROLES, CommandAgent
@@ -81,6 +82,77 @@ HEADLESS_GUIDANCE = (
     'and never push or access external services.'
 )
 
+GOAL_GUIDANCE = (
+    'Goal completion protocol: before emitting <!-- GOAL_COMPLETE -->, verify every task validation criterion '
+    'against real edits/output and run any listed verify_commands inside this checkout, staying strictly within '
+    'the assigned files. If a check or requirement is blocked by an out-of-scope file, missing external service, '
+    'or sandbox restriction you cannot fix inside your assigned files, stop looping, report the blocker clearly, '
+    'and emit <!-- GOAL_CANCELLED -->.'
+)
+
+GOAL_ROLES = frozenset({'worker'})
+DEFAULT_GOAL_TIMEOUT_SECONDS = 1500
+_GOAL_MARKER_RE = re.compile(r'\s*<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->\s*')
+_KNOWN_SLASH_COMMANDS = (
+    'add-dir', 'agents', 'agy-customizations', 'antigravity-guide', 'artifact',
+    'boost', 'branch', 'browser', 'btw', 'changelog', 'clear', 'codesearch',
+    'compact', 'config', 'context', 'copy', 'credits', 'cs', 'diff', 'effort',
+    'exit', 'feedback', 'fork', 'goal', 'grill-me', 'help', 'hooks', 'keybindings',
+    'learn', 'logout', 'mcp', 'model', 'new', 'plan', 'quit', 'schedule', 'search',
+    'settings', 'swarm', 'tasks', 'teamwork', 'usage',
+)
+_SLASH_CMD_RE = re.compile(
+    r'(?P<prefix>^|\s)(?P<token>/(?:' + '|'.join(re.escape(c) for c in _KNOWN_SLASH_COMMANDS) + r'))(?=$|\s|[,;:.!?)\]}])',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _goal_mode():
+    raw = os.environ.get('SF_AGY_WORKER_GOAL', 'always').strip().lower()
+    if raw in ('0', 'off', 'false', 'no'):
+        return 'off'
+    if raw == 'repair':
+        return 'repair'
+    return 'always'
+
+
+def _should_use_goal(role, schema, *, goal=None, is_repair=False):
+    if schema or role not in GOAL_ROLES or goal is False:
+        return False
+    mode = _goal_mode()
+    if mode == 'off':
+        return False
+    if goal is True:
+        return True
+    if mode == 'repair':
+        return bool(is_repair)
+    return True
+
+
+def _goal_timeout_seconds(deadline):
+    if deadline is not None:
+        return max(1, int(deadline - time.monotonic()))
+    raw = os.environ.get('SF_AGY_GOAL_TIMEOUT', '').strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_GOAL_TIMEOUT_SECONDS
+
+
+def _neutralize_slash_commands(text):
+    return _SLASH_CMD_RE.sub(lambda m: f"{m.group('prefix')}`{m.group('token')}`", text)
+
+
+def _strip_goal_markers(text):
+    if not _GOAL_MARKER_RE.search(text):
+        return text
+    cleaned = _GOAL_MARKER_RE.sub('\n', text).strip()
+    return cleaned or 'Terminé'
+
 COORDINATOR_DENIED_COMMANDS = (
     'command(regex:.*\\bgo\\b[^\\n]*\\b(test|build|run|vet)\\b.*)',
     'command(regex:.*\\b(npm|pnpm|yarn|bun)\\s+(test|run|ci|install|build)\\b.*)',
@@ -107,11 +179,18 @@ class Agy(CommandAgent):
     def environment(self):
         return None
 
-    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *, on_spawn=None, images=(), extra_env=None):
+    def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model, *,
+               on_spawn=None, images=(), extra_env=None, goal=None, is_repair=False):
         output.mkdir(parents=True, exist_ok=True)
         log = output / 'agent.log'
-        command = ['agy', '--sandbox', '--disable-slash-commands',
-                   '--input-format', 'stream-json', '--output-format', 'stream-json']
+        schema = SCHEMAS.get(role)
+        use_goal = _should_use_goal(role, schema, goal=goal, is_repair=is_repair)
+        command = ['agy', '--sandbox']
+        if use_goal:
+            command.extend(['--print-timeout', f'{_goal_timeout_seconds(deadline)}s'])
+        else:
+            command.append('--disable-slash-commands')
+        command.extend(['--input-format', 'stream-json', '--output-format', 'stream-json'])
         include_effort = bool(self.effort and not _model_has_effort(model))
         if include_effort:
             command.extend(['--effort', self.effort])
@@ -156,10 +235,13 @@ class Agy(CommandAgent):
         command.extend(['--settings', json.dumps(settings)])
         if model:
             command.extend(['--model', model])
-        schema = SCHEMAS.get(role)
         if schema:
             command.extend(['--json-schema', json.dumps(schema)])
-        message = {'event': 'user', 'message': {'content': prompt + '\n' + HEADLESS_GUIDANCE}}
+        if use_goal:
+            content = f'/goal {_neutralize_slash_commands(prompt)}\n{HEADLESS_GUIDANCE}\n{GOAL_GUIDANCE}'
+        else:
+            content = prompt + '\n' + HEADLESS_GUIDANCE
+        message = {'event': 'user', 'message': {'content': content}}
         payload = json.dumps(message) + '\n'
         env = self.environment()
         if extra_env:
@@ -187,6 +269,8 @@ class Agy(CommandAgent):
             detail = result.get('error') or result.get('status') or 'statut absent'
             raise FactoryError(f'{role}: agy · {detail} · {log}')
         answer = result.get('structured_output') if schema else result.get('response')
+        if not schema and isinstance(answer, str) and use_goal:
+            answer = _strip_goal_markers(answer)
         if not isinstance(answer, dict if schema else str) or (not schema and not answer.strip()):
             denied = ', '.join(str(item.get('action')) for item in result.get('denied_actions', []) if isinstance(item, dict))
             detail = f' · permission refusée : {denied}' if denied else ''

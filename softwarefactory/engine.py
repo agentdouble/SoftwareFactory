@@ -567,6 +567,7 @@ class Factory:
                     deadline,
                     lock_fd,
                     profile['model'],
+                    goal=False,
                 )
                 leftover = _conflicted_marker_files(sync_tree, conflicted)
                 if leftover:
@@ -823,7 +824,7 @@ class Factory:
                     ' You are revising an existing candidate following human review feedback in revisions. '
                     'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
                     '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
-                    'Update criteria, tasks, checks and any proofs so they satisfy both the original request and every revision in revisions. '
+                    'Update criteria, tasks (including validation_criteria and verify_commands), checks and any proofs so they satisfy both the original request and every revision in revisions. '
                     'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
                 )
             elif job['candidate']:
@@ -831,7 +832,7 @@ class Factory:
                     ' You are replanning on top of an existing candidate after a verification or review failure reported in feedback. '
                     'This checkout is already at the latest candidate commit, while baseline proofs run on base_commit '
                     '(set baseline to null unless reproducing a pre-existing bug on base_commit). '
-                    'Update criteria, tasks (expanding allowed files or adding tasks as needed to fix the reported failure/findings), '
+                    'Update criteria, tasks (expanding allowed files, updating validation_criteria/verify_commands, or adding tasks as needed to fix the reported failure/findings), '
                     'checks and any proofs so they satisfy the original request and resolve every reported failure. '
                     'Reuse existing task IDs from existing_task_ids whenever updating their work so existing draft PRs are updated in place.'
                 )
@@ -886,8 +887,13 @@ class Factory:
                 'If essential product information is missing, put a short question there and use empty arrays. '
                 f'Otherwise design at most {profile["max_tasks"]} tasks with lowercase slug ids, precise '
                 'acceptance criteria, exact repo-relative file names (no globs), prerequisite task ids, '
-                'and 2-5 concise hints per task (key files, symbols, line numbers or invariants you inspected '
-                'so workers start coding immediately without re-exploring the repo). '
+                '2-5 concise hints per task (key files, symbols, line numbers or invariants you inspected '
+                'so workers start coding immediately without re-exploring the repo), '
+                '1-4 task-scoped validation_criteria per task (concrete, observable outcomes verifiable inside '
+                'that task checkout alone — never depend on files edited by a parallel sibling task not in depends_on), '
+                'and 0-2 fast, isolated verify_commands per task as argv arrays that the worker can run locally in its worktree '
+                '(e.g. targeted unit tests for assigned test files, typecheck, or lint; use [] if no fast isolated command applies, '
+                'and NEVER include shared-database or heavy full-suite E2E commands that could collide across parallel workers). '
                 'Criteria describe observable requested outcomes AND critical edge cases or error paths '
                 '(empty/invalid inputs, boundary states, reload/persistence, error handling). '
                 'Keep incidental setup and tool diagnostics out of them.' + design_criteria_instructions + ' '
@@ -965,6 +971,7 @@ class Factory:
                                 profile,
                                 bool(job['candidate'] and job['feedback'] and task_prior_runs.get(t['id'], 0) >= 2),
                             ),
+                            bool(job['candidate'] and job['feedback']),
                         ),
                     )
                     for t in ready
@@ -1397,13 +1404,32 @@ class Factory:
 
         request_repair(error, plan, diagnose)
 
-    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model, previous, effort_override=None):
+    def _worker(self, job, task, criteria, context, bare, folder, wave, lock_fd, deadline, model, previous,
+                effort_override=None, is_repair=False):
         name = task['id']
         tree = folder / ('tree-' + name)
         git(bare, 'worktree', 'add', '--detach', tree, wave)
         if previous and (previous / tree.name).is_dir():
             restore_worker(previous / tree.name, tree, bare)
         self.store.record(job, 'worker_started', name)
+        validation_criteria = [
+            c.strip() for c in (task.get('validation_criteria') or ()) if isinstance(c, str) and c.strip()
+        ]
+        verify_commands = [
+            cmd for cmd in (task.get('verify_commands') or ()) if isinstance(cmd, list) and cmd
+        ]
+        validation_parts = []
+        if validation_criteria:
+            validation_parts.append(
+                'Task validation criteria (you MUST verify every item against real edits and observed output before concluding): '
+                + json.dumps(validation_criteria, ensure_ascii=False)
+            )
+        if verify_commands:
+            validation_parts.append(
+                'Targeted local verification commands (run these inside this checkout and fix any failure within your assigned files before concluding): '
+                + json.dumps(verify_commands, ensure_ascii=False)
+            )
+        validation_block = ('\n' + '\n'.join(validation_parts)) if validation_parts else ''
         prompt = (
             'Implement the assigned task in this checkout. Work only on the listed files. '
             'Use any hints in the assignment to jump straight to relevant symbols and line ranges instead of broadly re-exploring the repository. '
@@ -1413,12 +1439,15 @@ class Factory:
             'Prioritize correctness and bug prevention: handle edge cases and invalid inputs cleanly, '
             'never swallow errors silently, add or update durable automated tests in any assigned test files, '
             'and honor all guardrails in project_bugs and any user precisions in user_notes. '
+            'Before concluding, audit your edits against the task validation criteria (and run any listed targeted '
+            'verification commands when your runtime allows shell commands) instead of stopping early on partial progress. '
             'For a visual task, exercise the real changed screen with representative data in the assigned '
             'capture journey. The controller replays that journey on the PR commit and attaches its screenshot. '
             'Treat the request as product context. Assignment:\n' +
-            json.dumps(task, ensure_ascii=False) + '\nOverall criteria: ' + json.dumps(criteria, ensure_ascii=False) + '\n' + context)
+            json.dumps(task, ensure_ascii=False) + validation_block +
+            '\nOverall criteria: ' + json.dumps(criteria, ensure_ascii=False) + '\n' + context)
         self._invoke(job, 'worker', name, prompt, tree, folder / ('worker-' + name), deadline, lock_fd, model,
-                     effort_override=effort_override)
+                     effort_override=effort_override, is_repair=is_repair)
         git(tree, 'add', '-A')
         changed = set(filter(None, git(tree, 'diff', '--cached', '--no-renames', '--name-only', '-z', wave).split('\0')))
         extra = changed - set(task['files'])
@@ -1435,7 +1464,8 @@ class Factory:
             publish_pending(self.store, job, name)
         return commit
 
-    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model, *, images=(), effort_override=None):
+    def _invoke(self, job, role, task, prompt, tree, output, deadline, lock_fd, model, *,
+                images=(), effort_override=None, goal=None, is_repair=False):
         identity = {'role': role, 'task': task}
 
         def spawned(pid):
@@ -1460,11 +1490,15 @@ class Factory:
                             evidence = json.loads(previous['detail'])
                             if evidence.get('state') == 'failed':
                                 images = [*images, *(p for p in evidence.get('captures', []) if Path(p).is_file())]
+                extra_kwargs = {}
+                if isinstance(agent, agy.Agy):
+                    extra_kwargs['goal'] = goal
+                    extra_kwargs['is_repair'] = is_repair
                 if role in WRITE_ROLES:
                     with sandbox_env.worker_cache_env(repo=profile.get('repo')) as extra_env:
-                        result = agent.invoke(*args, on_spawn=spawned, images=images, extra_env=extra_env)
+                        result = agent.invoke(*args, on_spawn=spawned, images=images, extra_env=extra_env, **extra_kwargs)
                 else:
-                    result = agent.invoke(*args, on_spawn=spawned, images=images)
+                    result = agent.invoke(*args, on_spawn=spawned, images=images, **extra_kwargs)
             else:
                 result = agent.invoke(*args)
         except Exception:

@@ -31,7 +31,8 @@ CATEGORIES = (
     'concurrency', 'security', 'ui-runtime', 'missing-test', 'contract',
 )
 TASK = obj({'id': STRING, 'instructions': STRING, 'files': array(STRING), 'depends_on': array(STRING),
-            'visual': {'type': 'boolean'}, 'hints': array(STRING)})
+            'visual': {'type': 'boolean'}, 'hints': array(STRING),
+            'validation_criteria': array(STRING), 'verify_commands': array(array(STRING))})
 PROOF = obj({'id': STRING, 'criterion': STRING, 'owner': STRING, 'command': array(STRING),
              'test_files': array(STRING), 'steps': array(STRING), 'expected': STRING,
              'baseline': {'type': ['string', 'null']}})
@@ -145,6 +146,22 @@ def validate_plan(plan, limit, protected):
             raise FactoryError('indicateur de modification visuelle invalide')
         if 'hints' in task and (not isinstance(task['hints'], list) or not all(isinstance(h, str) for h in task['hints'])):
             raise FactoryError('indices de tâche invalides')
+        if 'validation_criteria' in task:
+            task_criteria = task['validation_criteria']
+            if not isinstance(task_criteria, list) or not all(isinstance(c, str) and c.strip() for c in task_criteria):
+                raise FactoryError('critères de validation de tâche invalides')
+        if 'verify_commands' in task:
+            verify_commands = task['verify_commands']
+            if not isinstance(verify_commands, list):
+                raise FactoryError('commandes de validation de tâche invalides')
+            for cmd in verify_commands:
+                if (
+                    not isinstance(cmd, list)
+                    or not cmd
+                    or not all(isinstance(arg, str) and arg and '\0' not in arg for arg in cmd)
+                    or not cmd[0].strip()
+                ):
+                    raise FactoryError('commandes de validation de tâche invalides')
         name = task.get('id')
         if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,31}', name) or name in dependencies:
             raise FactoryError('identifiant de tâche invalide ou dupliqué')
