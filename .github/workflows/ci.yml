@@ -8,7 +8,7 @@ on:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, codein]
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +25,12 @@ jobs:
         run: uv sync --locked
 
       - name: Install Playwright Chromium
-        run: uv run playwright install chromium --with-deps
+        run: |
+          if sudo -n true 2>/dev/null; then
+            uv run playwright install chromium --with-deps
+          else
+            uv run playwright install chromium
+          fi
 
       - name: Run SoftwareFactory test suite
         run: uv run --locked python -m unittest discover -s tests -v
