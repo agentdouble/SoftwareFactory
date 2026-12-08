@@ -25,6 +25,18 @@ def commands(subparsers):
     pol.add_argument('--bug-hunt', choices=['on', 'off'], help='activer la passe dédiée bug-hunter sur chaque demande')
     pol.add_argument('--web-health', choices=['on', 'off'], help='activer le contrôle runtime Chromium automatique')
 
+    auto = actions.add_parser('auto', help='configurer les audits QA périodiques post-merge')
+    auto.add_argument('--on', action='store_true', help='activer la QA automatique post-merge')
+    auto.add_argument('--off', action='store_true', help='désactiver la QA automatique post-merge')
+    auto.add_argument('--min-merges', type=int, help='nombre minimal de commits/merges entre deux audits QA')
+    auto.add_argument('--cooldown', type=int, help='délai minimal en secondes entre deux audits QA d’un même projet')
+    auto.add_argument('--max-parallel', type=int, help='nombre maximal d’audits QA simultanés')
+    auto.add_argument('--static-only', action='store_true', help='limiter la QA auto aux checks + crawl navigateur')
+    auto.add_argument('--full', action='store_true', help='activer aussi l’agent qa-auditor en QA auto')
+    auto.add_argument('--create-kanban', action='store_true', help='créer automatiquement les tickets de fix dans le Kanban')
+    auto.add_argument('--no-create-kanban', action='store_true', help='ne pas créer automatiquement de tickets Kanban')
+    auto.add_argument('--projects', help='liste de projets séparés par des virgules (vide = tous)')
+
 
 def dispatch(factory, args):
     if args.qa_command == 'run':
@@ -42,6 +54,20 @@ def dispatch(factory, args):
         return qa.list_runs(factory.store, args.project)
     if args.qa_command == 'show':
         return qa.show_run(factory.store, args.run_id)
+    if args.qa_command == 'auto':
+        enabled = True if args.on else (False if args.off else None)
+        static_only = True if args.static_only else (False if args.full else None)
+        create_kanban = True if args.create_kanban else (False if args.no_create_kanban else None)
+        return qa.auto_policy(
+            factory.store,
+            enabled=enabled,
+            min_merges=args.min_merges,
+            cooldown_seconds=args.cooldown,
+            max_parallel=args.max_parallel,
+            static_only=static_only,
+            create_kanban=create_kanban,
+            projects=args.projects,
+        )
     bh = None if args.bug_hunt is None else (args.bug_hunt == 'on')
     wh = None if args.web_health is None else (args.web_health == 'on')
     return qa.policy(factory.store, args.project, enable_bug_hunt=bh, enable_web_health=wh)

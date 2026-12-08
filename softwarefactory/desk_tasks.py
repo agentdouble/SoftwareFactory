@@ -197,8 +197,10 @@ def main(home, action, *args):
             if not interrupted:
                 kanban.dispatch_next(factory)
     elif action == 'qa':
-        from . import qa
+        from . import kanban, qa
+        from .storage import Busy
 
+        created = False
         try:
             project = args[0]
             opts = {}
@@ -210,7 +212,7 @@ def main(home, action, *args):
                 except ValueError:
                     opts = {}
             if not pause.is_paused(factory.store, project):
-                qa.run_audit(
+                report = qa.run_audit(
                     factory,
                     project,
                     rev=opts.get('rev'),
@@ -220,8 +222,14 @@ def main(home, action, *args):
                     create_kanban=bool(opts.get('create_kanban', False)),
                     create_issues=bool(opts.get('create_issues', False)),
                 )
-        except KeyboardInterrupt:
+                created = bool(report.get('created_jobs') or report.get('kanban_tickets'))
+        except (Busy, FactoryError):
             pass
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            if not interrupted and created:
+                kanban.dispatch_next(factory)
     elif action == 'publish_pr':
         from . import kanban, task_prs
 

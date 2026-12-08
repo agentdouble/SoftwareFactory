@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import agy, allocation, bug_hunt, bugs, merge_queue, pause, providers, sandbox_env, usage, web_health
+from . import agy, allocation, bug_hunt, bugs, impact, merge_queue, pause, providers, sandbox_env, usage, web_health
 from .agents import (
     BLOCKING_SEVERITIES,
     WRITE_ROLES,
@@ -874,9 +874,11 @@ class Factory:
                 )
             prompt = (
                 'Act as a software delivery coordinator with a strong testing and bug-detection culture. '
-                'Start from repo_digest in Request context before reading files. '
+                'Start from repo_digest in Request context before reading files (including repo_digest.test_files when present). '
                 'Explore surgically: use targeted search (rg -n) and parallel bounded file reads (line ranges), '
                 'reading only the files needed to choose exact file paths and task boundaries (typically 5-15 files max). '
+                'Include impacted existing unit/integration test files directly in task.files when a behavioral or API '
+                'change requires updating their assertions so workers do not fail checks out of scope. '
                 'Do NOT execute builds, test suites, or prototype scripts during planning — the controller runs all checks. '
                 'This checkout is the assigned repository at the pinned base commit. The controller owns '
                 'branch setup, task branches and draft PRs to the target branch in the context. '
@@ -927,6 +929,7 @@ class Factory:
             if plan['question'].strip():
                 self.store.record(key, 'question', plan['question'], state='clarify', plan=json.dumps(plan))
                 return
+            impact.augment_plan_with_companion_tests(plan, workspace, profile['protected'])
             self.store.record(key, 'planned', ', '.join(t['id'] for t in plan['tasks']), plan=json.dumps(plan))
         checks = profile['checks'] or plan['checks']
         proofs = plan.get('proofs', [])
@@ -1428,6 +1431,12 @@ class Factory:
             validation_parts.append(
                 'Targeted local verification commands (run these inside this checkout and fix any failure within your assigned files before concluding): '
                 + json.dumps(verify_commands, ensure_ascii=False)
+            )
+        related_tests = impact.find_related_tests(tree, task['files'])['related']
+        if related_tests:
+            validation_parts.append(
+                'Related existing tests outside your assigned files (inspect their contracts/assertions before editing so you do not break them; do NOT modify files outside your assignment): '
+                + json.dumps(related_tests, ensure_ascii=False)
             )
         validation_block = ('\n' + '\n'.join(validation_parts)) if validation_parts else ''
         prompt = (

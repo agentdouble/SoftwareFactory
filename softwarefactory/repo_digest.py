@@ -4,6 +4,7 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
+from .impact import discover_test_files
 from .process import git
 from .storage import FactoryError
 
@@ -265,6 +266,10 @@ def _trim_digest(digest):
         digest['directories'] = dict(list(digest['directories'].items())[:20])
     if len(json.dumps(digest, ensure_ascii=False)) <= MAX_DIGEST_CHARS:
         return digest
+    if 'test_files' in digest and len(digest['test_files']) > 15:
+        digest['test_files'] = digest['test_files'][:15]
+    if len(json.dumps(digest, ensure_ascii=False)) <= MAX_DIGEST_CHARS:
+        return digest
     manifests = digest.get('manifests')
     if isinstance(manifests, dict) and len(manifests) > 4:
         digest['manifests'] = dict(list(manifests.items())[:4])
@@ -275,6 +280,9 @@ def build_repo_digest(checkout):
     root = Path(checkout)
     tracked = _tracked_files(root)
     digest = _summarize_files(tracked)
+    test_files = discover_test_files(tracked, limit=35)
+    if test_files and 'files' not in digest:
+        digest['test_files'] = test_files
     manifests = _collect_manifests(root)
     if manifests:
         digest['manifests'] = manifests

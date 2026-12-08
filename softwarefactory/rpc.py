@@ -271,6 +271,7 @@ def overview(factory, params):
         'allocation': alloc,
         'roles': providers.role_preferences(store),
         'unblock_policy': unblocker.policy(store),
+        'qa_auto_policy': qa.auto_policy(store),
         'projects': _projects_summary(store),
         'jobs': _job_summaries(store, project=project, limit=job_limit),
         'merge_queue': _merge_queue_all(store, limit=40),
@@ -448,6 +449,18 @@ def _handle_policy(factory, target, params):
             project,
             enable_bug_hunt=params.get('bug_hunt'),
             enable_web_health=params.get('web_health'),
+        )
+    if target == 'qa_auto.set':
+        return qa.auto_policy(
+            store,
+            enabled=params.get('enabled'),
+            min_merges=params.get('min_merges'),
+            cooldown_seconds=params.get('cooldown_seconds'),
+            static_only=params.get('static_only'),
+            explore=params.get('explore'),
+            create_kanban=params.get('create_kanban'),
+            max_parallel=params.get('max_parallel'),
+            projects=params.get('projects'),
         )
     if target == 'auto_merge.set':
         enabled = bool(params.get('enabled', False))

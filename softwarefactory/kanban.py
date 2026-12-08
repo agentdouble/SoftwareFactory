@@ -1822,6 +1822,7 @@ def sync_board(
     refine_idea_launcher=None,
     unblock_launcher=None,
     publish_pr_launcher=None,
+    qa_launcher=None,
     _allow_repass=True,
     _already_launched=None,
     _open_prs_cache=None,
@@ -1850,6 +1851,7 @@ def sync_board(
     ideas_refined = []
     ideas_promoted = []
     unblocks_launched = []
+    qa_launched = []
     errors = []
     to_launch = []
     to_merge = []
@@ -1857,6 +1859,7 @@ def sync_board(
     to_refine_ideas = []
     to_unblock = []
     to_publish_pr = []
+    to_qa = []
     feedback_error_ids = set()
     open_prs_cache = _open_prs_cache if _open_prs_cache is not None else {}
     pre_launched = set(_already_launched or ())
@@ -2195,7 +2198,7 @@ def sync_board(
 
             # Step F: Auto-replenish Idées agent column & refine ideas with pending user replies
             if launch:
-                from . import ideas, unblocker
+                from . import ideas, qa, unblocker
 
                 for proj_name, profile, _cfg in ideas.enabled_projects(store):
                     if ideas.should_auto_generate(store, proj_name, profile, tickets):
@@ -2239,6 +2242,10 @@ def sync_board(
                         target_ticket.pop('error', None)
                         target_ticket['updated_at'] = _utc_now()
 
+                # Step H: Periodic post-merge QA audits on assembled target branches
+                for qa_candidate in qa.due_projects(store):
+                    to_qa.append(qa_candidate)
+
             wrote, concurrent_change = commit_board(path, base_doc, doc)
         finally:
             _SYNCING.active = False
@@ -2250,6 +2257,7 @@ def sync_board(
         or refine_idea_launcher is None
         or unblock_launcher is None
         or publish_pr_launcher is None
+        or qa_launcher is None
     ):
         from . import desk_tasks
 
@@ -2303,6 +2311,15 @@ def sync_board(
             spawn_unblock(jid)
             unblocks_launched.append(jid)
 
+        spawn_qa = (
+            qa_launcher
+            if qa_launcher is not None
+            else (lambda proj_name, opts: desk_tasks.launch(store, 'qa', proj_name, json.dumps(opts, ensure_ascii=False)))
+        )
+        for qa_candidate in to_qa:
+            spawn_qa(qa_candidate['project'], qa_candidate['opts'])
+            qa_launched.append(qa_candidate['project'])
+
     result = {
         'kanban_file': str(path),
         'submitted': submitted,
@@ -2316,6 +2333,7 @@ def sync_board(
         'ideas_refined': ideas_refined,
         'ideas_promoted': ideas_promoted,
         'unblocks_launched': unblocks_launched,
+        'qa_launched': qa_launched,
         'errors': errors,
         'wrote': wrote,
     }
@@ -2332,6 +2350,7 @@ def sync_board(
             refine_idea_launcher=refine_idea_launcher,
             unblock_launcher=unblock_launcher,
             publish_pr_launcher=publish_pr_launcher,
+            qa_launcher=qa_launcher,
             _allow_repass=False,
             _already_launched=pre_launched | set(launched),
             _open_prs_cache=open_prs_cache,
@@ -2348,6 +2367,7 @@ def sync_board(
             'ideas_refined',
             'ideas_promoted',
             'unblocks_launched',
+            'qa_launched',
             'errors',
         ):
             result[key].extend(follow[key])
@@ -2389,6 +2409,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['ideas_refined']
             or result.get('ideas_promoted')
             or result['unblocks_launched']
+            or result.get('qa_launched')
             or result['errors']
         ):
             print(json.dumps(result, ensure_ascii=False), flush=True)
