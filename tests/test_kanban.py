@@ -462,6 +462,24 @@ class KanbanBridgeTest(unittest.TestCase):
         self.assertFalse(uninstalled['enabled'])
         self.assertFalse(plist_file.exists())
 
+    def test_launchd_merged_path_includes_cargo_bin(self):
+        cargo_bin = str(Path.home() / '.cargo/bin')
+        merged = kanban_launchd.merged_path('/usr/bin:/bin').split(':')
+        self.assertIn(cargo_bin, merged)
+        self.assertEqual(1, merged.count(cargo_bin))
+
+        deduped = kanban_launchd.merged_path(f'{cargo_bin}:/usr/bin').split(':')
+        self.assertEqual(1, deduped.count(cargo_bin))
+        self.assertEqual(cargo_bin, deduped[0])
+
+        payload = kanban_launchd.build_plist(
+            self.home,
+            self.board,
+            sf_bin='/Users/test/.local/bin/sf',
+            path_env='/usr/bin',
+        )
+        self.assertIn(cargo_bin, payload['EnvironmentVariables']['PATH'].split(':'))
+
     def test_prelaunch_replies_on_ideas_card_are_folded_into_submitted_request_and_ideator_context(self):
         from softwarefactory import ideas
 

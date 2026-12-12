@@ -898,16 +898,63 @@ def resolve_test_database_url(repo=None):
     return _loopback_test_database_url(os.environ.get('TEST_DATABASE_URL'))
 
 
+_CARGO_READONLY_ENTRIES = ('registry', 'git', 'bin', 'config.toml', 'config')
+
+
+def _host_cargo_home():
+    raw = os.environ.get('CARGO_HOME')
+    if raw:
+        return Path(raw).expanduser()
+    home = os.environ.get('HOME')
+    if home:
+        return Path(home).expanduser() / '.cargo'
+    return None
+
+
 def base_env():
     env = {
         k: os.environ[k]
-        for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'GOPATH', 'GOMODCACHE')
+        for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'GOPATH', 'GOMODCACHE', 'CARGO_HOME', 'RUSTUP_HOME')
         if k in os.environ
     }
+    cargo_home = _host_cargo_home()
+    if cargo_home is not None:
+        cargo_bin = cargo_home / 'bin'
+        try:
+            if cargo_bin.is_dir():
+                cargo_bin_str = str(cargo_bin)
+                current_path = env.get('PATH', '')
+                path_parts = [p for p in current_path.split(os.pathsep) if p]
+                if not any(os.path.normpath(p) == cargo_bin_str for p in path_parts):
+                    env['PATH'] = f'{current_path}{os.pathsep}{cargo_bin_str}' if current_path else cargo_bin_str
+        except OSError:
+            pass
     safe_test_db = _loopback_test_database_url(os.environ.get('TEST_DATABASE_URL'))
     if safe_test_db:
         env['TEST_DATABASE_URL'] = safe_test_db
     return env
+
+
+def _prepare_writable_cargo_home(scratch):
+    host_cargo = _host_cargo_home()
+    if host_cargo is None:
+        return None
+    cargo_home = scratch / 'cargo-home'
+    try:
+        if not host_cargo.is_dir():
+            return None
+        cargo_home.mkdir(parents=True, exist_ok=True)
+        for name in _CARGO_READONLY_ENTRIES:
+            src = host_cargo / name
+            if src.exists():
+                os.symlink(src.resolve(), cargo_home / name)
+        global_cache = host_cargo / '.global-cache'
+        if global_cache.is_file() and not global_cache.is_symlink():
+            shutil.copy2(global_cache, cargo_home / '.global-cache')
+        return str(cargo_home)
+    except (OSError, shutil.Error):
+        shutil.rmtree(cargo_home, ignore_errors=True)
+        return None
 
 
 def _prepare_writable_npm_cache(scratch):
@@ -968,6 +1015,7 @@ def prepared_sandbox(checkout, *, repo=None):
     root = Path(checkout).resolve()
     env = base_env()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env.setdefault('CARGO_NET_OFFLINE', 'true')
     test_db_url = resolve_test_database_url(repo)
     if test_db_url:
         env['TEST_DATABASE_URL'] = test_db_url
@@ -977,6 +1025,9 @@ def prepared_sandbox(checkout, *, repo=None):
         if root.is_dir():
             scratch = Path(tempfile.mkdtemp(prefix='.sfactory-sandbox-', dir=root))
             env.update(_populate_cache_dirs(scratch))
+            cargo_home = _prepare_writable_cargo_home(scratch)
+            if cargo_home:
+                env['CARGO_HOME'] = cargo_home
             linked = _hydrate_node_modules(root, repo)
         yield env
     finally:

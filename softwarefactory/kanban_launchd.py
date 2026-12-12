@@ -14,6 +14,7 @@ DEFAULT_LOG_DIR = Path.home() / 'Library/Logs'
 ESSENTIAL_PATH_DIRS = (
     str(Path.home() / '.local/bin'),
     str(Path.home() / '.gemini/antigravity-cli/bin'),
+    str(Path.home() / '.cargo/bin'),
     '/opt/homebrew/bin',
     '/opt/homebrew/sbin',
     '/usr/local/bin',

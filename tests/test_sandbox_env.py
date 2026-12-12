@@ -438,6 +438,162 @@ class SandboxEnvTest(unittest.TestCase):
             self.assertNotIn('GOPATH', env)
             self.assertNotIn('GOMODCACHE', env)
 
+    def test_base_env_preserves_cargo_rustup_vars_and_appends_existing_cargo_bin(self):
+        custom_cargo = self.root / 'custom-cargo'
+        custom_cargo_bin = custom_cargo / 'bin'
+        custom_cargo_bin.mkdir(parents=True)
+        custom_rustup = self.root / 'custom-rustup'
+
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': '/usr/bin:/bin',
+                'HOME': str(self.root / 'empty-home'),
+                'CARGO_HOME': str(custom_cargo),
+                'RUSTUP_HOME': str(custom_rustup),
+            },
+            clear=True,
+        ):
+            env = base_env()
+            self.assertEqual(str(custom_cargo), env['CARGO_HOME'])
+            self.assertEqual(str(custom_rustup), env['RUSTUP_HOME'])
+            self.assertEqual(
+                ['/usr/bin', '/bin', str(custom_cargo_bin)],
+                env['PATH'].split(os.pathsep),
+            )
+
+        # Already present in PATH (even with trailing slash) -> never duplicated
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': f'/usr/bin{os.pathsep}{custom_cargo_bin}/',
+                'CARGO_HOME': str(custom_cargo),
+            },
+            clear=True,
+        ):
+            env = base_env()
+            self.assertEqual(f'/usr/bin{os.pathsep}{custom_cargo_bin}/', env['PATH'])
+
+        # Falls back to HOME/.cargo/bin when CARGO_HOME is unset
+        fake_home = self.root / 'home-with-cargo'
+        home_cargo_bin = fake_home / '.cargo' / 'bin'
+        home_cargo_bin.mkdir(parents=True)
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': '/usr/bin',
+                'HOME': str(fake_home),
+            },
+            clear=True,
+        ):
+            env = base_env()
+            self.assertNotIn('CARGO_HOME', env)
+            self.assertNotIn('RUSTUP_HOME', env)
+            self.assertEqual(['/usr/bin', str(home_cargo_bin)], env['PATH'].split(os.pathsep))
+
+        # Skips non-existent Cargo bin directories
+        missing_cargo = self.root / 'missing-cargo'
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': '/usr/bin',
+                'CARGO_HOME': str(missing_cargo),
+            },
+            clear=True,
+        ):
+            env = base_env()
+            self.assertEqual(str(missing_cargo), env['CARGO_HOME'])
+            self.assertEqual('/usr/bin', env['PATH'])
+
+        with patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True):
+            env = base_env()
+            self.assertNotIn('CARGO_HOME', env)
+            self.assertNotIn('RUSTUP_HOME', env)
+            self.assertEqual('/usr/bin', env['PATH'])
+
+    def test_prepared_sandbox_exposes_writable_cargo_home_overlay_and_offline_mode(self):
+        fake_home = self.root / 'cargo-fake-home'
+        host_cargo = fake_home / '.cargo'
+        (host_cargo / 'registry' / 'cache').mkdir(parents=True)
+        (host_cargo / 'registry' / 'cache' / 'demo.crate').write_text('crate-bytes')
+        (host_cargo / 'git' / 'db').mkdir(parents=True)
+        (host_cargo / 'git' / 'db' / 'repo').write_text('git-data')
+        (host_cargo / 'bin').mkdir(parents=True)
+        (host_cargo / 'bin' / 'cargo').write_text('#!/bin/sh\n')
+        (host_cargo / 'config.toml').write_text('[net]\noffline = true\n')
+        host_global_cache = host_cargo / '.global-cache'
+        host_global_cache.write_text('original-global-cache')
+        host_pkg_cache = host_cargo / '.package-cache'
+        host_pkg_cache.write_text('host-pkg-lock')
+        host_pkg_mutate = host_cargo / '.package-cache-mutate'
+        host_pkg_mutate.write_text('host-mutate-lock')
+
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': '/usr/bin',
+                'HOME': str(fake_home),
+            },
+            clear=True,
+        ):
+            with prepared_sandbox(self.repo) as sandbox_env:
+                self.assertEqual('true', sandbox_env['CARGO_NET_OFFLINE'])
+                self.assertNotIn('CARGO_TARGET_DIR', sandbox_env)
+                self.assertIn(str(host_cargo / 'bin'), sandbox_env['PATH'].split(os.pathsep))
+                cargo_home = Path(sandbox_env['CARGO_HOME'])
+                self.assertTrue(cargo_home.is_dir())
+                self.assertTrue(cargo_home.resolve().is_relative_to(self.repo.resolve()))
+
+                for name in ('registry', 'git', 'bin', 'config.toml'):
+                    entry = cargo_home / name
+                    self.assertTrue(entry.is_symlink(), f'{name} should be symlinked')
+                    self.assertEqual((host_cargo / name).resolve(), entry.resolve())
+                self.assertEqual('crate-bytes', (cargo_home / 'registry' / 'cache' / 'demo.crate').read_text())
+
+                sandbox_global = cargo_home / '.global-cache'
+                self.assertTrue(sandbox_global.is_file())
+                self.assertFalse(sandbox_global.is_symlink())
+                self.assertEqual('original-global-cache', sandbox_global.read_text())
+                sandbox_global.write_text('mutated-in-sandbox')
+
+                # Lockfiles must NOT be symlinked so Cargo can create/lock them in scratch
+                for lock_name in ('.package-cache', '.package-cache-mutate'):
+                    lock_path = cargo_home / lock_name
+                    self.assertFalse(lock_path.exists())
+                    self.assertFalse(lock_path.is_symlink())
+                    lock_path.write_text('sandbox-lock')
+
+            # Scratch cleaned up and host ~/.cargo untouched
+            self.assertFalse(cargo_home.exists())
+            self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
+            self.assertEqual('original-global-cache', host_global_cache.read_text())
+            self.assertEqual('host-pkg-lock', host_pkg_cache.read_text())
+            self.assertEqual('host-mutate-lock', host_pkg_mutate.read_text())
+            self.assertEqual('crate-bytes', (host_cargo / 'registry' / 'cache' / 'demo.crate').read_text())
+
+            # worker_cache_env must NOT override CARGO_HOME or force CARGO_NET_OFFLINE
+            with worker_cache_env() as worker_env:
+                self.assertNotIn('CARGO_HOME', worker_env)
+                self.assertNotIn('CARGO_NET_OFFLINE', worker_env)
+
+            # OSError while building overlay cleans up cargo-home and degrades gracefully
+            with patch('softwarefactory.sandbox_env.os.symlink', side_effect=OSError('symlink denied')):
+                with prepared_sandbox(self.repo) as sandbox_env:
+                    self.assertEqual('true', sandbox_env['CARGO_NET_OFFLINE'])
+                    self.assertNotIn('CARGO_HOME', sandbox_env)
+                    scratch_dirs = list(self.repo.glob('.sfactory-sandbox-*'))
+                    self.assertEqual(1, len(scratch_dirs))
+                    self.assertFalse((scratch_dirs[0] / 'cargo-home').exists())
+            self.assertEqual([], list(self.repo.glob('.sfactory-sandbox-*')))
+
+        # Missing host Cargo home leaves CARGO_HOME unset while still enforcing CARGO_NET_OFFLINE
+        empty_home = self.root / 'no-cargo-home'
+        empty_home.mkdir()
+        with patch.dict(os.environ, {'PATH': '/usr/bin', 'HOME': str(empty_home)}, clear=True):
+            with prepared_sandbox(self.repo) as sandbox_env:
+                self.assertEqual('true', sandbox_env['CARGO_NET_OFFLINE'])
+                self.assertNotIn('CARGO_HOME', sandbox_env)
+
     def test_prepared_sandbox_injects_writable_caches_and_cleans_scratch(self):
         (self.repo / 'README.md').write_text('ok\n')
         git(self.repo, 'add', '.')
