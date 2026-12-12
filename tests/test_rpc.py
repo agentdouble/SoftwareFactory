@@ -257,6 +257,60 @@ class TestRPCAndLaunchdHardening(unittest.TestCase):
         written2 = plistlib.loads(existing.read_bytes())
         self.assertEqual(written2['EnvironmentVariables']['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'], '1')
 
+    def test_service_stop_and_launch_rpc_and_cli(self):
+        from softwarefactory import kanban_launchd
+        from softwarefactory.cli import dispatch, parser
+
+        plist_dir = Path(self.tmp.name) / 'LaunchAgents'
+        log_dir = Path(self.tmp.name) / 'Logs'
+        board_file = Path(self.tmp.name) / 'kanban.json'
+        kanban_launchd.install(
+            self.factory.store,
+            kanban_file=board_file,
+            plist_dir=plist_dir,
+            log_dir=log_dir,
+            load=False,
+        )
+
+        calls = []
+
+        def fake_launchctl(*args, check=False):
+            calls.append(args)
+            return mock.Mock(returncode=0, stdout='', stderr='')
+
+        with mock.patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'), \
+             mock.patch('softwarefactory.kanban_launchd._launchctl', side_effect=fake_launchctl), \
+             mock.patch('softwarefactory.kanban_launchd.is_loaded', side_effect=[False, False, True, True]), \
+             mock.patch('softwarefactory.kanban_launchd.pause.stop_active', return_value={'stopped_pids': [4242], 'paused_jobs': ['j1'], 'requeued_merges': []}) as stop_mock:
+            stopped = kanban_launchd.stop(self.factory.store, plist_dir=plist_dir)
+            self.assertEqual(stopped['stopped_pids'], [4242])
+            self.assertEqual(stopped['paused_jobs'], ['j1'])
+            self.assertTrue(stopped['plist_installed'])
+            self.assertEqual(calls[0][0], 'bootout')
+            stop_mock.assert_called_once()
+
+            started = kanban_launchd.start(self.factory.store, plist_dir=plist_dir)
+            self.assertTrue(started['loaded'])
+            self.assertEqual([c[0] for c in calls[1:]], ['bootstrap', 'kickstart'])
+
+        with mock.patch('softwarefactory.kanban_launchd.stop', return_value={'loaded': False, 'stopped_pids': []}) as rpc_stop, \
+             mock.patch('softwarefactory.kanban_launchd.start', return_value={'loaded': True}) as rpc_start:
+            res_stop = rpc.invoke(self.factory, 'service.stop', {})
+            self.assertFalse(res_stop['loaded'])
+            rpc_stop.assert_called_once()
+
+            res_start = rpc.invoke(self.factory, 'service.start', {})
+            self.assertTrue(res_start['loaded'])
+            res_launch = rpc.invoke(self.factory, 'service.launch', {})
+            self.assertTrue(res_launch['loaded'])
+            self.assertEqual(rpc_start.call_count, 2)
+
+            p = parser()
+            dispatch(self.factory, p.parse_args(['stop']))
+            dispatch(self.factory, p.parse_args(['launch']))
+            self.assertEqual(rpc_stop.call_count, 2)
+            self.assertEqual(rpc_start.call_count, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

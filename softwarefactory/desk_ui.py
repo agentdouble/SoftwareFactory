@@ -53,6 +53,8 @@ SLASH_COMMANDS = (
     ('/ideas', 'Activer et orienter l’agent d’idées pour ce projet', False),
     ('/unblock', 'Configurer et lancer l’agent Débloqueur', False),
     ('/pause', 'Mettre en pause ou reprendre ce projet (ou toute la factory)', False),
+    ('/stop', 'Arrêter le service SoftwareFactory et tous les workers actifs', False),
+    ('/launch', 'Démarrer le service SoftwareFactory', False),
     ('/auto-merge', 'Activer ou couper le merge automatique (In Progress → Merge)', False),
     ('/full-auto', 'Activer ou couper le mode full-auto (idées → tâche → PR → merge)', True),
     ('/branche', 'Choisir ou créer la branche cible du projet (ex: /branche sf ou /branche dev)', True),
@@ -524,24 +526,30 @@ class Workspace:
             target = self.alloc_tasks
         elif page == 'pause':
             st = self.desk.pause_status()
+            svc = self.desk.service_status()
             proj_paused = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
             all_paused = st['paused_all']
+            svc_loaded = bool(svc.get('loaded'))
             proj_label = 'En pause' if proj_paused else ('En pause (globale)' if all_paused else 'Actif')
             all_label = 'En pause globale' if all_paused else 'Active'
+            svc_label = 'Actif' if svc_loaded else ('Arrêté' if svc.get('plist_installed') else 'Non installé')
             others = [name for name in st['projects'] if name.casefold() != self.desk.project.casefold()]
             others_label = ', '.join(others) if others else 'Aucun'
             proj_btn = 'Reprendre ce projet' if proj_paused else 'Mettre ce projet en pause'
             all_btn = 'Lever pause globale' if all_paused else 'Pause globale'
+            svc_btn = 'Stop SF' if svc_loaded else 'Launch SF'
             btns = self.buttons(
                 [
                     (proj_btn, self.toggle_project_pause),
                     (all_btn, self.toggle_global_pause),
+                    (svc_btn, self.toggle_service),
                     ('Retour', lambda: self.show('chat')),
                 ]
             )
             self.view = Frame(
                 HSplit(
                     [
+                        Label(f'Service LaunchAgent · {svc_label}'),
                         Label(f'Projet {self.desk.project} · {proj_label}'),
                         Label(f'Factory globale · {all_label}'),
                         Label(f'Autres projets en pause · {others_label}'),
@@ -549,7 +557,7 @@ class Workspace:
                         Window(),
                     ]
                 ),
-                title=f'Pause · {self.desk.project}',
+                title=f'Pause & Service · {self.desk.project}',
             )
             target = btns
         elif page == 'auto-merge':
@@ -861,6 +869,24 @@ class Workspace:
         self.show('pause')
         self.notice = msg
 
+    def toggle_service(self):
+        svc = self.desk.service_status()
+        try:
+            if svc.get('loaded'):
+                res = self.desk.stop_service()
+                stopped = len(res.get('stopped_pids') or [])
+                suffix = f' · {stopped} processus arrêté(s)' if stopped else ''
+                msg = f'Service SoftwareFactory arrêté{suffix}'
+            else:
+                self.desk.launch_service()
+                msg = 'Service SoftwareFactory démarré'
+        except (FactoryError, OSError) as exc:
+            self.notice = str(exc)
+            return
+        self.update()
+        self.show('pause')
+        self.notice = msg
+
     def toggle_project_auto_merge(self):
         st = self.desk.auto_merge_status()
         proj_on = any(k.casefold() == self.desk.project.casefold() for k in st['projects'])
@@ -968,6 +994,22 @@ class Workspace:
                 self.update()
                 self.show('chat')
                 self.notice = f"Bug {bug['id']} enregistré · correction lancée"
+            elif command.split()[:1] == ['/stop']:
+                res = self.desk.stop_service()
+                stopped = len(res.get('stopped_pids') or [])
+                suffix = f' · {stopped} processus arrêté(s)' if stopped else ''
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = f'Service SoftwareFactory arrêté{suffix}'
+            elif command.split()[:1] == ['/launch']:
+                self.desk.launch_service()
+                self.editor.text = draft
+                self.editor.buffer.cursor_position = len(draft)
+                self.update()
+                self.show('chat')
+                self.notice = 'Service SoftwareFactory démarré'
             elif command.split()[:1] == ['/pause'] and len(command.split()) > 1:
                 tokens = command.split()[1:]
                 mode = tokens[0].casefold()

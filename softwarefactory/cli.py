@@ -14,6 +14,7 @@ from . import (
     full_auto_cli,
     ideas_cli,
     kanban_cli,
+    kanban_launchd,
     pause,
     pause_cli,
     providers,
@@ -49,6 +50,11 @@ def parser():
     bug_cli.commands(commands)
     qa_cli.commands(commands)
     rpc.commands(commands)
+    stop_cmd = commands.add_parser('stop', help='arrêter le service SoftwareFactory et tous les workers actifs')
+    stop_cmd.add_argument('--no-kill', action='store_true', help='décharger le LaunchAgent sans interrompre les workers en cours')
+    launch_cmd = commands.add_parser('launch', aliases=['start'], help='démarrer le service SoftwareFactory')
+    launch_cmd.add_argument('--file', type=Path, help='fichier kanban.json de Mimpli (si installation nécessaire)')
+    launch_cmd.add_argument('--no-kickstart', action='store_true', help='charger le LaunchAgent sans déclencher une synchro immédiate')
     init = commands.add_parser('init', help='enregistrer un dépôt et ses vérifications')
     init.add_argument('project')
     init.add_argument('--repo', default='.')
@@ -160,6 +166,14 @@ def dispatch(factory, args):
         return qa_cli.dispatch(factory, args)
     if args.command == 'rpc':
         return rpc.dispatch(factory, args)
+    if args.command == 'stop':
+        return kanban_launchd.stop(factory.store, kill_processes=not args.no_kill)
+    if args.command in ('launch', 'start'):
+        return kanban_launchd.start(
+            factory.store,
+            kanban_file=args.file,
+            kickstart=not args.no_kickstart,
+        )
     if args.command == 'init':
         factory.register(args.project, args.repo, [shlex.split(c) for c in args.check], args.branch,
                          args.parallel, args.attempts, args.timeout, args.max_tasks, args.protect, args.model,

@@ -40,3 +40,41 @@ class DashboardTest(unittest.TestCase):
             view = snapshot(store, job)['job']
             self.assertEqual('interrupted', view['state'])
             self.assertEqual(['done', 'stopped'], [a['state'] for a in view['runs'][0]['agents']])
+
+    def test_dashboard_service_endpoints(self):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from unittest import mock
+        from softwarefactory.dashboard import Handler
+
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root))
+            server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+            server.store = store
+            port = server.server_port
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with mock.patch('softwarefactory.kanban_launchd.service_status', return_value={'loaded': True}), \
+                     mock.patch('softwarefactory.kanban_launchd.stop', return_value={'loaded': False, 'stopped_pids': [99]}), \
+                     mock.patch('softwarefactory.kanban_launchd.start', return_value={'loaded': True}):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+                    conn.request('GET', '/api/service')
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read()), {'loaded': True})
+
+                    conn.request('POST', '/api/service/stop')
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read()), {'loaded': False, 'stopped_pids': [99]})
+
+                    conn.request('POST', '/api/service/launch')
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read()), {'loaded': True})
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()

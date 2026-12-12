@@ -193,10 +193,16 @@ def install(
     }
 
 
-def uninstall(store, *, plist_dir=None, unload=True, keep_sync=False):
+def uninstall(store, *, plist_dir=None, unload=True, keep_sync=False, stop_processes=None):
     target_plist = plist_path(plist_dir)
     if unload and sys.platform == 'darwin':
         _launchctl('bootout', f'{_launchctl_domain()}/{LABEL}')
+    should_stop = unload if stop_processes is None else bool(stop_processes)
+    stopped = (
+        pause.stop_active(store, all_projects=True, reason='LaunchAgent SoftwareFactory désinstallé.', kill_processes=True)
+        if should_stop
+        else {'stopped_pids': [], 'paused_jobs': [], 'requeued_merges': []}
+    )
     removed = False
     if target_plist.exists():
         target_plist.unlink()
@@ -208,7 +214,69 @@ def uninstall(store, *, plist_dir=None, unload=True, keep_sync=False):
         'plist': str(target_plist),
         'removed': removed,
         'loaded': is_loaded() if unload else False,
+        **stopped,
     }
+
+
+def stop(store, *, plist_dir=None, kill_processes=True, reason=''):
+    if sys.platform == 'darwin':
+        _launchctl('bootout', f'{_launchctl_domain()}/{LABEL}')
+    stopped = pause.stop_active(
+        store,
+        all_projects=True,
+        reason=str(reason or '').strip() or 'Service SoftwareFactory arrêté.',
+        kill_processes=bool(kill_processes),
+    )
+    return {
+        **service_status(store, plist_dir=plist_dir),
+        **stopped,
+    }
+
+
+def start(
+    store,
+    *,
+    plist_dir=None,
+    kanban_file=None,
+    max_parallel=None,
+    trigger_status=None,
+    sf_bin=None,
+    log_dir=None,
+    kickstart=True,
+):
+    if sys.platform != 'darwin':
+        raise FactoryError('launchd est disponible uniquement sur macOS ; utiliser sf kanban watch')
+    target_plist = plist_path(plist_dir)
+    domain = _launchctl_domain()
+    service = f'{domain}/{LABEL}'
+    if not target_plist.is_file():
+        install(
+            store,
+            kanban_file=kanban_file,
+            max_parallel=max_parallel,
+            trigger_status=trigger_status,
+            sf_bin=sf_bin,
+            plist_dir=plist_dir,
+            log_dir=log_dir,
+            load=True,
+        )
+    else:
+        cfg = kanban.config(store)
+        if not cfg.get('enabled'):
+            kanban.configure(
+                store,
+                kanban_file=kanban_file or cfg.get('kanban_file') or None,
+                max_parallel=max_parallel if max_parallel is not None else cfg.get('max_parallel'),
+                trigger_status=trigger_status or cfg.get('trigger_status'),
+            )
+        if not is_loaded():
+            _launchctl('bootstrap', domain, str(target_plist), check=True)
+    if kickstart:
+        _launchctl('kickstart', service)
+    return service_status(store, plist_dir=plist_dir)
+
+
+launch = start
 
 
 def restart(store, *, plist_dir=None, kill=False):

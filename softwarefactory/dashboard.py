@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, urlsplit
 
+from . import kanban_launchd
 from .monitor import snapshot
 from .storage import FactoryError
 
@@ -25,9 +26,32 @@ def local_url(port, job=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _valid_host(self):
         port = self.server.server_port
-        if self.headers.get('Host') not in (f'127.0.0.1:{port}', f'localhost:{port}'):
+        return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+
+    def _valid_origin(self):
+        origin = self.headers.get('Origin')
+        if not origin:
+            return True
+        port = self.server.server_port
+        return origin in (f'http://127.0.0.1:{port}', f'http://localhost:{port}')
+
+    def _send_bytes(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type + '; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if not self._valid_host():
             self.send_error(403)
             return
         url = urlsplit(self.path)
@@ -37,6 +61,9 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == '/api/identity':
             content_type = 'application/json'
             body = json.dumps({'store': store_id(self.server.store)}).encode()
+        elif url.path == '/api/service':
+            content_type = 'application/json'
+            body = json.dumps(kanban_launchd.service_status(self.server.store), ensure_ascii=False).encode()
         elif url.path == '/api/watch':
             job = parse_qs(url.query).get('job', [None])[0]
             try:
@@ -51,17 +78,27 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
-        self.send_header('Content-Type', content_type + '; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
-        self.end_headers()
+        self._send_bytes(200, content_type, body)
+
+    def do_POST(self):
+        if not self._valid_host() or not self._valid_origin():
+            self.send_error(403)
+            return
+        url = urlsplit(self.path)
         try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            if url.path == '/api/service/stop':
+                data = kanban_launchd.stop(self.server.store)
+            elif url.path in ('/api/service/launch', '/api/service/start'):
+                data = kanban_launchd.start(self.server.store)
+            else:
+                self.send_error(404)
+                return
+        except FactoryError as exc:
+            body = json.dumps({'error': str(exc)}, ensure_ascii=False).encode()
+            self._send_bytes(400, 'application/json', body)
+            return
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self._send_bytes(200, 'application/json', body)
 
     def log_message(self, format, *args):
         pass

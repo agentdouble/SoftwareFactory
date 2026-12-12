@@ -296,6 +296,20 @@ def _handle_service(factory, action, params):
         )
     if action == 'restart':
         return kanban_launchd.restart(store, kill=bool(params.get('kill', False)))
+    if action == 'stop':
+        return kanban_launchd.stop(
+            store,
+            kill_processes=bool(params.get('kill_processes', True)),
+            reason=str(params.get('reason') or ''),
+        )
+    if action in ('start', 'launch'):
+        return kanban_launchd.start(
+            store,
+            kanban_file=params.get('kanban_file'),
+            max_parallel=params.get('max_parallel'),
+            trigger_status=params.get('trigger_status'),
+            kickstart=bool(params.get('kickstart', True)),
+        )
     if action == 'install':
         return kanban_launchd.install(
             store,

@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 
-from . import allocation, auto_merge, branches, bugs, desk_tasks, full_auto, ideas, merge_queue, pause, providers, qa, unblocker
+from . import allocation, auto_merge, branches, bugs, desk_tasks, full_auto, ideas, kanban_launchd, merge_queue, pause, providers, qa, unblocker
 from .github import origin
 from .monitor import controller_present
 from .storage import FactoryError
@@ -121,6 +121,15 @@ class Desk:
 
     def unpause_all(self, *, dispatch=True):
         return pause.unpause_all(self.factory, dispatch=dispatch)
+
+    def service_status(self):
+        return kanban_launchd.service_status(self.store)
+
+    def stop_service(self, *, kill_processes=True):
+        return kanban_launchd.stop(self.store, kill_processes=kill_processes)
+
+    def launch_service(self, *, kickstart=True):
+        return kanban_launchd.start(self.store, kickstart=kickstart)
 
     def auto_merge_status(self):
         return auto_merge.status(self.store)

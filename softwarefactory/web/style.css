@@ -9,7 +9,13 @@
 body {margin:0; background:var(--bg); color:var(--white); font:15px/1.5 var(--sans)}
 .wrap {width:min(1380px,100%); padding:0 clamp(16px,4vw,64px); margin:auto}
 header {border-bottom:1px solid var(--line)}
-.mast,.brand,.connection,.panel-head,.run-head,.job-line,.caption,.agent-name {display:flex; align-items:center}
+.mast,.brand,.mast-actions,.connection,.panel-head,.run-head,.job-line,.caption,.agent-name {display:flex; align-items:center}
+.mast-actions {gap:12px}
+.service-btn {font:12px/1 var(--mono);padding:7px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--white);cursor:pointer}
+.service-btn:hover:not(:disabled) {background:#242c31;border-color:#566972}
+.service-btn[data-action="launch"] {border-color:var(--mint);color:var(--mint)}
+.service-btn[data-action="stop"] {border-color:var(--coral);color:var(--coral)}
+.service-btn:disabled {opacity:.5;cursor:default}
 .mast,.panel-head,.run-head {justify-content:space-between}
 .mast {height:64px}
 .brand {gap:12px;font-size:17px;font-weight:700;letter-spacing:-.035em}

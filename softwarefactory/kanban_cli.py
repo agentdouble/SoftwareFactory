@@ -38,6 +38,13 @@ def commands(parent):
 
     sub.add_parser('disable', help='désactiver la synchro sf ↔ Kanban')
 
+    stop_cmd = sub.add_parser('stop', help='arrêter le LaunchAgent et les workers actifs sans désinstaller')
+    stop_cmd.add_argument('--no-kill', action='store_true', help='décharger le LaunchAgent sans interrompre les workers en cours')
+
+    start_cmd = sub.add_parser('start', aliases=['launch'], help='démarrer le LaunchAgent SoftwareFactory')
+    start_cmd.add_argument('--file', type=Path, help='fichier kanban.json de Mimpli (si installation nécessaire)')
+    start_cmd.add_argument('--no-kickstart', action='store_true', help='charger le LaunchAgent sans déclencher une synchro immédiate')
+
 
 def dispatch(factory, args):
     action = args.kanban_action
@@ -83,4 +90,12 @@ def dispatch(factory, args):
         )
     if action == 'disable':
         return kanban.disable(factory.store)
+    if action == 'stop':
+        return kanban_launchd.stop(factory.store, kill_processes=not args.no_kill)
+    if action in ('start', 'launch'):
+        return kanban_launchd.start(
+            factory.store,
+            kanban_file=args.file,
+            kickstart=not args.no_kickstart,
+        )
     return None
