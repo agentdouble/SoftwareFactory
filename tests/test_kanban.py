@@ -413,16 +413,17 @@ class KanbanBridgeTest(unittest.TestCase):
     def test_launchd_plist_generation_and_cli_commands(self):
         plist_dir = self.root / 'LaunchAgents'
         log_dir = self.root / 'Logs'
-        installed = kanban_launchd.install(
-            self.factory.store,
-            kanban_file=self.board,
-            max_parallel=3,
-            trigger_status='todo',
-            sf_bin='/Users/test/.local/bin/sf',
-            plist_dir=plist_dir,
-            log_dir=log_dir,
-            load=False,
-        )
+        with patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'):
+            installed = kanban_launchd.install(
+                self.factory.store,
+                kanban_file=self.board,
+                max_parallel=3,
+                trigger_status='todo',
+                sf_bin='/Users/test/.local/bin/sf',
+                plist_dir=plist_dir,
+                log_dir=log_dir,
+                load=False,
+            )
         self.assertTrue(installed['enabled'])
         self.assertEqual(3, installed['max_parallel'])
         self.assertEqual('todo', installed['trigger_status'])
@@ -457,10 +458,92 @@ class KanbanBridgeTest(unittest.TestCase):
         sync_res = dispatch(self.factory, sync_args)
         self.assertEqual(str(self.board.resolve()), sync_res['kanban_file'])
 
-        uninstalled = kanban_launchd.uninstall(self.factory.store, plist_dir=plist_dir, unload=False)
+        with patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'):
+            uninstalled = kanban_launchd.uninstall(self.factory.store, plist_dir=plist_dir, unload=False)
         self.assertTrue(uninstalled['removed'])
         self.assertFalse(uninstalled['enabled'])
         self.assertFalse(plist_file.exists())
+
+    def test_systemd_unit_generation_and_lifecycle_on_linux(self):
+        unit_dir = self.root / 'systemd'
+        log_dir = self.root / 'linux-logs'
+        calls = []
+
+        def fake_systemctl(*args, check=False):
+            calls.append(args)
+            if args and args[0] == 'is-active':
+                return type('P', (), {'returncode': 0, 'stdout': 'active\n', 'stderr': ''})()
+            return type('P', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        with patch('softwarefactory.kanban_launchd.sys.platform', 'linux'), \
+             patch('softwarefactory.kanban_launchd._systemctl', side_effect=fake_systemctl):
+            installed = kanban_launchd.install(
+                self.factory.store,
+                kanban_file=self.board,
+                max_parallel=4,
+                trigger_status='todo',
+                sf_bin='/home/agentia/.local/bin/sf',
+                plist_dir=unit_dir,
+                log_dir=log_dir,
+                load=True,
+            )
+            self.assertEqual(installed['backend'], 'systemd')
+            self.assertEqual(installed['label'], kanban_launchd.SYSTEMD_UNIT_PREFIX)
+            self.assertTrue(installed['loaded'])
+
+            service_file = Path(installed['units']['service'])
+            path_file = Path(installed['units']['path'])
+            timer_file = Path(installed['units']['timer'])
+            self.assertTrue(service_file.is_file())
+            self.assertTrue(path_file.is_file())
+            self.assertTrue(timer_file.is_file())
+
+            service_text = service_file.read_text(encoding='utf-8')
+            self.assertIn('Type=oneshot', service_text)
+            self.assertIn('KillMode=process', service_text)
+            self.assertIn('StartLimitIntervalSec=0', service_text)
+            self.assertIn('/home/agentia/.local/bin/sf', service_text)
+            self.assertIn('kanban" "sync" "--quiet"', service_text)
+
+            path_text = path_file.read_text(encoding='utf-8')
+            self.assertIn(f'PathModified={self.board.resolve()}', path_text)
+            self.assertNotIn('PathExists=', path_text)
+
+            timer_text = timer_file.read_text(encoding='utf-8')
+            self.assertIn('OnUnitActiveSec=30s', timer_text)
+
+            # Preserves custom Environment= across reinstall
+            service_file.write_text(
+                service_text.replace(
+                    'Type=oneshot\n',
+                    'Type=oneshot\nEnvironment="CUSTOM_LINUX_VAR=keep-me"\n',
+                ),
+                encoding='utf-8',
+            )
+            kanban_launchd.install(
+                self.factory.store,
+                kanban_file=self.board,
+                sf_bin='/home/agentia/.local/bin/sf',
+                plist_dir=unit_dir,
+                log_dir=log_dir,
+                load=False,
+            )
+            self.assertIn('Environment="CUSTOM_LINUX_VAR=keep-me"', service_file.read_text(encoding='utf-8'))
+
+            st = kanban_launchd.service_status(self.factory.store, plist_dir=unit_dir)
+            self.assertEqual(st['backend'], 'systemd')
+            self.assertTrue(st['plist_installed'])
+            self.assertTrue(st['loaded'])
+
+            kanban_launchd.stop(self.factory.store, plist_dir=unit_dir, kill_processes=False)
+            kanban_launchd.start(self.factory.store, plist_dir=unit_dir)
+            kanban_launchd.restart(self.factory.store, plist_dir=unit_dir, kill=True)
+
+            uninstalled = kanban_launchd.uninstall(self.factory.store, plist_dir=unit_dir, unload=True, stop_processes=False)
+            self.assertTrue(uninstalled['removed'])
+            self.assertFalse(service_file.exists())
+            self.assertFalse(path_file.exists())
+            self.assertFalse(timer_file.exists())
 
     def test_launchd_merged_path_includes_cargo_bin(self):
         cargo_bin = str(Path.home() / '.cargo/bin')

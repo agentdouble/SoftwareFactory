@@ -229,7 +229,8 @@ class TestRPCAndLaunchdHardening(unittest.TestCase):
                 fmt=plistlib.FMT_XML,
             )
         )
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with mock.patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'), \
+             mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', None)
             kanban_launchd.install(
                 self.factory.store,
@@ -246,7 +247,8 @@ class TestRPCAndLaunchdHardening(unittest.TestCase):
 
         # Also check env fallback when no existing plist
         existing.unlink()
-        with mock.patch.dict(os.environ, {'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': '1'}, clear=False):
+        with mock.patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'), \
+             mock.patch.dict(os.environ, {'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': '1'}, clear=False):
             kanban_launchd.install(
                 self.factory.store,
                 kanban_file=board_file,
@@ -264,13 +266,14 @@ class TestRPCAndLaunchdHardening(unittest.TestCase):
         plist_dir = Path(self.tmp.name) / 'LaunchAgents'
         log_dir = Path(self.tmp.name) / 'Logs'
         board_file = Path(self.tmp.name) / 'kanban.json'
-        kanban_launchd.install(
-            self.factory.store,
-            kanban_file=board_file,
-            plist_dir=plist_dir,
-            log_dir=log_dir,
-            load=False,
-        )
+        with mock.patch('softwarefactory.kanban_launchd.sys.platform', 'darwin'):
+            kanban_launchd.install(
+                self.factory.store,
+                kanban_file=board_file,
+                plist_dir=plist_dir,
+                log_dir=log_dir,
+                load=False,
+            )
 
         calls = []
 

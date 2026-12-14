@@ -253,7 +253,7 @@ def overview(factory, params):
     project = (params.get('project') or '').strip() or None
     job_limit = int(params.get('job_limit', 60))
     svc = kanban_launchd.service_status(store)
-    svc['error_log_tail'] = _tail_file(kanban_launchd.DEFAULT_LOG_DIR / 'softwarefactory-kanban-error.log')
+    svc['error_log_tail'] = _tail_file(kanban_launchd.default_log_dir() / 'softwarefactory-kanban-error.log')
     alloc = {**allocation.current(store), **allocation.live_usage(store)}
     return {
         'schema_version': SCHEMA_VERSION,
@@ -286,7 +286,7 @@ def _handle_service(factory, action, params):
     store = factory.store
     if action == 'status':
         svc = kanban_launchd.service_status(store)
-        svc['error_log_tail'] = _tail_file(kanban_launchd.DEFAULT_LOG_DIR / 'softwarefactory-kanban-error.log')
+        svc['error_log_tail'] = _tail_file(kanban_launchd.default_log_dir() / 'softwarefactory-kanban-error.log')
         return svc
     if action == 'sync':
         return kanban.sync_board(
