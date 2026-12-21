@@ -1850,6 +1850,7 @@ def sync_board(
     ideas_launched = []
     ideas_refined = []
     ideas_promoted = []
+    issues_imported = []
     unblocks_launched = []
     qa_launched = []
     errors = []
@@ -1876,6 +1877,11 @@ def sync_board(
             _sync_auto_merge_state(factory, doc)
             _retarget_mismatched_tickets(factory, tickets)
             _sync_ticket_pause_state(factory, doc)
+
+            # Step A-1: Import enabled GitHub issues (label-filtered, deduplicated) and reconcile PR comments
+            from . import issues as gh_issues
+
+            issues_imported.extend(gh_issues.sync_board_issues(factory, tickets, errors=errors))
 
             # Step A0: In full-auto mode, promote pending ideas into trigger status up to project capacity
             if launch:
@@ -1952,6 +1958,7 @@ def sync_board(
 
                 _clear_error_record(store, ticket_id)
                 _save_link(store, job_id, ticket_id, 'kanban')
+                gh_issues.bind_ticket_job(store, ticket_id, job_id)
                 ticket['job_id'] = job_id
                 ticket.pop('needs_attention', None)
                 ticket.pop('error', None)
@@ -2332,6 +2339,7 @@ def sync_board(
         'ideas_launched': ideas_launched,
         'ideas_refined': ideas_refined,
         'ideas_promoted': ideas_promoted,
+        'issues_imported': issues_imported,
         'unblocks_launched': unblocks_launched,
         'qa_launched': qa_launched,
         'errors': errors,
@@ -2366,6 +2374,7 @@ def sync_board(
             'ideas_launched',
             'ideas_refined',
             'ideas_promoted',
+            'issues_imported',
             'unblocks_launched',
             'qa_launched',
             'errors',
@@ -2408,6 +2417,7 @@ def watch_board(factory, *, kanban_file=None, interval=1.5, max_parallel=None, t
             or result['ideas_launched']
             or result['ideas_refined']
             or result.get('ideas_promoted')
+            or result.get('issues_imported')
             or result['unblocks_launched']
             or result.get('qa_launched')
             or result['errors']

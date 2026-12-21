@@ -13,6 +13,7 @@ from . import (
     bug_cli,
     full_auto_cli,
     ideas_cli,
+    issues_cli,
     kanban_cli,
     kanban_launchd,
     pause,
@@ -42,6 +43,7 @@ def parser():
     design_cli.commands(commands)
     kanban_cli.commands(commands)
     ideas_cli.commands(commands)
+    issues_cli.commands(commands)
     unblock_cli.commands(commands)
     pause_cli.commands(commands)
     auto_merge_cli.commands(commands)
@@ -150,6 +152,8 @@ def dispatch(factory, args):
         return kanban_cli.dispatch(factory, args)
     if args.command == 'ideas':
         return ideas_cli.dispatch(factory, args)
+    if args.command == 'issues':
+        return issues_cli.dispatch(factory, args)
     if args.command == 'unblock':
         return unblock_cli.dispatch(factory, args)
     if args.command in ('pause', 'unpause'):

@@ -130,9 +130,11 @@ def _job_pr_outcome(
             detail = json.dumps(dict(branch=branch, state=state, head=head, url=url, error=error))
             db.execute("INSERT INTO events(job,kind,detail) VALUES (?,'job_pr',?)", (job_id, detail))
     if changed:
-        from . import kanban
+        from . import issues, kanban
 
         kanban.notify_job(store, job_id, kind='job_pr')
+        if state == 'opened' and url:
+            issues.notify_pr_opened(store, job_id, url)
 
 
 def publish_job_pr(store, job_id):
@@ -223,6 +225,11 @@ def publish_job_pr(store, job_id):
             if task_lines:
                 body += f"\nTâches intégrées\n\n{task_lines}\n"
             body += f"\nDemande SoftwareFactory `{job['id']}`. Candidat vérifié `{candidate[:12]}`."
+            from . import issues
+
+            closing_ref = issues.closing_reference_for_job(store, job_id, slug=slug)
+            if closing_ref:
+                body += f'\n\n{closing_ref}\n'
             link = gh(
                 repo,
                 'create',

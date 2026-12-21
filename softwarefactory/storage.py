@@ -78,6 +78,23 @@ class Store:
                 CREATE TABLE IF NOT EXISTS kanban_errors(
                     ticket_id TEXT PRIMARY KEY, project_path TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS github_issues(
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    author TEXT NOT NULL DEFAULT '',
+                    job_id TEXT NOT NULL DEFAULT '',
+                    ticket_id TEXT NOT NULL DEFAULT '',
+                    pr_url TEXT NOT NULL DEFAULT '',
+                    commented_pr_url TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'imported',
+                    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    PRIMARY KEY(slug, number)
+                );
+                CREATE INDEX IF NOT EXISTS github_issues_job ON github_issues(job_id);
                 CREATE TABLE IF NOT EXISTS bugs(
                     id TEXT PRIMARY KEY,
                     fingerprint TEXT NOT NULL,

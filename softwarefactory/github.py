@@ -76,10 +76,16 @@ def deliver(factory, job):
         if not remote:
             git(repo, 'push', 'origin', sha + ':refs/heads/' + branch)
         body = f'Candidat vérifié par SoftwareFactory.\n\nDemande `{job}`\n\nCommit `{sha}`\n'
+        from . import issues
+
+        closing_ref = issues.closing_reference_for_job(factory.store, job, slug=slug)
+        if closing_ref:
+            body += f'\n{closing_ref}\n'
         url = gh(repo, 'create', '--repo', slug, '--draft', '--head', branch, '--base', target,
                  '--title', 'SoftwareFactory · ' + data['request'].splitlines()[0][:120],
                  '--body-file', '-', body=body)
         factory.store.record(job, 'pr_opened', url, state='pr_opened')
+        issues.notify_pr_opened(factory.store, job, url)
         publish_preview(factory.store, data, factory.store.directory(job) / 'objects.git',
                         origin, slug, url, data['base'], sha)
         return url

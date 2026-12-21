@@ -12,6 +12,7 @@ from . import (
     desk_tasks,
     full_auto,
     ideas,
+    issues,
     kanban,
     kanban_launchd,
     merge_queue,
@@ -204,6 +205,7 @@ def _projects_summary(store):
     paused_names = {k.casefold() for k in pause_state['projects']}
     auto_names = {k.casefold() for k in auto_state['projects']}
     full_auto_names = {k.casefold() for k in full_auto_state['projects']}
+    issues_policies = issues.policy(store)['projects']
 
     result = []
     for name, profile in store.list_projects():
@@ -231,6 +233,7 @@ def _projects_summary(store):
                 'max_ideas': int(idea_pol['max_ideas']),
                 'guidance': str(idea_pol['guidance'] or ''),
             },
+            'issues': issues_policies.get(name, dict(issues.DEFAULT_POLICY)),
             'bug_hunt': bool(profile.get('bug_hunt', False)),
             'web_health': bool(profile.get('web_health', True)),
             'auto_merge': bool(auto_state['enabled_all'] or name.casefold() in auto_names),
@@ -272,6 +275,7 @@ def overview(factory, params):
         'roles': providers.role_preferences(store),
         'unblock_policy': unblocker.policy(store),
         'qa_auto_policy': qa.auto_policy(store),
+        'issues_policy': issues.policy(store),
         'projects': _projects_summary(store),
         'jobs': _job_summaries(store, project=project, limit=job_limit),
         'merge_queue': _merge_queue_all(store, limit=40),
@@ -475,6 +479,20 @@ def _handle_policy(factory, target, params):
             create_kanban=params.get('create_kanban'),
             max_parallel=params.get('max_parallel'),
             projects=params.get('projects'),
+        )
+    if target == 'issues.set':
+        project = str(params.get('project') or '').strip()
+        if not project:
+            raise FactoryError('project requis.')
+        return issues.set_policy(
+            store,
+            project,
+            enabled=params.get('enabled'),
+            label=params.get('label'),
+            comment_on_pr=params.get('comment_on_pr'),
+            poll_interval_seconds=params.get('poll_interval_seconds'),
+            target_status=params.get('target_status'),
+            max_per_sync=params.get('max_per_sync'),
         )
     if target == 'auto_merge.set':
         enabled = bool(params.get('enabled', False))
@@ -698,6 +716,23 @@ def _handle_ideas(factory, action, params):
     raise FactoryError(f'action ideas inconnue : {action}')
 
 
+def _handle_issues(factory, action, params):
+    store = factory.store
+    if action == 'list':
+        project = (params.get('project') or '').strip() or None
+        limit = int(params.get('limit', 50))
+        return {'issues': issues.list_issues(store, project=project, limit=limit)}
+    if action == 'sync':
+        project = (params.get('project') or '').strip() or None
+        return issues.sync_now(
+            factory,
+            project=project,
+            force=bool(params.get('force', True)),
+            launch=not bool(params.get('no_launch', False)),
+        )
+    raise FactoryError(f'action issues inconnue : {action}')
+
+
 def _handle_memory(factory, params):
     project = str(params.get('project') or '').strip()
     if not project:
@@ -772,6 +807,8 @@ def invoke(factory, method, params=None):
         return _handle_unblock(factory, method.split('.', 1)[1], data)
     if method.startswith('ideas.'):
         return _handle_ideas(factory, method.split('.', 1)[1], data)
+    if method.startswith('issues.'):
+        return _handle_issues(factory, method.split('.', 1)[1], data)
     if method.startswith('merge_queue.'):
         return _handle_merge_queue(factory, method.split('.', 1)[1], data)
     raise FactoryError(f'méthode RPC inconnue : {method}')
