@@ -12,6 +12,10 @@ from softwarefactory.github import deliver
 
 from softwarefactory import Factory, FactoryError
 from softwarefactory.agents import validate_plan
+from softwarefactory.cli import dispatch, parser
+from softwarefactory.desk_state import Desk
+from softwarefactory.task_tree import RecoveryError, restore_worker
+from softwarefactory.time_budget import can_resume_timeout
 from softwarefactory.process import git
 from softwarefactory.storage import Busy
 
@@ -23,6 +27,10 @@ def task(name, deps=()):
 class Agents:
     def __init__(self):
         self.plan = dict(question='', criteria=['Both changes work'], tasks=[task('one'), task('two')])
+        self.plan['proofs'] = [dict(id='both', criterion='Both changes work', owner='', baseline=None,
+                                    expected='True', command=[sys.executable, '-c',
+                                    "from pathlib import Path; print('SFACTORY_OBSERVED', all("
+                                    "Path(p).read_text() == 'done' for p in ['one.txt', 'two.txt']))"])]
         self.barrier = threading.Barrier(2)
         self.extra = False
         self.reject = False
@@ -30,6 +38,8 @@ class Agents:
 
     def invoke(self, role, prompt, cwd, output, deadline, lock_fd, model):
         self.prompts.append((role, prompt))
+        if role == 'diagnostician':
+            return dict(tasks=['one', 'two'], reason='Inspect both changes')
         if role == 'coordinator':
             return self.plan
         if role == 'worker':
@@ -67,11 +77,100 @@ class FactoryTest(unittest.TestCase):
     def submit(self):
         return self.factory.submit('app', 'Do both', 'ticket-1')
 
+    def test_new_and_legacy_default_jobs_can_verify_after_fifteen_minutes(self):
+        self.assertIsNone(parser().parse_args(['init', 'app']).timeout)
+        for source, legacy in [('new', False), ('legacy', True)]:
+            with self.subTest(source):
+                job = self.factory.submit('app', 'Do both', source)
+                profile = self.factory.store.job(job)['profile']
+                self.assertIsNone(profile['timeout'])
+                if legacy:
+                    profile['timeout'] = 900
+                self.factory.store.record(job, 'duration', elapsed=901, profile=json.dumps(profile))
+                with patch.object(self.agents, 'invoke', wraps=self.agents.invoke) as invoke:
+                    data = self.factory.run(job)
+                self.assertEqual('verified', data['state'], data['feedback'])
+                self.assertIsNone(data['profile']['timeout'])
+                self.assertTrue(all(call.args[4] is None for call in invoke.call_args_list))
+
+    def test_explicit_timeout_is_enforced_including_nine_hundred_seconds(self):
+        for limit in (45, 900):
+            with self.subTest(limit):
+                self.factory.register('app', self.repo, timeout=limit)
+                job = self.factory.submit('app', 'Do both', str(limit))
+                self.factory.store.record(job, 'duration', elapsed=limit)
+                result = self.factory.run(job)
+                self.assertEqual(('failed', 0), (result['state'], result['attempt']))
+                self.assertFalse(can_resume_timeout(self.factory.store.job(job)))
+        self.assertFalse(self.agents.prompts)
+
+    def test_resume_legacy_timeout_reuses_partial_files_and_verifies(self):
+        job = self.submit()
+        original = self.agents.invoke
+
+        def interrupted(role, prompt, cwd, output, deadline, fd, model):
+            if role == 'worker':
+                (cwd / (output.name.removeprefix('worker-') + '.txt')).write_text('partial')
+                raise FactoryError('temps maximal atteint (agent.log)')
+            return original(role, prompt, cwd, output, deadline, fd, model)
+
+        with patch.object(self.agents, 'invoke', side_effect=interrupted):
+            self.assertEqual('failed', self.factory.run(job)['state'])
+        old = self.factory.store.job(job)
+        self.factory.store.record(job, 'duration', elapsed=900.01, profile=json.dumps(dict(old['profile'], timeout=900)))
+        desk = Desk(self.factory, self.repo)
+        desk.job = job
+        with patch('softwarefactory.desk_tasks.launch') as launch:
+            desk.resume()
+            launch.assert_called_once_with(self.factory.store, 'run', job)
+
+        def continued(role, prompt, cwd, output, deadline, fd, model):
+            self.assertIsNone(deadline)
+            if role == 'worker':
+                self.assertEqual('partial', (cwd / (output.name.removeprefix('worker-') + '.txt')).read_text())
+            return original(role, prompt, cwd, output, deadline, fd, model)
+
+        with patch.object(self.agents, 'invoke', side_effect=continued):
+            result = self.factory.run(job)
+        self.assertEqual(('verified', 1), (result['state'], result['attempt']), result['feedback'])
+        self.assertEqual(1, sum(e['kind'] == 'coordinator_started' for e in result['events']))
+        self.assertEqual(1, sum(e['kind'] == 'timeout_resumed' for e in self.factory.run(job)['events']))
+        for name in ('one', 'two'):
+            files = self.factory.store.directory(job).glob(f'attempt-*/tree-{name}/{name}.txt')
+            self.assertCountEqual(['partial', 'done'], [f.read_text() for f in files])
+
+    def test_restored_changes_preserve_concurrent_work_and_report_conflicts(self):
+        bare = self.root / 'objects.git'
+        git(self.root, 'clone', '--bare', self.repo, bare)
+        git(bare, 'config', 'user.name', 'Test')
+        git(bare, 'config', 'user.email', 'test@example.invalid')
+        previous = self.root / 'previous'
+        checkout = self.root / 'checkout'
+        for tree in (previous, checkout):
+            git(bare, 'worktree', 'add', '--detach', tree, 'HEAD')
+        (previous / 'partial.txt').write_bytes(b'partial\x00data')
+        (checkout / 'other.txt').write_text('another task')
+        git(checkout, 'add', '-A')
+        git(checkout, 'commit', '-m', 'concurrent task')
+        restore_worker(previous, checkout, bare)
+        self.assertEqual(b'partial\x00data', (checkout / 'partial.txt').read_bytes())
+        self.assertEqual('another task', (checkout / 'other.txt').read_text())
+        (checkout / 'partial.txt').write_text('other edit')
+        git(checkout, 'commit', '-am', 'competing edit')
+        with self.assertRaises(RecoveryError):
+            restore_worker(previous, checkout, bare)
+        self.assertEqual('other edit', (checkout / 'partial.txt').read_text())
+        self.assertEqual(b'partial\x00data', (previous / 'partial.txt').read_bytes())
+
     def test_parallel_integration_and_pinned_approval(self):
         job = self.submit()
         data = self.factory.run(job)
         self.assertEqual('verified', data['state'], data['feedback'])
         self.assertEqual(2, sum(e['kind'] == 'worker_started' for e in data['events']))
+        prompt = next(p for role, p in self.agents.prompts if role == 'coordinator')
+        context = json.loads(prompt.split('Request context:\n')[1])
+        self.assertEqual((str(self.repo.resolve()), 'dev', 'prod', data['base']),
+                         (context['repository'], context['target_branch'], context['production_branch'], context['base_commit']))
         self.assertFalse((self.repo / 'one.txt').exists())
         with self.assertRaises(FactoryError):
             self.factory.approve(job, data['base'])
@@ -152,6 +251,7 @@ class FactoryTest(unittest.TestCase):
         data = self.factory.run(job)
         self.assertEqual('verified', data['state'], data['feedback'])
         self.assertTrue(any('compact one' in p for _, p in self.agents.prompts))
+        git(self.repo, 'switch', 'dev')
         git(self.repo, 'commit', '--allow-empty', '-m', 'new base')
         with self.assertRaisesRegex(FactoryError, 'avancé'):
             self.factory.approve(job, data['candidate'])
@@ -227,3 +327,73 @@ Factory(sys.argv[1], Crash()).run(sys.argv[2])
         rename.rename(self.repo)
         second = self.factory.submit('app', 'Another request', 'ticket-2')
         self.assertEqual('verified', self.factory.run(second)['state'])
+
+    def test_resume_failed_job_verifies_existing_candidate_and_supports_feedback(self):
+        self.register(attempts=1)
+        job = self.factory.submit('app', 'Ajouter la landing', 'resume-1')
+        self.agents.reject = True
+        failed = self.factory.run(job)
+        self.assertEqual(('failed', 1), (failed['state'], failed['attempt']))
+        worker_calls_before = sum(1 for role, _ in self.agents.prompts if role == 'worker')
+
+        # Resume without feedback: verifies existing candidate without re-running workers
+        self.agents.reject = False
+        self.factory.resume(job)
+        verified = self.factory.run(job)
+        self.assertEqual(('verified', 2), (verified['state'], verified['attempt']), verified['feedback'])
+        self.assertEqual(worker_calls_before, sum(1 for role, _ in self.agents.prompts if role == 'worker'))
+        self.assertIn('resumed', [e['kind'] for e in verified['events']])
+
+        # Resume a failed job with explicit feedback via CLI: workers re-run with the user's feedback
+        second = self.factory.submit('app', 'Autre demande', 'resume-2')
+        self.agents.reject = True
+        self.assertEqual('failed', self.factory.run(second)['state'])
+        worker_calls_before = sum(1 for role, _ in self.agents.prompts if role == 'worker')
+        self.agents.reject = False
+        resumed = dispatch(self.factory, parser().parse_args(['resume', second, '--feedback', 'Police Inter requise']))
+        self.assertEqual('verified', resumed['state'], resumed['feedback'])
+        self.assertGreater(sum(1 for role, _ in self.agents.prompts if role == 'worker'), worker_calls_before)
+        worker_prompts = [p for role, p in self.agents.prompts if role == 'worker']
+        self.assertIn('Police Inter requise', worker_prompts[-1])
+
+    def test_operator_keyboard_interrupt_on_final_attempt_preserves_budget(self):
+        self.register(attempts=1)
+        job = self.submit()
+
+        def interrupt_once(*args):
+            raise KeyboardInterrupt()
+
+        with patch.object(self.agents, 'invoke', side_effect=interrupt_once):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run(job)
+
+        interrupted = self.factory.store.job(job)
+        self.assertEqual(('retry', 1), (interrupted['state'], interrupted['attempt']))
+        self.assertEqual(2, interrupted['profile']['attempts'])
+        self.assertEqual('Exécution interrompue par son opérateur.', interrupted['feedback'])
+        non_duration = [e for e in self.factory.store.events(job) if e['kind'] != 'duration']
+        self.assertEqual('interrupted', non_duration[-1]['kind'])
+
+        data = self.factory.run(job)
+        self.assertEqual(('verified', 2), (data['state'], data['attempt']), data['feedback'])
+
+    def test_crash_recovery_on_final_attempt_preserves_budget(self):
+        self.register(attempts=1)
+        job = self.submit()
+        runner = """
+import os, sys
+from softwarefactory import Factory
+class Crash:
+    def invoke(self, *args):
+        os._exit(22)
+Factory(sys.argv[1], Crash()).run(sys.argv[2])
+"""
+        child = subprocess.run([sys.executable, '-c', runner, str(self.factory.store.home), job])
+        self.assertEqual(22, child.returncode)
+        crashed = self.factory.status(job)
+        self.assertEqual(('running', 1, 1), (crashed['state'], crashed['attempt'], crashed['profile']['attempts']))
+
+        data = self.factory.run(job)
+        self.assertEqual(('verified', 2), (data['state'], data['attempt']), data['feedback'])
+        self.assertGreaterEqual(data['profile']['attempts'], 2)
+        self.assertIn('interrupted', [e['kind'] for e in data['events']])

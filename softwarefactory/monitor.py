@@ -5,15 +5,19 @@ from .events import event_message
 from .storage import FactoryError, latest_task_prs
 
 
-def controller_present(home, job):
+def lock_held(path):
     try:
-        with (home / 'runs' / job / 'lock').open('rb') as lock:
+        with path.open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
     except FileNotFoundError:
         pass
     return False
+
+
+def controller_present(home, job):
+    return lock_held(home / 'runs' / job / 'lock')
 
 
 def agent_runs(events, state, plan):
@@ -54,7 +58,7 @@ def agent_runs(events, state, plan):
             payload = json.loads(detail)
             item = node(payload['role'], payload['task'])
             if kind == 'agent_spawned':
-                item.update(pid=payload['pid'], start=when)
+                item.update(pid=payload['pid'], start=when, end=None, state='working')
             else:
                 item.update(state=payload['state'], end=when)
         elif kind in ('question', 'planned', 'verified', 'worker_finished'):
@@ -74,7 +78,8 @@ def agent_runs(events, state, plan):
 NOTICES = {
     'queued': 'Demande en file', 'answer': 'Réponse reçue', 'verified': 'Candidat vérifié',
     'signal_attached': 'Demande associée', 'approved': 'Candidat approuvé', 'pr_opened': 'PR ouverte',
-    'merged': 'PR fusionnée', 'interrupted': 'Tentative interrompue', 'failed': 'Demande en échec'
+    'merged': 'PR fusionnée', 'interrupted': 'Tentative interrompue', 'failed': 'Demande en échec',
+    'resumed': 'Demande reprise', 'paused': 'Projet mis en pause'
 }
 
 
@@ -116,8 +121,10 @@ def snapshot(store, selected=None):
         events = [dict(e) for e in db.execute(
             'SELECT seq, time, kind, detail FROM events WHERE job=? ORDER BY seq', (selected,))]
         publications = latest_task_prs(db, selected)
+        jp_row = db.execute('SELECT * FROM job_prs WHERE job=?', (selected,)).fetchone()
+        job_pr = dict(jp_row) if jp_row else None
     plan = json.loads(row['plan']) if row['plan'] else {}
     runs = agent_runs(events, item['state'], plan)
     return {'jobs': jobs, 'job': {**item, 'request': row['request'], 'runs': runs, 'journal': journal(events),
                                   'feedback': row['feedback'], 'question': plan.get('question', ''),
-                                  'task_prs': publications}}
+                                  'task_prs': publications, 'job_pr': job_pr}}

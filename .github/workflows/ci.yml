@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev, 'feat/**']
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  tests:
+    runs-on: [self-hosted, linux, x64, codein]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install sandbox-runtime (srt)
+        run: npm install -g @anthropic-ai/sandbox-runtime
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Install Playwright Chromium
+        run: |
+          if sudo -n true 2>/dev/null; then
+            uv run playwright install chromium --with-deps
+          else
+            uv run playwright install chromium
+          fi
+
+      - name: Run SoftwareFactory test suite
+        run: uv run --locked python -m unittest discover -s tests -v

@@ -9,15 +9,19 @@ description = "A durable local coordinator for coding agents and verified Git ch
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "pillow>=11,<14",
+    "playwright>=1.51,<2",
     "prompt-toolkit>=3.0.48,<4",
     "PyYAML>=6.0,<7",
 ]
 
 [project.scripts]
+sf = "softwarefactory.cli:main"
 sfactory = "softwarefactory.cli:main"
+agy2 = "softwarefactory.agy_profile:main"
 
 [tool.setuptools]
-packages = ["softwarefactory"]
+packages = ["softwarefactory", "softwarefactory.design"]
 
 [tool.setuptools.package-data]
-softwarefactory = ["web/*.html", "web/*.css", "web/*.js"]
+softwarefactory = ["web/*.html", "web/*.css", "web/*.js", "design/*.js", "snapshot.swift"]

@@ -25,7 +25,34 @@ def event_message(event):
         return 'Le vérificateur relit le candidat et les résultats des tests.'
     if kind == 'retry':
         return f'Échec de la tentative · {detail}'
+    if kind == 'proof':
+        row = json.loads(detail)
+        return f"Preuve · {row['id']} · {row['stage']} · {row['state']} · {row['sha'][:12]}"
+    if kind == 'repair':
+        payload = json.loads(detail)
+        if payload.get('replan'):
+            return 'Correction · replanification'
+        return 'Correction · ' + ', '.join(payload['tasks'])
+    if kind == 'pr_verification':
+        result = json.loads(detail)
+        return f"Vérification PR · {result['state']} · {result.get('report') or result['url']}"
     if kind == 'task_pr':
         pr = json.loads(detail)
         return f"PR · {pr['task']} · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
+    if kind == 'job_pr':
+        pr = json.loads(detail)
+        return f"PR · {pr['url'] if pr['state'] == 'opened' else pr['error']}"
+    if kind == 'web_health':
+        row = json.loads(detail)
+        count = len(row.get('errors', []))
+        suffix = f' · {count} erreur(s)' if count else ''
+        return f"Santé web · {row['state']}{suffix}"
+    if kind == 'bug_hunt':
+        row = json.loads(detail)
+        count = len(row.get('blocking', []))
+        suffix = f' · {count} bug(s) bloquant(s)' if count else ''
+        return f"Chasse aux bugs · {row['state']}{suffix}"
+    if kind == 'review_findings':
+        row = json.loads(detail)
+        return f"Revue · {len(row.get('findings', []))} bug(s) signalé(s)"
     return None

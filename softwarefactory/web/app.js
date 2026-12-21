@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
-const names = {coordinator: 'Coordinateur', worker: 'Worker', reviewer: 'Vérificateur'};
-const glyphs = {coordinator: '◇', worker: '›_', reviewer: '✓'};
+const names = {coordinator: 'Coordinateur', worker: 'Worker', reviewer: 'Vérificateur', diagnostician: 'Diagnostic', 'design-reviewer': 'Revue design', 'bug-hunter': 'Chasseur de bugs', 'qa-auditor': 'Audit QA'};
+const glyphs = {coordinator: '◇', worker: '›_', reviewer: '✓', diagnostician: '?', 'design-reviewer': '◉', 'bug-hunter': '!', 'qa-auditor': '◎'};
 const labels = {
   queued: 'En file', running: 'En cours', clarify: 'Question en attente', retry: 'Nouvel essai',
   verified: 'Vérifiée', failed: 'Échec', approved: 'Approuvée', pr_opened: 'PR ouverte', merged: 'Fusionnée',
@@ -149,6 +149,40 @@ function render(data) {
   updateCharts();
 }
 
+let serviceLoaded = null, serviceBusy = false;
+
+function renderService(service) {
+  const btn = $('#service-toggle');
+  if (!btn || !service) return;
+  serviceLoaded = Boolean(service.loaded);
+  btn.hidden = false;
+  btn.disabled = serviceBusy;
+  btn.dataset.action = serviceLoaded ? 'stop' : 'launch';
+  btn.textContent = serviceBusy ? '…' : (serviceLoaded ? 'Stop' : 'Launch');
+}
+
+async function refreshService() {
+  try {
+    const response = await fetch('/api/service', {cache: 'no-store'});
+    if (!response.ok) return;
+    renderService(await response.json());
+  } catch {}
+}
+
+async function toggleService() {
+  if (serviceBusy || serviceLoaded === null) return;
+  serviceBusy = true;
+  renderService({loaded: serviceLoaded});
+  const endpoint = serviceLoaded ? '/api/service/stop' : '/api/service/launch';
+  try {
+    const response = await fetch(endpoint, {method: 'POST', cache: 'no-store'});
+    if (response.ok) renderService(await response.json());
+  } finally {
+    serviceBusy = false;
+    await refreshService();
+  }
+}
+
 async function refresh() {
   clearTimeout(timer);
   const version = ++requestNumber;
@@ -164,6 +198,7 @@ async function refresh() {
     const data = await response.json();
     if (version !== requestNumber) return;
     render(data);
+    refreshService();
     $('#connection').textContent = 'En direct';
     $('#connection').dataset.up = 'true';
   } catch {
@@ -174,6 +209,7 @@ async function refresh() {
     if (version === requestNumber) timer = setTimeout(refresh, document.hidden ? 4000 : 1000);
   }
 }
+$('#service-toggle')?.addEventListener('click', toggleService);
 $('#job-picker').addEventListener('change', event => { location.hash = event.target.value; });
 window.addEventListener('hashchange', refresh);
 document.addEventListener('visibilitychange', refresh);

@@ -4,6 +4,7 @@ import re
 import subprocess
 
 from .process import git
+from .pr_previews import automatic as publish_preview
 from .storage import FactoryError
 
 
@@ -12,8 +13,15 @@ def github_slug(url):
     return match[1].removesuffix('.git') if match else None
 
 
+def origin(repo):
+    if 'origin' not in git(repo, 'remote').splitlines():
+        return '', None
+    url = git(repo, 'remote', 'get-url', '--push', 'origin')
+    return url, github_slug(url)
+
+
 def github_repo(repo):
-    slug = github_slug(git(repo, 'remote', 'get-url', '--push', 'origin'))
+    _, slug = origin(repo)
     if not slug:
         raise FactoryError('origin doit cibler un dépôt github.com identifiable')
     return slug
@@ -49,12 +57,14 @@ def deliver(factory, job):
             state = 'merged' if pr['state'] == 'MERGED' else 'pr_opened'
             if state != data['state']:
                 factory.store.record(job, state, pr['url'], state=state)
+            publish_preview(factory.store, data, factory.store.directory(job) / 'objects.git',
+                            origin, slug, pr['url'], data['base'], sha)
             return pr['url']
         if data['state'] != 'approved':
             raise FactoryError('PR enregistrée introuvable sur origin')
         if git(repo, 'rev-parse', 'refs/heads/' + branch) != sha:
             raise FactoryError('la branche approuvée a changé')
-        if git(repo, 'rev-parse', 'refs/heads/' + target) != data['base']:
+        if not data['profile'].get('production_branch') and git(repo, 'rev-parse', 'refs/heads/' + target) != data['base']:
             raise FactoryError('la base locale a avancé')
         push_url = git(repo, 'remote', 'get-url', '--push', 'origin')
         upstream = git(repo, 'ls-remote', '--heads', push_url, 'refs/heads/' + target).split()
@@ -66,8 +76,16 @@ def deliver(factory, job):
         if not remote:
             git(repo, 'push', 'origin', sha + ':refs/heads/' + branch)
         body = f'Candidat vérifié par SoftwareFactory.\n\nDemande `{job}`\n\nCommit `{sha}`\n'
+        from . import issues
+
+        closing_ref = issues.closing_reference_for_job(factory.store, job, slug=slug)
+        if closing_ref:
+            body += f'\n{closing_ref}\n'
         url = gh(repo, 'create', '--repo', slug, '--draft', '--head', branch, '--base', target,
                  '--title', 'SoftwareFactory · ' + data['request'].splitlines()[0][:120],
                  '--body-file', '-', body=body)
         factory.store.record(job, 'pr_opened', url, state='pr_opened')
+        issues.notify_pr_opened(factory.store, job, url)
+        publish_preview(factory.store, data, factory.store.directory(job) / 'objects.git',
+                        origin, slug, url, data['base'], sha)
         return url
